@@ -168,6 +168,30 @@ between turns. Messages with no text (and no tool calls) are skipped. Content
 parts other than text are handled as attachments; this leaf rejects them for now
 (see `docs/provider-seam.md` for why a silent drop is worse).
 
+## Where this implementation deliberately differs from the reference
+
+* **Error statuses.** The reference's inference handler rewrites an upstream
+  401/403 into HTTP `503`. This leaf answers `401 upstream_auth_failed` and
+  `403 upstream_antibot` instead: those two states need different reactions from
+  a human (import a fresh cookie vs. fix the fingerprint/egress), and a `503`
+  hides which one it is.
+* **Retries.** The reference retries inside the adapter. Here the classification
+  lives in `GrokError` and the account breaker decides, so an anti-bot rejection
+  is never retried at all.
+* **Tool prompt.** Kept byte-identical to the reference on purpose — it is
+  load-bearing, and improving the wording would change how often calls happen
+  with nothing to compare against.
+
+## Provenance of the protocol knowledge
+
+Read from the reference source at `web2api/.ref-grok2api-v320` (MIT) on
+2026-12-14. No live grok.com session existed on this host, so nothing here is
+confirmed against the site; `tests/fixtures/grok/` are protocol examples, not
+recordings. A recorded A/B baseline against the Go binary was attempted twice and
+not produced: driving the reference end-to-end needs its full handler stack plus
+an egress stub, which is a bigger harness than the port itself. The first thing to
+do with a live account is record one real turn and diff it against these frames.
+
 ## Differences from the plan's assumptions
 
 * No `eventsource-stream`: the old HTTP path was SSE, the mgw path is JSON text
