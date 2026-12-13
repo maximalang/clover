@@ -56,6 +56,25 @@ curl -s localhost:8484/v1/chat/completions \
   -d '{"model":"grok-chat-fast","messages":[{"role":"user","content":"hi"}]}' | jq .
 ```
 
+## Building on Windows (MSYS bash)
+
+`btls-sys` builds BoringSSL and runs bindgen, which loads `libclang.dll` by
+absolute path. Two things have to be true or the build fails before any Rust code
+compiles:
+
+```bash
+WINLIBS="/c/Users/<you>/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT.LLVM_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin"
+export PATH="$WINLIBS:$PATH"
+# Windows form on purpose: an MSYS path here makes bindgen report
+# "couldn't find any valid shared libraries" even though the file is right there.
+export LIBCLANG_PATH="C:/Users/<you>/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT.LLVM_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin"
+unset SYSROOT
+```
+
+The WinLibs directory must also come first in `PATH`: `libclang.dll` from it links
+against the WinLibs `libstdc++-6.dll`, and an MSYS2 `ucrt64` copy earlier in
+`PATH` makes the load fail with "procedure not found".
+
 ## What each failure means
 
 | what you see | what it means | what to do |
