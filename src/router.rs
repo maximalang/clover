@@ -11,8 +11,8 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer};
 use crate::{
     api::{
         api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web, api_delete_cookie,
-        api_get_config, api_get_cookies, api_get_models, api_post_config, api_post_cookie,
-        api_version,
+        api_get_config, api_get_cookies, api_get_models, api_oai_chat, api_post_config,
+        api_post_cookie, api_version,
     },
     middleware::{
         RequireAdminAuth, RequireBearerAuth, RequireFlexibleAuth,
@@ -124,7 +124,7 @@ impl RouterBuilder {
     /// Sets up routes for OpenAI compatible endpoints
     fn route_claude_web_oai_endpoints(mut self) -> Self {
         let router = Router::new()
-            .route("/v1/chat/completions", post(api_claude_web))
+            .route("/v1/chat/completions", post(api_oai_chat))
             .route("/v1/models", get(api_get_models))
             .layer(
                 ServiceBuilder::new()

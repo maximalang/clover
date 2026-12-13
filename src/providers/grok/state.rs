@@ -1,0 +1,553 @@
+//! Per-account state: who serves a request, how many may run at once, when a
+//! failing account comes back, and how a conversation is resumed.
+//!
+//! Every rule here comes from the project's anti-block list, and each one exists
+//! because the cheap version of it is what gets an account banned:
+//!
+//! * **One in-flight request per account by default.** Two parallel prompts on
+//!   one cookie is not something a browser tab does, and it is the first signal
+//!   a fraud system looks at.
+//! * **A minimum interval between requests, with jitter.** Fixed intervals
+//!   produce a perfectly periodic request pattern, which is machine-shaped even
+//!   when the interval is generous.
+//! * **Backoff that escalates, then quarantine.** A 429 is a pause; repeated
+//!   401/anti-bot answers on the same account are a state, and the account has to
+//!   stop being chosen instead of being retried.
+//! * **Sticky egress and sticky fingerprint.** The profile is chosen once and
+//!   carried with the account, never re-randomised per request.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::providers::grok::{
+    config::{DEFAULT_PROFILE, GrokAccount},
+    error::GrokError,
+};
+
+/// Takes a lock, ignoring poisoning.
+///
+/// These mutexes guard counters whose worst-case inconsistency is one wasted
+/// request, so a panic elsewhere must not turn the whole account pool into a
+/// permanently unusable one.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How long an account is parked after the first failures, then doubling.
+const BASE_COOLDOWN: Duration = Duration::from_secs(20);
+/// Ceiling for escalating backoff.
+const MAX_COOLDOWN: Duration = Duration::from_mins(15);
+/// Consecutive failures that take an account out of rotation entirely.
+const FAILURES_TO_QUARANTINE: u32 = 6;
+/// Default spacing between requests on the same account.
+pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Why an account is not being chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    /// Free right now.
+    Ready,
+    /// Busy: the in-flight cap is reached.
+    Busy,
+    /// Cooling down after a failure, until the given instant.
+    Cooling { until: Instant },
+    /// Parked: needs a human (fresh cookie) before it may be used again.
+    Quarantined { reason: String },
+}
+
+/// Runtime state of one account.
+#[derive(Debug)]
+pub struct AccountSlot {
+    /// Static configuration of the account.
+    pub account: GrokAccount,
+    /// Fingerprint profile this account presents, pinned on first use.
+    pub profile: String,
+    /// The account's own id on the site, needed for the socket URL and cookie.
+    pub user_id: Mutex<Option<String>>,
+    inflight: AtomicUsize,
+    /// Unix millis before which this account must not be used again.
+    next_allowed_ms: AtomicU64,
+    breaker: Mutex<Breaker>,
+}
+
+/// Failure bookkeeping for one account.
+#[derive(Debug, Default)]
+struct Breaker {
+    consecutive: u32,
+    cooldown: Duration,
+    quarantined: Option<String>,
+    until: Option<Instant>,
+    successes: u64,
+    last_error: Option<String>,
+}
+
+impl AccountSlot {
+    /// Builds a slot, pinning the profile the account will keep.
+    ///
+    /// # Errors
+    /// Returns the validation message when the account has no usable cookie.
+    pub fn new(account: GrokAccount) -> Result<Self, String> {
+        account.validate()?;
+        let profile = account.pinned_profile().unwrap_or(DEFAULT_PROFILE).to_string();
+        Ok(Self {
+            account,
+            profile,
+            user_id: Mutex::new(None),
+            inflight: AtomicUsize::new(0),
+            next_allowed_ms: AtomicU64::new(0),
+            breaker: Mutex::new(Breaker::default()),
+        })
+    }
+
+    /// Label used in logs and errors.
+    pub fn label(&self) -> &str {
+        self.account.display_name()
+    }
+
+    /// Current availability, without changing anything.
+    pub fn availability(&self, max_inflight: usize) -> Availability {
+        let breaker = lock(&self.breaker);
+        if let Some(reason) = &breaker.quarantined {
+            return Availability::Quarantined { reason: reason.clone() };
+        }
+        if let Some(until) = breaker.until
+            && Instant::now() < until
+        {
+            return Availability::Cooling { until };
+        }
+        drop(breaker);
+        if self.inflight.load(Ordering::Acquire) >= max_inflight.max(1) {
+            return Availability::Busy;
+        }
+        Availability::Ready
+    }
+
+    /// Whether the spacing between requests has elapsed.
+    pub fn interval_elapsed(&self) -> bool {
+        now_millis() >= self.next_allowed_ms.load(Ordering::Acquire)
+    }
+
+    /// When the spacing gate opens, for a caller that wants to wait instead of
+    /// picking another account.
+    pub fn ready_in(&self) -> Option<Duration> {
+        if self.interval_elapsed() {
+            return None;
+        }
+        let now = now_millis();
+        let target = self.next_allowed_ms.load(Ordering::Acquire);
+        Some(Duration::from_millis(target.saturating_sub(now)))
+    }
+
+    /// Claims one in-flight slot and schedules the next allowed start.
+    fn take(&self, min_interval: Duration) -> bool {
+        let previous = self.inflight.fetch_add(1, Ordering::AcqRel);
+        // A counter at the maximum means the slot was never released: refuse
+        // rather than wrap to zero and hide the leak.
+        if previous == usize::MAX {
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        if min_interval.is_zero() {
+            // No spacing configured: no gate to schedule, so a caller is never
+            // told to wait for a delay that does not exist.
+            self.next_allowed_ms.store(0, Ordering::Release);
+            return true;
+        }
+        // Jitter keeps requests from landing on a perfectly periodic schedule.
+        let jitter = now_millis() % 1000;
+        let interval = u64::try_from(min_interval.as_millis()).unwrap_or(u64::MAX) + jitter;
+        self.next_allowed_ms
+            .store(now_millis().saturating_add(interval), Ordering::Release);
+        true
+    }
+
+    /// Releases one in-flight slot.
+    fn release(&self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Records a success: the breaker resets.
+    pub fn report_success(&self) {
+        let mut breaker = lock(&self.breaker);
+        breaker.consecutive = 0;
+        breaker.cooldown = Duration::ZERO;
+        breaker.until = None;
+        breaker.successes += 1;
+        breaker.last_error = None;
+    }
+
+    /// Records a failure and decides what the account is allowed to do next.
+    ///
+    /// The taxonomy matters more than the count: an auth rejection and an
+    /// anti-bot answer park the account immediately (retrying cannot help and
+    /// makes it worse), a rate limit pauses it for the requested time, and
+    /// anything else escalates the cooldown.
+    pub fn report_failure(&self, error: &GrokError, retry_after: Option<Duration>) {
+        let mut breaker = lock(&self.breaker);
+        breaker.last_error = Some(error.message());
+        match error {
+            GrokError::Auth { .. } | GrokError::AntiBot => {
+                breaker.quarantined = Some(error.message());
+                breaker.until = None;
+                return;
+            }
+            GrokError::Quota { .. } => {
+                // Out of quota is a state for the rest of the day, not a hiccup.
+                let wait = retry_after.unwrap_or(MAX_COOLDOWN);
+                breaker.until = Some(Instant::now() + wait);
+                breaker.cooldown = wait;
+                return;
+            }
+            GrokError::RateLimit { .. } => {
+                let wait = retry_after.unwrap_or_else(|| {
+                    if breaker.cooldown.is_zero() { BASE_COOLDOWN } else { breaker.cooldown * 2 }
+                });
+                let wait = wait.min(MAX_COOLDOWN);
+                breaker.cooldown = wait;
+                breaker.until = Some(Instant::now() + wait);
+                return;
+            }
+            _ => {}
+        }
+        breaker.consecutive += 1;
+        if breaker.consecutive >= FAILURES_TO_QUARANTINE {
+            breaker.quarantined = Some(format!(
+                "{} consecutive failures, last: {}",
+                breaker.consecutive,
+                error.message()
+            ));
+            return;
+        }
+        breaker.cooldown = if breaker.cooldown.is_zero() {
+            BASE_COOLDOWN
+        } else {
+            (breaker.cooldown * 2).min(MAX_COOLDOWN)
+        };
+        breaker.until = Some(Instant::now() + breaker.cooldown);
+    }
+
+    /// Lifts a manual quarantine, e.g. after importing a fresh cookie.
+    pub fn clear_quarantine(&self) {
+        let mut breaker = lock(&self.breaker);
+        breaker.quarantined = None;
+        breaker.until = None;
+        breaker.cooldown = Duration::ZERO;
+        breaker.consecutive = 0;
+    }
+
+    /// Remembers the account's site id, resolved once.
+    pub fn set_user_id(&self, id: impl Into<String>) {
+        *lock(&self.user_id) = Some(id.into());
+    }
+
+    /// The site id, if it has been resolved.
+    pub fn user_id(&self) -> Option<String> {
+        lock(&self.user_id).clone()
+    }
+}
+
+/// A claimed account. Releasing happens on drop, so a failure path that forgets
+/// to report cannot also leak the in-flight slot.
+#[derive(Debug)]
+pub struct Lease {
+    slot: Arc<AccountSlot>,
+}
+
+impl Lease {
+    /// The claimed slot.
+    #[must_use]
+    pub fn slot(&self) -> &AccountSlot {
+        &self.slot
+    }
+
+    /// Shared handle to the slot, for storing resolved ids while holding it.
+    #[must_use]
+    pub fn handle(&self) -> Arc<AccountSlot> {
+        Arc::clone(&self.slot)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.slot.release();
+    }
+}
+
+/// All accounts known to this process.
+#[derive(Debug)]
+pub struct Registry {
+    slots: Vec<Arc<AccountSlot>>,
+    cursor: AtomicUsize,
+    max_inflight: usize,
+    min_interval: Duration,
+}
+
+impl Registry {
+    /// Builds a registry from configuration, rejecting empty cookies up front.
+    ///
+    /// # Errors
+    /// Returns the validation message of the first account that cannot be used.
+    pub fn new(accounts: Vec<GrokAccount>, max_inflight: usize, min_interval: Duration) -> Result<Self, String> {
+        let mut slots = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            slots.push(Arc::new(AccountSlot::new(account)?));
+        }
+        Ok(Self {
+            slots,
+            cursor: AtomicUsize::new(0),
+            max_inflight: max_inflight.max(1),
+            min_interval,
+        })
+    }
+
+    /// Number of configured accounts.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether no account is configured at all.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Every slot, for diagnostics.
+    pub fn slots(&self) -> &[Arc<AccountSlot>] {
+        &self.slots
+    }
+
+    /// Claims an account, skipping busy, cooling and quarantined ones.
+    ///
+    /// Round-robin from a cursor rather than "first available": a fixed order
+    /// hammers the first account until it fails, which is exactly the pattern
+    /// that gets one account banned while the rest sit idle.
+    ///
+    /// # Errors
+    /// [`GrokError::NoAccount`] when none can serve and the reason is permanent,
+    /// [`GrokError::RateLimit`] with the shortest wait when they are all busy.
+    pub fn acquire(&self) -> Result<Lease, GrokError> {
+        if self.slots.is_empty() {
+            return Err(GrokError::NoAccount {
+                detail: "no grok account is configured; add [[grok_accounts]] to clover.toml".to_string(),
+            });
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let mut seen_busy = false;
+        let mut earliest: Option<Duration> = None;
+        let mut reasons: Vec<String> = Vec::new();
+        for offset in 0..self.slots.len() {
+            let slot = &self.slots[(start + offset) % self.slots.len()];
+            match slot.availability(self.max_inflight) {
+                Availability::Ready => {
+                    if !slot.interval_elapsed() {
+                        // Spacing gate: note how long, keep looking, so a single
+                        // account does not block the pool.
+                        if let Some(wait) = slot.ready_in() {
+                            earliest = Some(earliest.map_or(wait, |best| best.min(wait)));
+                        }
+                        continue;
+                    }
+                    if slot.take(self.min_interval) {
+                        return Ok(Lease { slot: Arc::clone(slot) });
+                    }
+                    seen_busy = true;
+                }
+                Availability::Busy => seen_busy = true,
+                Availability::Cooling { .. } => {
+                    if let Some(wait) = slot.ready_in() {
+                        earliest = Some(earliest.map_or(wait, |best| best.min(wait)));
+                    }
+                }
+                Availability::Quarantined { reason } => {
+                    reasons.push(format!("{}: {reason}", slot.label()));
+                }
+            }
+        }
+        if seen_busy {
+            return Err(GrokError::RateLimit { retry_after: earliest });
+        }
+        if !reasons.is_empty() {
+            return Err(GrokError::NoAccount { detail: reasons.join("; ") });
+        }
+        Err(GrokError::RateLimit { retry_after: earliest })
+    }
+
+    /// Snapshot for logs and the config page.
+    pub fn snapshot(&self) -> Vec<AccountSnapshot> {
+        self.slots
+            .iter()
+            .map(|slot| AccountSnapshot {
+                label: slot.label().to_string(),
+                profile: slot.profile.clone(),
+                availability: slot.availability(self.max_inflight),
+                user_id_known: slot.user_id().is_some(),
+            })
+            .collect()
+    }
+}
+
+/// One row of [`Registry::snapshot`].
+#[derive(Debug, Clone)]
+pub struct AccountSnapshot {
+    /// Account label.
+    pub label: String,
+    /// Pinned fingerprint profile.
+    pub profile: String,
+    /// Whether it can serve right now.
+    pub availability: Availability,
+    /// Whether the site id has been resolved.
+    pub user_id_known: bool,
+}
+
+/// Milliseconds since the epoch, saturating rather than panicking.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(label: &str) -> GrokAccount {
+        GrokAccount { label: Some(label.into()), cookie: format!("sso={label}"), profile: None }
+    }
+
+    fn registry(count: usize) -> Registry {
+        let accounts = (0..count).map(|i| account(&format!("acc{i}"))).collect();
+        Registry::new(accounts, 1, Duration::ZERO).expect("registry")
+    }
+
+    #[test]
+    fn empty_registry_reports_a_configuration_problem() {
+        let registry = Registry::new(Vec::new(), 1, Duration::ZERO).expect("valid");
+        assert!(registry.is_empty());
+        match registry.acquire() {
+            Err(GrokError::NoAccount { detail }) => assert!(detail.contains("grok_accounts")),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_cookie_is_rejected_at_construction() {
+        let bad = GrokAccount { label: Some("x".into()), cookie: "  ".into(), profile: None };
+        assert!(Registry::new(vec![bad], 1, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn in_flight_cap_is_enforced_per_account() {
+        let registry = registry(1);
+        let first = registry.acquire().expect("first lease");
+        assert!(matches!(registry.acquire(), Err(GrokError::RateLimit { .. })));
+        drop(first);
+        assert!(registry.acquire().is_ok(), "slot must be reusable after release");
+    }
+
+    #[test]
+    fn round_robin_spreads_requests_across_accounts() {
+        let registry = registry(2);
+        let first = registry.acquire().expect("first");
+        let label1 = first.slot().label().to_string();
+        let second = registry.acquire().expect("second");
+        let label2 = second.slot().label().to_string();
+        assert_ne!(label1, label2, "two accounts must not both hit the first slot");
+    }
+
+    #[test]
+    fn auth_failure_quarantines_the_account_immediately() {
+        let registry = registry(1);
+        let lease = registry.acquire().expect("lease");
+        lease.slot().report_failure(&GrokError::Auth { account: "acc0".into() }, None);
+        let snapshot = registry.snapshot();
+        assert!(matches!(snapshot[0].availability, Availability::Quarantined { .. }));
+        match registry.acquire() {
+            Err(GrokError::NoAccount { detail }) => assert!(detail.contains("acc0")),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn antibot_quarantines_and_a_success_does_not_lift_it() {
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        slot.report_failure(&GrokError::AntiBot, None);
+        slot.report_success();
+        assert!(matches!(slot.availability(1), Availability::Quarantined { .. }));
+        slot.clear_quarantine();
+        assert_eq!(slot.availability(1), Availability::Ready);
+    }
+
+    #[test]
+    fn rate_limit_cools_down_with_the_requested_delay() {
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        slot.report_failure(&GrokError::RateLimit { retry_after: Some(Duration::from_secs(30)) }, Some(Duration::from_secs(30)));
+        match slot.availability(1) {
+            Availability::Cooling { until } => {
+                let wait = until.saturating_duration_since(Instant::now());
+                assert!(wait > Duration::from_secs(20), "cooldown too short: {wait:?}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeated_failures_escalate_then_quarantine() {
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        let error = GrokError::Upstream { message: "boom".into(), code: Some(503) };
+        let mut cooldowns = Vec::new();
+        for _ in 0..(FAILURES_TO_QUARANTINE - 1) {
+            slot.report_failure(&error, None);
+            if let Availability::Cooling { until } = slot.availability(1) {
+                cooldowns.push(until.saturating_duration_since(Instant::now()));
+            }
+        }
+        assert!(cooldowns.len() >= 2);
+        assert!(cooldowns.last() > cooldowns.first(), "cooldown must grow: {cooldowns:?}");
+        slot.report_failure(&error, None);
+        assert!(matches!(slot.availability(1), Availability::Quarantined { .. }));
+    }
+
+    #[test]
+    fn minimum_interval_gates_the_same_account() {
+        let accounts = vec![account("solo")];
+        let registry = Registry::new(accounts, 1, Duration::from_secs(30)).expect("registry");
+        let lease = registry.acquire().expect("first");
+        drop(lease);
+        match registry.acquire() {
+            // With one account and a live spacing gate, the request has to wait
+            // rather than be served immediately.
+            Err(GrokError::RateLimit { retry_after }) => {
+                assert!(retry_after.is_some(), "must report how long to wait");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn profile_is_pinned_from_configuration_or_defaulted() {
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        assert_eq!(slot.profile, DEFAULT_PROFILE);
+        let pinned = GrokAccount {
+            label: Some("b".into()),
+            cookie: "sso=b".into(),
+            profile: Some("firefox139".into()),
+        };
+        let slot = AccountSlot::new(pinned).expect("slot");
+        assert_eq!(slot.profile, "firefox139");
+    }
+
+    #[test]
+    fn snapshot_survives_an_unresolved_user_id() {
+        let registry = registry(1);
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(!snapshot[0].user_id_known);
+        registry.slots()[0].set_user_id("u-1");
+        assert!(registry.snapshot()[0].user_id_known);
+    }
+}

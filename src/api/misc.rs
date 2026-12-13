@@ -248,7 +248,7 @@ pub async fn api_auth(AuthBearer(t): AuthBearer) -> StatusCode {
 /// API endpoint to get the list of available models
 /// Retrieves the list of models from the configuration
 pub async fn api_get_models() -> Json<Value> {
-    let data: Vec<Value> = crate::types::model::advertised_models()
+    let mut data: Vec<Value> = crate::types::model::advertised_models()
         .map(|model| {
             json!({
                 "id": model,
@@ -258,6 +258,20 @@ pub async fn api_get_models() -> Json<Value> {
             })
         })
         .collect::<Vec<_>>();
+    // Models served by the Grok leaf are listed from its own catalogue, so a
+    // model the engine cannot actually route is never advertised.
+    data.extend(
+        crate::providers::grok::models::CHAT_MODELS
+            .iter()
+            .map(|model| {
+                json!({
+                    "id": model.id,
+                    "object": "model",
+                    "created": model.created,
+                    "owned_by": "grok",
+                })
+            }),
+    );
     Json(json!({
         "object": "list",
         "data": data,

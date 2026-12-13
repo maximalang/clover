@@ -115,6 +115,9 @@ features = [
   "multipart",
   "socks",
   "stream",
+  # grok.com's chat transport is a WebSocket; wreq runs it over the same
+  # fingerprint-preserving TLS stack as the HTTP paths.
+  "ws",
 ]
 
 [dependencies.zip]

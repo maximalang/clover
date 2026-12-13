@@ -1,0 +1,100 @@
+//! Provider dispatch for `/v1/chat/completions`.
+//!
+//! Clewdr's OpenAI endpoint was hard-wired to the Claude web provider: the
+//! handler took a `ClaudeWebPreprocess` extractor, which converts the body into
+//! Anthropic parameters before anything else could look at it. Routing a second
+//! upstream in means deciding *before* that conversion, on the only field that
+//! names a provider: `model`.
+//!
+//! The body is therefore read once, inspected, and — for the Claude branch —
+//! handed back to the original extractor as if nothing had happened. That keeps
+//! the Claude path byte-identical to what it was, which matters: a mistyped
+//! header in a re-serialized body would break every existing client.
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    body::{Body, to_bytes},
+    extract::{FromRequest, State},
+    http::{Request, StatusCode},
+    response::{IntoResponse, Response},
+};
+
+use crate::{
+    middleware::claude::ClaudeWebPreprocess,
+    providers::{
+        LLMProvider,
+        claude::{ClaudeInvocation, ClaudeProviderResponse, ClaudeWebProvider},
+        grok::chat,
+    },
+    types::openai::{ChatCompletionRequest, ErrorResponse},
+};
+
+/// Same ceiling the router applies to every request body.
+const MAX_BODY: usize = 32 * 1024 * 1024;
+
+/// Axum handler for `/v1/chat/completions`.
+///
+/// Always returns a [`Response`]: a rejected body, an unknown model and an
+/// upstream failure each reach the client with their own status and shape, and
+/// none of them has to be squeezed through the Claude error type.
+pub async fn api_oai_chat(
+    State(provider): State<Arc<ClaudeWebProvider>>,
+    req: Request<Body>,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes = match to_bytes(body, MAX_BODY).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return bad_request("invalid_request", format!("could not read the request body: {error}"));
+        }
+    };
+
+    if chat::is_grok_body(&bytes).is_some() {
+        // Opt-in continuation: a client that echoes the key from a previous
+        // response resumes that conversation on the site.
+        let continue_from = parts
+            .headers
+            .get(chat::CONVERSATION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        return match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
+            Ok(request) => chat::dispatch(request, continue_from).await,
+            Err(error) => bad_request(
+                "invalid_json",
+                format!("request body is not a chat completion: {error}"),
+            ),
+        };
+    }
+
+    // Not ours: rebuild the request and let the Claude path do exactly what it
+    // always did, including its own body limits and validation.
+    let req = Request::from_parts(parts, Body::from(bytes));
+    let preprocessed = ClaudeWebPreprocess::from_request(req, &provider).await;
+    let ClaudeWebPreprocess(params, context) = match preprocessed {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let invoked = provider
+        .invoke(ClaudeInvocation::messages(params, context.clone()))
+        .await;
+    let ClaudeProviderResponse { context, response } = match invoked {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    // `to_oai` and `add_usage_info` look for this extension; without it they pass
+    // the response through untouched, which is what an unwrapped response needs.
+    let mut response = response;
+    response.extensions_mut().insert(context);
+    response
+}
+
+/// OpenAI-shaped `400` for a body this gateway cannot accept.
+fn bad_request(code: &str, message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse::new("invalid_request_error", Some(code), message)),
+    )
+        .into_response()
+}

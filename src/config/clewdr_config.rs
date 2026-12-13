@@ -229,9 +229,42 @@ pub struct ClewdrConfig {
     #[serde(default)]
     pub custom_system: Option<String>,
 
+    // Grok leaf, can hot reload
+    //
+    // The cookie in each account is a secret: it is read from the config file,
+    // never logged, and written back only because the file is the only place it
+    // lives (the file itself is created with owner-only permissions).
+    #[serde(default)]
+    pub grok_accounts: Vec<crate::providers::grok::config::GrokAccount>,
+    /// Requests allowed in flight per account. One by default: a browser tab does
+    /// not run two prompts on one cookie at once.
+    #[serde(default = "default_grok_max_inflight")]
+    pub grok_max_inflight: usize,
+    /// Minimum spacing between requests on one account, in seconds.
+    #[serde(default = "default_grok_min_interval_secs")]
+    pub grok_min_interval_secs: u64,
+    /// Wall-clock limit for one grok turn, in seconds.
+    #[serde(default = "default_grok_timeout_secs")]
+    pub grok_timeout_secs: u64,
+
     // Skip field, can hot reload
     #[serde(skip)]
     pub wreq_proxy: Option<Proxy>,
+}
+
+/// One in-flight request per account unless configured otherwise.
+fn default_grok_max_inflight() -> usize {
+    1
+}
+
+/// Three seconds between requests on the same account, with jitter on top.
+fn default_grok_min_interval_secs() -> u64 {
+    3
+}
+
+/// Five minutes is longer than a web answer takes and shorter than a stuck socket.
+fn default_grok_timeout_secs() -> u64 {
+    300
 }
 
 impl Default for ClewdrConfig {
@@ -263,6 +296,10 @@ impl Default for ClewdrConfig {
             skip_non_pro: false,
             skip_rate_limit: default_skip_cool_down(),
             skip_normal_pro: false,
+            grok_accounts: Vec::new(),
+            grok_max_inflight: default_grok_max_inflight(),
+            grok_min_interval_secs: default_grok_min_interval_secs(),
+            grok_timeout_secs: default_grok_timeout_secs(),
             claude_code_client_id: None,
             custom_system: None,
             no_fs: false,
@@ -394,6 +431,13 @@ impl From<clewdr_types::ConfigApi> for ClewdrConfig {
             custom_prompt: c.custom_prompt,
             claude_code_client_id: c.claude_code_client_id,
             custom_system: c.custom_system,
+            // The UI payload has no grok fields, so a settings save must carry
+            // the accounts over: the file it is about to rewrite is the only
+            // copy of those cookies.
+            grok_accounts: CLEWDR_CONFIG.load().grok_accounts.clone(),
+            grok_max_inflight: CLEWDR_CONFIG.load().grok_max_inflight,
+            grok_min_interval_secs: CLEWDR_CONFIG.load().grok_min_interval_secs,
+            grok_timeout_secs: CLEWDR_CONFIG.load().grok_timeout_secs,
             ..Default::default()
         }
     }

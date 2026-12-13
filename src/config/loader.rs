@@ -77,13 +77,12 @@ where
         let Some(key) = strip_prefix(prefix, key) else {
             continue;
         };
-        let raw = raw;
         // The template holds no entry for a field whose default is `None`,
         // since TOML has no null to write. Every such field in the config is
         // string-shaped, and the config's own
         // `optional_fields_are_all_settable_from_the_environment` keeps it so.
         let target = template.get(&key).unwrap_or(&string_field);
-        if let Some(value) = coerce(&raw, target) {
+        if let Some(value) = coerce(raw, target) {
             settings.insert(key, value);
         } else {
             warn!(

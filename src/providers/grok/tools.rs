@@ -1,0 +1,936 @@
+//! Tool bridge for the Grok leaf.
+//!
+//! grok.com has no `tools` field anywhere in its web protocol. The reference
+//! gateway (`chenyme/grok2api`, MIT) therefore *teaches* the model an XML
+//! convention in a system block prepended to the prompt, and reads the calls
+//! back out of the generated text. That is the whole bridge, and it is worth
+//! being explicit about what it costs: nothing here is a protocol guarantee.
+//! The model may ignore the block, may wrap it in a code fence, may emit half a
+//! call, or may answer in plain text instead — all of which are normal outcomes
+//! that the parser has to survive without losing the user's answer.
+//!
+//! Three consequences shape this module:
+//!
+//! * The instruction text is *load-bearing*. Wording changes change how often
+//!   calls appear, so it is kept byte-identical to the reference: swapping in a
+//!   "nicer" phrasing would silently change behaviour with nothing to point at.
+//! * Parsing is a scan of the visible text, so whatever reads a call must also
+//!   remove it. A conversation that ends up with raw `<tool_calls>` blocks in
+//!   the assistant's answer is worse than a missed call.
+//! * Only functions the caller declared survive parsing. grok.com happily
+//!   invents `<tool_name>run_shell</tool_name>` when a prompt suggests it, and a
+//!   gateway that forwards invented names hands a client a call it never
+//!   offered — on a client that dispatches by name, that is remote code
+//!   execution upstream of the model.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::types::openai::{FunctionCall, FunctionDefinition, Tool, ToolCall, ToolChoice};
+
+/// What the caller asked for regarding tool use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// The model decides.
+    Auto,
+    /// No tools at all; the definitions are not even injected.
+    None,
+    /// At least one call is required.
+    Required,
+    /// A specific function must be called.
+    Named(String),
+}
+
+/// Tools one request may use, already validated.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolConfig {
+    definitions: Vec<FunctionDefinition>,
+    /// `None` when the caller sent no `tool_choice`; treated as [`Choice::Auto`].
+    choice: Option<Choice>,
+    /// Whether more than one call per turn is acceptable.
+    parallel: bool,
+}
+
+/// Why a `tools`/`tool_choice` pair was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolConfigError {
+    /// A tool entry was not `{"type":"function", ...}`.
+    UnsupportedToolType(String),
+    /// Two tools shared one name.
+    DuplicateName(String),
+    /// A name broke `^[A-Za-z0-9_-]{1,64}$`.
+    InvalidName(String),
+    /// `tool_choice` used a `type` we cannot honour.
+    UnsupportedChoice(String),
+    /// `{"type":"function"}` without a function name.
+    MissingForcedName,
+}
+
+impl std::fmt::Display for ToolConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedToolType(kind) => {
+                write!(f, "tool of type {kind:?} is not supported; only \"function\" is")
+            }
+            Self::DuplicateName(name) => write!(f, "duplicate tool name {name:?}"),
+            Self::InvalidName(name) => write!(
+                f,
+                "tool name {name:?} must be 1-64 characters of letters, digits, underscore or hyphen"
+            ),
+            Self::UnsupportedChoice(kind) => {
+                write!(f, "tool_choice type {kind:?} is not supported")
+            }
+            Self::MissingForcedName => {
+                write!(f, "tool_choice of type \"function\" must carry function.name")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ToolConfigError {}
+
+/// Result of scanning model output for calls.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedCalls {
+    /// Calls that survived validation, in the order they appeared.
+    pub calls: Vec<ToolCall>,
+    /// The visible answer: the original text minus the call block.
+    pub text: String,
+    /// Whether any tool syntax was seen at all, valid or not.
+    ///
+    /// Used to tell "the model answered in prose" from "the model tried to call
+    /// a tool and we dropped it", which are different things to report.
+    pub saw_syntax: bool,
+}
+
+impl ToolConfig {
+    /// Validates and stores the caller's tool surface.
+    ///
+    /// # Errors
+    /// Returns [`ToolConfigError`] when a tool is not a function, a name is
+    /// invalid or duplicated, or `tool_choice` asks for something undeclared.
+    pub fn from_request(
+        tools: Option<&Vec<Tool>>,
+        choice: Option<&ToolChoice>,
+        parallel: Option<bool>,
+    ) -> Result<Self, ToolConfigError> {
+        let mut definitions: Vec<FunctionDefinition> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for tool in tools.map(Vec::as_slice).unwrap_or_default() {
+            if let Some(kind) = tool.r#type.as_deref()
+                && !kind.eq_ignore_ascii_case("function")
+            {
+                return Err(ToolConfigError::UnsupportedToolType(kind.to_string()));
+            }
+            let name = tool.function.name.trim();
+            if !NAME_OK.is_match(name) {
+                return Err(ToolConfigError::InvalidName(name.to_string()));
+            }
+            if !seen.insert(name) {
+                return Err(ToolConfigError::DuplicateName(name.to_string()));
+            }
+            definitions.push(tool.function.clone());
+        }
+
+        let choice = match choice {
+            None => None,
+            Some(ToolChoice::Mode(mode)) => match mode.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(Choice::Auto),
+                "none" => Some(Choice::None),
+                "required" | "any" => Some(Choice::Required),
+                other => return Err(ToolConfigError::UnsupportedChoice(other.to_string())),
+            },
+            Some(ToolChoice::Named { function, .. }) => {
+                let name = function.name.trim();
+                if name.is_empty() {
+                    return Err(ToolConfigError::MissingForcedName);
+                }
+                // A forced name that was not declared is the caller's mistake and
+                // cannot be honoured: the injected block only lists declared
+                // tools, so the model has no way to call this one correctly.
+                if !definitions.iter().any(|d| d.name == name) {
+                    return Err(ToolConfigError::InvalidName(name.to_string()));
+                }
+                Some(Choice::Named(name.to_string()))
+            }
+        };
+
+        Ok(Self { definitions, choice, parallel: parallel.unwrap_or(true) })
+    }
+
+    /// Whether the model has anything to call.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.definitions.is_empty()
+    }
+
+    /// Whether tool use was explicitly switched off.
+    #[must_use]
+    pub fn disabled(&self) -> bool {
+        matches!(self.choice, Some(Choice::None))
+    }
+
+    /// Whether more than one call per turn is acceptable.
+    #[must_use]
+    pub fn parallel(&self) -> bool {
+        self.parallel
+    }
+
+    /// Declared names, which is also the allow-list for parsing.
+    fn available(&self) -> BTreeSet<&str> {
+        self.definitions.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// Prepends the tool instructions to the flattened prompt.
+    ///
+    /// Returns the prompt untouched when nothing is declared or tool use is
+    /// switched off — an empty "you have no tools" block is a hint to the model
+    /// that someone expected calls.
+    #[must_use]
+    pub fn inject(&self, prompt: &str) -> String {
+        if self.definitions.is_empty() || self.disabled() {
+            return prompt.to_string();
+        }
+        let mut definitions = String::new();
+        for (index, function) in self.definitions.iter().enumerate() {
+            if index > 0 {
+                definitions.push_str("\n\n");
+            }
+            definitions.push_str("Tool: ");
+            definitions.push_str(&function.name);
+            if let Some(description) = function.description.as_deref()
+                && !description.trim().is_empty()
+            {
+                definitions.push_str("\nDescription: ");
+                definitions.push_str(description);
+            }
+            definitions.push_str("\nParameters: ");
+            definitions.push_str(&schema_text(function.parameters.as_ref()));
+        }
+
+        let choice_instruction = match &self.choice {
+            Some(Choice::Named(name)) => format!(
+                "You MUST call the tool named \"{name}\" and must not write a plain-text reply."
+            ),
+            Some(Choice::Required) => result_required_instruction(),
+            _ => "Call a tool when it is clearly needed. Otherwise respond in plain text.".to_string(),
+        };
+
+        let system = format!(
+            "You have access to the following tools.\n\nAVAILABLE TOOLS:\n{definitions}\n\n\
+TOOL CALL FORMAT - follow these rules exactly:\n\
+- When calling a tool, output only the XML block below, with no text before or after it.\n\
+- <parameters> must contain one valid JSON object.\n\
+- Put multiple calls inside one <tool_calls> element.\n\
+- Do not use Markdown code fences.\n\n\
+<tool_calls>\n  <tool_call>\n    <tool_name>TOOL_NAME</tool_name>\n    \
+<parameters>{{\"key\":\"value\"}}</parameters>\n  </tool_call>\n</tool_calls>\n\n\
+WHEN TO CALL: {choice_instruction}"
+        );
+        format!("[system]\n{system}\n\n{prompt}")
+    }
+
+    /// Scans an answer for calls, returning the calls and the text without them.
+    #[must_use]
+    pub fn parse(&self, raw: &str) -> ParsedCalls {
+        parse_with(&self.available(), raw)
+    }
+}
+
+/// Scanning core, shared by the whole-answer and streaming paths.
+///
+/// Takes the allow-list rather than `&self` so [`StreamSieve`] can parse a
+/// captured block without owning a [`ToolConfig`].
+fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
+    {
+        let mut parsed = ParsedCalls { calls: Vec::new(), text: raw.to_string(), saw_syntax: SYNTAX.is_match(raw) };
+        if !parsed.saw_syntax {
+            return parsed;
+        }
+
+        // 1. The format we ask for.
+        if let Some(root) = ROOT.captures(raw) {
+            let whole = root.get(0).expect("group 0 always matches");
+            let inner = root.get(1).map(|m| m.as_str()).unwrap_or_default();
+            for call in CALL.captures_iter(inner) {
+                let body = call.get(1).map(|m| m.as_str()).unwrap_or_default();
+                let Some(name) = NAME_TAG
+                    .captures(body)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str())
+                else {
+                    continue;
+                };
+                let arguments = PARAMS_TAG
+                    .captures(body)
+                    .and_then(|c| c.get(1))
+                    .map_or("{}", |m| m.as_str());
+                push_call(&mut parsed.calls, name, arguments, available);
+            }
+            remove_block(&mut parsed.text, whole.start(), whole.end());
+            return parsed;
+        }
+
+        // 2. The `<function_call><name>/<arguments>` spelling some models prefer.
+        if let Some(found) = FUNCTION_CALL.captures(raw) {
+            let whole = found.get(0).expect("group 0 always matches");
+            let inner = found.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let name = NAME_TAG_F
+                .captures(inner)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+                .unwrap_or_default();
+            let arguments = ARGS_TAG
+                .captures(inner)
+                .and_then(|c| c.get(1))
+                .map_or("{}", |m| m.as_str());
+            push_call(&mut parsed.calls, name, arguments, available);
+            remove_block(&mut parsed.text, whole.start(), whole.end());
+            return parsed;
+        }
+
+        // 3. A bare JSON envelope: `{"tool_calls": [...]}`.
+        if let Some(start) = raw.find('{') {
+            parsed.text = raw[..start].trim_end().to_string();
+            parsed.saw_syntax = true;
+            if let Ok(envelope) = serde_json::from_str::<Value>(&raw[start..])
+                && let Some(list) = envelope.get("tool_calls").and_then(Value::as_array)
+            {
+                for entry in list {
+                    let name = entry
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .or_else(|| entry.get("name"))
+                        .or_else(|| entry.get("tool_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let arguments = entry
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .or_else(|| entry.get("arguments"))
+                        .or_else(|| entry.get("parameters"));
+                    let rendered = match arguments {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(other) => other.to_string(),
+                        None => "{}".to_string(),
+                    };
+                    push_call(&mut parsed.calls, name, &rendered, available);
+                }
+            }
+        }
+        parsed
+    }
+}
+
+/// Instruction used when a call is mandatory but no name was forced.
+///
+/// A separate function only because the reference gates it on a hosted-tool
+/// flag we do not implement; keeping the string in one place makes that visible.
+fn result_required_instruction() -> String {
+    "You MUST call at least one available tool and must not write a plain-text reply.".to_string()
+}
+
+/// JSON text of a schema, defaulting to a permissive object.
+fn schema_text(schema: Option<&Value>) -> String {
+    match schema {
+        Some(value) => value.to_string(),
+        // The site has no schema channel, so an absent schema is expressed to the
+        // model as "any object", which is what a client sending no `parameters`
+        // means by the OpenAI default.
+        None => "{\"type\":\"object\"}".to_string(),
+    }
+}
+
+/// Validates one parsed call and appends it.
+fn push_call(calls: &mut Vec<ToolCall>, name: &str, arguments: &str, available: &BTreeSet<&str>) {
+    let name = unescape_html(name.trim());
+    if !available.contains(name.as_str()) {
+        return;
+    }
+    // The OpenAI field is a JSON *string*, and clients parse it. A call whose
+    // arguments are not a JSON object is dropped rather than forwarded: the
+    // reference does the same, and a client that gets `not json` back cannot do
+    // anything useful with it.
+    let arguments = normalize_arguments(arguments);
+    let Ok(parsed) = serde_json::from_str::<Value>(&arguments) else {
+        return;
+    };
+    if !parsed.is_object() {
+        return;
+    }
+    calls.push(ToolCall {
+        id: Some(format!("call_{}", Uuid::new_v4().simple())),
+        r#type: Some("function".to_string()),
+        function: FunctionCall { name, arguments },
+        index: Some(u32::try_from(calls.len()).unwrap_or(u32::MAX)),
+    });
+}
+
+/// Normalises the argument text: empty becomes `{}`, valid JSON is re-encoded
+/// compactly, anything else is passed through so the caller can see it failed.
+fn normalize_arguments(value: &str) -> String {
+    let value = unescape_html(value.trim());
+    if value.is_empty() {
+        return "{}".to_string();
+    }
+    match serde_json::from_str::<Value>(&value) {
+        Ok(parsed) => parsed.to_string(),
+        Err(_) => value,
+    }
+}
+
+/// Renders previous calls back into the transcript as the XML convention.
+///
+/// Used when a client re-sends history (`assistant.tool_calls` + `role: "tool"`)
+/// in a fresh conversation: the site only ever sees one prompt, so the pair has
+/// to be expressed in the text the model reads.
+pub fn render_calls_xml(calls: &[ToolCall]) -> String {
+    if calls.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<tool_calls>");
+    for call in calls {
+        let name = call.function.name.trim();
+        if !NAME_OK.is_match(name) {
+            continue;
+        }
+        out.push_str("\n  <tool_call>\n    <tool_name>");
+        out.push_str(&escape_html(name));
+        out.push_str("</tool_name>\n    <parameters>");
+        out.push_str(&normalize_arguments(&call.function.arguments));
+        out.push_str("</parameters>\n  </tool_call>");
+    }
+    out.push_str("\n</tool_calls>");
+    out
+}
+
+/// Removes a matched block and trims what is left.
+fn remove_block(text: &mut String, start: usize, end: usize) {
+    if start < end && end <= text.len() {
+        *text = format!("{}{}", &text[..start], &text[end..]).trim().to_string();
+    }
+}
+
+/// The `&`-entities a model may emit inside `<parameters>`.
+///
+/// Hand-rolled instead of pulling a dependency for five replacements; anything
+/// that is not one of these is left alone, which is what the reference does too.
+fn unescape_html(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Escapes a name for XML output. Names are restricted to a safe alphabet, so
+/// this only ever fires for values we generated ourselves.
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+
+/// Buffers a streamed answer so an in-progress `<tool_calls>` block never
+/// reaches the client.
+///
+/// Without this, a streaming caller sees raw XML arrive as content deltas and
+/// then a `tool_calls` payload duplicating what it already received — the worst
+/// of both worlds: an assistant message with markup in it, and a call the client
+/// may or may not dispatch. The sieve holds back only what could still turn out
+/// to be a call: everything before the opening tag streams immediately, the
+/// block itself is withheld, and if the block turns out to be unusable (bad
+/// arguments, an undeclared tool) its text is released verbatim so the user
+/// still sees whatever the model actually wrote.
+#[derive(Debug)]
+pub struct StreamSieve {
+    available: BTreeSet<String>,
+    buffer: String,
+    capturing: bool,
+    done: bool,
+}
+
+/// What one [`StreamSieve::feed`] call produced.
+#[derive(Debug, Default)]
+pub struct SieveOutput {
+    /// Text safe to send to the client now.
+    pub safe_text: String,
+    /// Calls that were completed and validated by this chunk.
+    pub calls: Vec<ToolCall>,
+    /// Whether a candidate block ended here (so the caller knows to check
+    /// `calls` before treating `safe_text` as the full remainder).
+    pub complete: bool,
+}
+
+const OPEN_TAG: &str = "<tool_calls";
+const CLOSE_TAG: &str = "</tool_calls>";
+
+impl StreamSieve {
+    /// Builds a sieve for the tools this request declared.
+    #[must_use]
+    pub fn new(config: &ToolConfig) -> Self {
+        Self {
+            available: config.definitions.iter().map(|d| d.name.clone()).collect(),
+            buffer: String::new(),
+            capturing: false,
+            done: false,
+        }
+    }
+
+    /// The declared names as a borrowed allow-list, which is what the scanner
+    /// takes (it runs per delta, so it borrows rather than clones).
+    fn allow(&self) -> BTreeSet<&str> {
+        self.available.iter().map(String::as_str).collect()
+    }
+
+    /// Feeds one upstream delta.
+    pub fn feed(&mut self, chunk: &str) -> SieveOutput {
+        if self.done || chunk.is_empty() {
+            return SieveOutput { safe_text: chunk.to_string(), ..Default::default() };
+        }
+        let mut combined = std::mem::take(&mut self.buffer);
+        combined.push_str(chunk);
+
+        if !self.capturing {
+            let lower = combined.to_ascii_lowercase();
+            match lower.find(OPEN_TAG) {
+                None => {
+                    let (safe, pending) = split_open_prefix(&combined);
+                    self.buffer = pending;
+                    return SieveOutput { safe_text: safe, ..Default::default() };
+                }
+                Some(index) => {
+                    self.capturing = true;
+                    self.buffer = combined[index..].to_string();
+                    combined.truncate(index);
+                }
+            }
+        }
+
+        let lower = self.buffer.to_ascii_lowercase();
+        let Some(end) = lower.find(CLOSE_TAG) else {
+            // Still inside the block: hold it, but let the text before it through.
+            return SieveOutput { safe_text: combined, ..Default::default() };
+        };
+        let end = end + CLOSE_TAG.len();
+        let mut raw = self.buffer[..end].to_string();
+        let remainder = self.buffer[end..].to_string();
+        let parsed = parse_with(&self.allow(), &raw);
+        self.buffer.clear();
+        self.capturing = false;
+        self.done = !parsed.calls.is_empty();
+        if parsed.calls.is_empty() {
+            // Unusable block: give the model's own words back rather than
+            // swallowing an answer the user can still use.
+            raw.push_str(&remainder);
+            return SieveOutput {
+                safe_text: format!("{combined}{raw}"),
+                calls: Vec::new(),
+                complete: true,
+            };
+        }
+        SieveOutput { safe_text: combined, calls: parsed.calls, complete: true }
+    }
+
+    /// Releases whatever the stream ended holding.
+    ///
+    /// An unfinished block (the model stopped mid-call, or the socket closed)
+    /// still gets parsed: a truncated-but-valid block is a usable call, and
+    /// anything else is released as text.
+    pub fn flush(&mut self) -> SieveOutput {
+        if self.done || self.buffer.is_empty() {
+            return SieveOutput::default();
+        }
+        let raw = std::mem::take(&mut self.buffer);
+        let parsed = parse_with(&self.allow(), &raw);
+        if !parsed.calls.is_empty() {
+            self.done = true;
+            return SieveOutput { safe_text: String::new(), calls: parsed.calls, complete: true };
+        }
+        SieveOutput { safe_text: raw, calls: Vec::new(), complete: parsed.saw_syntax }
+    }
+}
+
+/// Holds back a trailing prefix of `<tool_calls` so a tag split across two
+/// deltas is not streamed as text and then duplicated by the block.
+fn split_open_prefix(value: &str) -> (String, String) {
+    let lower = value.to_ascii_lowercase();
+    let max = lower.len().min(OPEN_TAG.len() - 1);
+    for size in (1..=max).rev() {
+        if lower.ends_with(&OPEN_TAG[..size]) {
+            let cut = value.len() - size;
+            return (value[..cut].to_string(), value[cut..].to_string());
+        }
+    }
+    (value.to_string(), String::new())
+}
+
+static NAME_OK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("static pattern"));
+static SYNTAX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)<tool_calls|<tool_call|<function_call|<invoke\s|"tool_calls"\s*:"#)
+        .expect("static pattern")
+});
+static ROOT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<tool_calls\s*>(.*?)</tool_calls\s*>").expect("static pattern")
+});
+static CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<tool_call\s*>(.*?)</tool_call\s*>").expect("static pattern")
+});
+static NAME_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<tool_name\s*>(.*?)</tool_name\s*>").expect("static pattern")
+});
+static PARAMS_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<parameters\s*>(.*?)</parameters\s*>").expect("static pattern")
+});
+static FUNCTION_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<function_call\s*>(.*?)</function_call\s*>").expect("static pattern")
+});
+static NAME_TAG_F: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<name\s*>(.*?)</name\s*>").expect("static pattern")
+});
+static ARGS_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<arguments\s*>(.*?)</arguments\s*>").expect("static pattern")
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Map;
+
+    fn weather_tool() -> Tool {
+        Tool {
+            r#type: Some("function".into()),
+            function: FunctionDefinition {
+                name: "get_weather".into(),
+                description: Some("Weather for a city".into()),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                })),
+            },
+        }
+    }
+
+    fn config(choice: Option<&ToolChoice>, parallel: Option<bool>) -> ToolConfig {
+        ToolConfig::from_request(Some(&vec![weather_tool()]), choice, parallel)
+            .expect("config must validate")
+    }
+
+    #[test]
+    fn auto_injection_carries_the_contract_and_the_prompt() {
+        let injected = config(None, None).inject("what is the weather?");
+        assert!(injected.starts_with("[system]\n"));
+        assert!(injected.contains("Tool: get_weather"));
+        assert!(injected.contains("Description: Weather for a city"));
+        assert!(injected.contains("<tool_calls>"));
+        assert!(injected.contains(
+            "WHEN TO CALL: Call a tool when it is clearly needed. Otherwise respond in plain text."
+        ));
+        assert!(injected.ends_with("what is the weather?"));
+    }
+
+    #[test]
+    fn named_choice_forces_that_tool() {
+        let forced = ToolChoice::Named {
+            r#type: "function".into(),
+            function: crate::types::openai::NamedFunction { name: "get_weather".into() },
+        };
+        let injected = config(Some(&forced), None).inject("hi");
+        assert!(injected.contains(
+            "WHEN TO CALL: You MUST call the tool named \"get_weather\" and must not write a plain-text reply."
+        ));
+    }
+
+    #[test]
+    fn required_choice_matches_the_reference_wording() {
+        let injected = config(Some(&ToolChoice::Mode("required".into())), None).inject("hi");
+        assert!(injected.contains(
+            "WHEN TO CALL: You MUST call at least one available tool and must not write a plain-text reply."
+        ));
+    }
+
+    #[test]
+    fn none_injects_nothing() {
+        let cfg = config(Some(&ToolChoice::Mode("none".into())), None);
+        assert_eq!(cfg.inject("hi"), "hi");
+        assert!(cfg.disabled());
+    }
+
+    #[test]
+    fn no_tools_means_no_block() {
+        let cfg = ToolConfig::from_request(None, None, None).expect("valid");
+        assert!(cfg.is_empty());
+        assert_eq!(cfg.inject("hi"), "hi");
+    }
+
+    #[test]
+    fn parses_the_xml_block_and_strips_it_from_the_text() {
+        let cfg = config(None, None);
+        let answer = "Let me check.\n<tool_calls>\n  <tool_call>\n    <tool_name>get_weather</tool_name>\n    <parameters>{\"city\": \"Perm\"}</parameters>\n  </tool_call>\n</tool_calls>";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].function.name, "get_weather");
+        assert_eq!(parsed.calls[0].function.arguments, r#"{"city":"Perm"}"#);
+        assert!(parsed.calls[0].id.as_deref().is_some_and(|id| id.starts_with("call_")));
+        assert_eq!(parsed.calls[0].index, Some(0));
+        assert_eq!(parsed.text, "Let me check.");
+        assert!(parsed.saw_syntax);
+    }
+
+    #[test]
+    fn parses_several_calls_in_one_block() {
+        let cfg = ToolConfig::from_request(
+            Some(&vec![
+                weather_tool(),
+                Tool {
+                    r#type: Some("function".into()),
+                    function: FunctionDefinition {
+                        name: "get_time".into(),
+                        description: None,
+                        parameters: None,
+                    },
+                },
+            ]),
+            None,
+            Some(true),
+        )
+        .expect("valid");
+        let answer = "<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call><tool_call><tool_name>get_time</tool_name><parameters>{}</parameters></tool_call></tool_calls>";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 2);
+        assert_eq!(parsed.calls[1].function.name, "get_time");
+        assert_eq!(parsed.calls[1].index, Some(1));
+        assert!(parsed.text.is_empty());
+    }
+
+    #[test]
+    fn drops_calls_to_undeclared_functions() {
+        let cfg = config(None, None);
+        let answer = "<tool_calls><tool_call><tool_name>run_shell</tool_name><parameters>{\"cmd\":\"rm -rf /\"}</parameters></tool_call></tool_calls>";
+        let parsed = cfg.parse(answer);
+        assert!(parsed.calls.is_empty(), "an invented tool must never be forwarded");
+        assert!(parsed.saw_syntax);
+    }
+
+    #[test]
+    fn drops_arguments_that_are_not_a_json_object() {
+        let cfg = config(None, None);
+        let answer = "<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>city=Perm</parameters></tool_call></tool_calls>";
+        let parsed = cfg.parse(answer);
+        assert!(parsed.calls.is_empty());
+    }
+
+    #[test]
+    fn missing_parameters_default_to_an_empty_object() {
+        let cfg = config(None, None);
+        let answer = "<tool_calls><tool_call><tool_name>get_weather</tool_name></tool_call></tool_calls>";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].function.arguments, "{}");
+    }
+
+    #[test]
+    fn parses_the_function_call_spelling() {
+        let cfg = config(None, None);
+        let answer = "checking<function_call><name>get_weather</name><arguments>{\"city\":\"Perm\"}</arguments></function_call>";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].function.name, "get_weather");
+        assert_eq!(parsed.text, "checking");
+    }
+
+    #[test]
+    fn parses_a_bare_json_envelope() {
+        let cfg = config(None, None);
+        let answer = "sure: {\"tool_calls\":[{\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Perm\\\"}\"}}]}";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].function.arguments, r#"{"city":"Perm"}"#);
+        assert_eq!(parsed.text, "sure:");
+    }
+
+    #[test]
+    fn prose_without_syntax_is_returned_untouched() {
+        let cfg = config(None, None);
+        let parsed = cfg.parse("It is -12 degrees in Perm.");
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, "It is -12 degrees in Perm.");
+        assert!(!parsed.saw_syntax);
+    }
+
+    #[test]
+    fn rendering_previous_calls_matches_the_injected_convention() {
+        let calls = vec![ToolCall {
+            id: Some("call_1".into()),
+            r#type: Some("function".into()),
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: "{\"city\": \"Perm\"}".into(),
+            },
+            index: None,
+        }];
+        let rendered = render_calls_xml(&calls);
+        assert!(rendered.starts_with("<tool_calls>"));
+        assert!(rendered.contains("<tool_name>get_weather</tool_name>"));
+        assert!(rendered.contains(r#"<parameters>{"city":"Perm"}</parameters>"#));
+        assert!(rendered.ends_with("</tool_calls>"));
+    }
+
+    #[test]
+    fn a_tool_of_another_type_is_named_in_the_error() {
+        // `web_search` tools have no `function`, and the caller should be told
+        // that this type is unsupported rather than that a field is missing.
+        let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{"type": "web_search"}]))
+            .expect("must parse");
+        assert_eq!(
+            ToolConfig::from_request(Some(&tools), None, None),
+            Err(ToolConfigError::UnsupportedToolType("web_search".into()))
+        );
+    }
+
+    #[test]
+    fn duplicate_and_invalid_names_are_rejected() {
+        let dup = vec![weather_tool(), weather_tool()];
+        assert_eq!(
+            ToolConfig::from_request(Some(&dup), None, None),
+            Err(ToolConfigError::DuplicateName("get_weather".into()))
+        );
+        let bad = vec![Tool {
+            r#type: Some("function".into()),
+            function: FunctionDefinition {
+                name: "has space".into(),
+                description: None,
+                parameters: None,
+            },
+        }];
+        assert_eq!(
+            ToolConfig::from_request(Some(&bad), None, None),
+            Err(ToolConfigError::InvalidName("has space".into()))
+        );
+    }
+
+    #[test]
+    fn forcing_an_undeclared_tool_is_rejected() {
+        let forced = ToolChoice::Named {
+            r#type: "function".into(),
+            function: crate::types::openai::NamedFunction { name: "nope".into() },
+        };
+        assert_eq!(
+            ToolConfig::from_request(Some(&vec![weather_tool()]), Some(&forced), None),
+            Err(ToolConfigError::InvalidName("nope".into()))
+        );
+    }
+
+    #[test]
+    fn html_entities_inside_parameters_are_decoded() {
+        let cfg = config(None, None);
+        let answer = "<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"A &amp; B\"}</parameters></tool_call></tool_calls>";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls[0].function.arguments, r#"{"city":"A & B"}"#);
+    }
+
+    #[test]
+    fn parallel_defaults_to_allowed_and_is_reported() {
+        assert!(config(None, None).parallel());
+        assert!(!config(None, Some(false)).parallel());
+    }
+
+    #[test]
+    fn empty_parameters_object_survives_json_fallback() {
+        let cfg = ToolConfig::from_request(
+            Some(&vec![Tool {
+                r#type: Some("function".into()),
+                function: FunctionDefinition {
+                    name: "ping".into(),
+                    description: None,
+                    parameters: Some(serde_json::json!({"type": "object"})),
+                },
+            }]),
+            None,
+            None,
+        )
+        .expect("valid");
+        let parsed = cfg.parse("{\"tool_calls\":[{\"name\":\"ping\",\"parameters\":{}}]}");
+        assert_eq!(parsed.calls.len(), 1);
+        let args: Map<String, Value> =
+            serde_json::from_str(&parsed.calls[0].function.arguments).expect("object");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn sieve_streams_plain_text_immediately() {
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let out = sieve.feed("It is ");
+        assert_eq!(out.safe_text, "It is ");
+        assert!(out.calls.is_empty());
+        assert!(!out.complete);
+        let out = sieve.feed("-12 in Perm.");
+        assert_eq!(out.safe_text, "-12 in Perm.");
+        assert!(sieve.flush().safe_text.is_empty());
+    }
+
+    #[test]
+    fn sieve_holds_a_tag_split_across_deltas_and_never_leaks_xml() {
+        let mut sieve = StreamSieve::new(&config(None, None));
+        assert_eq!(sieve.feed("Checking").safe_text, "Checking");
+        // A completing chunk of the opening tag must be held, not streamed.
+        let held = sieve.feed("<tool_");
+        assert_eq!(held.safe_text, "");
+        let out = sieve.feed("calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>");
+        assert_eq!(out.safe_text, "");
+        assert!(out.complete);
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].function.name, "get_weather");
+    }
+
+    #[test]
+    fn sieve_releases_an_unusable_block_as_text() {
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let out = sieve.feed("<tool_calls><tool_call><tool_name>run_shell</tool_name><parameters>{}</parameters></tool_call></tool_calls>");
+        assert!(out.calls.is_empty(), "undeclared tool must not be dispatched");
+        assert!(out.complete);
+        assert!(out.safe_text.contains("<tool_name>run_shell</tool_name>"), "text must be preserved: {}", out.safe_text);
+    }
+
+    #[test]
+    fn sieve_flush_releases_a_block_cut_off_mid_call() {
+        // The stream ended inside the block. Without the closing tag there is no
+        // way to know the call was finished, so it is released as text: inventing
+        // a call from a fragment would hand the client half an argument list.
+        let mut sieve = StreamSieve::new(&config(None, None));
+        sieve.feed("<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters>");
+        let out = sieve.flush();
+        assert!(out.calls.is_empty());
+        assert!(out.safe_text.contains("<tool_name>get_weather</tool_name>"));
+    }
+
+    #[test]
+    fn sieve_flush_releases_an_unfinished_block_without_calls() {
+        let mut sieve = StreamSieve::new(&config(None, None));
+        sieve.feed("answer then <tool_calls><tool_call>oops");
+        let out = sieve.flush();
+        assert!(out.calls.is_empty());
+        assert!(out.safe_text.starts_with("<tool_calls><tool_call>oops"));
+    }
+
+    #[test]
+    fn sieve_stops_holding_once_a_call_was_found() {
+        let mut sieve = StreamSieve::new(&config(None, None));
+        sieve.feed("<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>");
+        let out = sieve.feed("trailing note");
+        assert_eq!(out.safe_text, "trailing note");
+    }
+}

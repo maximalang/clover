@@ -1,11 +1,14 @@
 mod claude_code;
 mod claude_web;
+mod dispatch;
 mod config;
 mod error;
 mod misc;
 pub use claude_code::{api_claude_code, api_claude_code_count_tokens};
 /// Message handling endpoints for creating and managing chat conversations
 pub use claude_web::api_claude_web;
+/// Provider dispatch for the OpenAI chat endpoint
+pub use dispatch::api_oai_chat;
 /// Configuration related endpoints for retrieving and updating Clewdr settings
 pub use config::{api_get_config, api_post_config};
 pub use error::ApiError;

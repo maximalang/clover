@@ -1,0 +1,5 @@
+{"session_id":"conv-2","event":{"type":"session.created","client_event_id":"evt_init_test"}}
+{"session_id":"conv-2","event":{"type":"conversation.attached","conversation":{"id":"conv-2"}}}
+{"session_id":"conv-2","event":{"type":"response.chunk","chunk":{"text":{"text":"Checking the forecast.","channel":"CHANNEL_ASSISTANT_RESPONSE"}}}}
+{"session_id":"conv-2","event":{"type":"response.chunk","chunk":{"text":{"text":"<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>","channel":"CHANNEL_ASSISTANT_RESPONSE"}}}}
+{"session_id":"conv-2","event":{"type":"response.done","response":{"id":"resp-2","status":"completed"}}}

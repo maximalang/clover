@@ -16,7 +16,7 @@ mod tests {
         ContentBlock, CreateMessageParams as ClaudeCreateMessageParams, ImageSource, ImageUrl,
         Message, MessageContent, Role,
     };
-    use clewdr::types::oai::CreateMessageParams as OaiCreateMessageParams;
+    use clover::types::oai::CreateMessageParams as OaiCreateMessageParams;
 
     #[test]
     fn test_image_source_from_data_url_png() {
