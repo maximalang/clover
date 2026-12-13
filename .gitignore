@@ -13,6 +13,7 @@ target/
 # scratch paths in .git/info/exclude instead of here.
 /config.toml
 /clewdr*.toml
+/clover*.toml
 /*.txt
 /cline_docs
 /log/

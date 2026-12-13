@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::{Args, config::ClewdrConfig};
 
-pub const CONFIG_NAME: &str = "clewdr.toml";
+pub const CONFIG_NAME: &str = "clover.toml";
 pub const CLAUDE_ENDPOINT: &str = "https://api.anthropic.com/";
 #[allow(dead_code)]
 pub const CLAUDE_CONSOLE_ENDPOINT: &str = "https://console.anthropic.com/";

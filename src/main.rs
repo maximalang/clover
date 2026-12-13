@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 
-use clewdr::{
+use clover::{
     self, FIG, IS_DEBUG,
     config::{CLEWDR_CONFIG, CONFIG_PATH, LOG_DIR},
     error::ClewdrError,
@@ -101,7 +101,7 @@ async fn main() -> Result<(), ClewdrError> {
     #[cfg(feature = "portable")]
     {
         use tracing::warn;
-        let updater = clewdr::services::update::ClewdrUpdater::new()?;
+        let updater = clover::services::update::ClewdrUpdater::new()?;
         if let Err(e) = updater.check_for_updates().await {
             warn!("Update check failed: {}", e);
         }
@@ -115,7 +115,7 @@ async fn main() -> Result<(), ClewdrError> {
     // create a TCP listener
     let addr = CLEWDR_CONFIG.load().address();
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let router = clewdr::router::RouterBuilder::new()
+    let router = clover::router::RouterBuilder::new()
         .with_default_setup()
         .build();
     // serve the application

@@ -545,7 +545,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
-name = "clewdr"
+name = "clewdr-frontend"
+version = "0.1.0"
+dependencies = [
+ "clewdr-types",
+ "console_error_panic_hook",
+ "console_log",
+ "gloo-net 0.7.0",
+ "gloo-timers",
+ "js-sys",
+ "leptos",
+ "leptos_meta",
+ "log",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "clewdr-types"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "clover"
 version = "0.13.8"
 dependencies = [
  "anthropic-wire",
@@ -593,36 +623,6 @@ dependencies = [
  "wreq-util",
  "xxhash-rust",
  "zip",
-]
-
-[[package]]
-name = "clewdr-frontend"
-version = "0.1.0"
-dependencies = [
- "clewdr-types",
- "console_error_panic_hook",
- "console_log",
- "gloo-net 0.7.0",
- "gloo-timers",
- "js-sys",
- "leptos",
- "leptos_meta",
- "log",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "clewdr-types"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
 ]
 
 [[package]]

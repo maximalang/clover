@@ -12,8 +12,13 @@ use serde::de::DeserializeOwned;
 use toml::{Table, Value};
 use tracing::warn;
 
-/// The environment variable prefix that marks a config override.
-const ENV_PREFIX: &str = "CLEWDR_";
+/// The environment variable prefixes that mark a config override.
+///
+/// `CLOVER_` is this fork's own name; `CLEWDR_` is still read because every
+/// deployment of the upstream engine sets it and dropping it would silently
+/// move a running instance's port or password back to the defaults. When both
+/// are set for the same key, `CLOVER_` wins.
+const ENV_PREFIXES: [&str; 2] = ["CLEWDR_", "CLOVER_"];
 
 /// The cookie fields, which are parsed per-entry rather than with the rest of
 /// the config so that one bad cookie cannot take the whole file down with it.
@@ -57,11 +62,22 @@ where
     };
 
     let string_field = Value::String(String::new());
-    for (key, value) in env {
-        let Some(key) = strip_prefix(key.as_ref()) else {
+    // Collected up front so the legacy prefix can be applied before the product
+    // one: iteration order of the process environment is not defined, and a
+    // `CLOVER_PORT` that loses to `CLEWDR_PORT` at random would be a bug that
+    // only shows up on some hosts.
+    let vars: Vec<(String, String)> = env
+        .into_iter()
+        .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+        .collect();
+    let ordered = ENV_PREFIXES
+        .iter()
+        .flat_map(|prefix| vars.iter().map(move |(k, v)| (*prefix, k.as_str(), v.as_str())));
+    for (prefix, key, raw) in ordered {
+        let Some(key) = strip_prefix(prefix, key) else {
             continue;
         };
-        let raw = value.into();
+        let raw = raw;
         // The template holds no entry for a field whose default is `None`,
         // since TOML has no null to write. Every such field in the config is
         // string-shaped, and the config's own
@@ -71,7 +87,7 @@ where
             settings.insert(key, value);
         } else {
             warn!(
-                "Ignoring {ENV_PREFIX}{}: {raw:?} is not a valid {}",
+                "Ignoring {prefix}{}: {raw:?} is not a valid {}",
                 key.to_uppercase(),
                 target.type_str()
             );
@@ -97,16 +113,16 @@ where
     }
 }
 
-/// Strips the `CLEWDR_` prefix and normalises the key, or returns `None` for a
-/// variable that is not ours.
+/// Strips `prefix` and normalises the key, or returns `None` for a variable
+/// that is not ours.
 ///
 /// The comparison ignores case, matching the previous loader: shells and
 /// container runtimes are not consistent about it.
-fn strip_prefix(name: &str) -> Option<String> {
+fn strip_prefix(prefix: &str, name: &str) -> Option<String> {
     name.len()
-        .checked_sub(ENV_PREFIX.len())
-        .filter(|_| name[..ENV_PREFIX.len()].eq_ignore_ascii_case(ENV_PREFIX))
-        .map(|_| name[ENV_PREFIX.len()..].to_ascii_lowercase())
+        .checked_sub(prefix.len())
+        .filter(|_| name[..prefix.len()].eq_ignore_ascii_case(prefix))
+        .map(|_| name[prefix.len()..].to_ascii_lowercase())
 }
 
 /// Unwraps a value that is written as a quoted string, leaving anything else

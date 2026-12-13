@@ -1,0 +1,26 @@
+Clover
+======
+
+Clover is a fork of ClewdR v0.13.8 — https://github.com/Xerxes-2/clewdr
+Upstream author: Xerxes-2. Upstream license: AGPL-3.0.
+
+The engine in this repository (Claude "leaf" today, other providers added as
+separate modules under src/providers/) is distributed under the same terms as
+upstream: GNU Affero General Public License v3.0. See LICENSE, which is the
+upstream file, unmodified.
+
+Fork-specific changes are marked in git history, not by rewriting upstream
+modules. Files that upstream owns keep their upstream names (the internal
+crates `clewdr-types`, `clewdr-frontend` and `anthropic-wire`) so that a rebase
+onto a newer upstream release stays a merge instead of a rewrite.
+
+Third-party components and their licenses are listed in Cargo.lock as usual;
+the notable non-Rust references used for behaviour (not code) were:
+
+  * chenyme/grok2api (MIT) — Grok web endpoint behaviour
+  * ikhsan3adi/gemini-web2api (MIT) — Gemini web endpoint behaviour
+  * pythc/chatgpt-web-gateway (MIT) — ChatGPT web endpoint behaviour
+
+No code from those projects is copied into this tree. They are read for wire
+formats, field names and error semantics, and the Rust modules are written
+from the recorded fixtures.
