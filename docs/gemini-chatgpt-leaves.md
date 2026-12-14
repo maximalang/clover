@@ -3,22 +3,12 @@
 Status: planned. Claude account remains blocked on Anthropic's verification portal;
 these two leaves do not depend on it.
 
-## Why this is now a small job
+## How the upstream code is taken
 
-Two MIT-licensed Rust projects already speak these protocols. Neither is a fork
-obligation (MIT is compatible with this AGPL engine), and both are Rust, so they
-drop in as modules instead of becoming another Python sidecar — which the project
-rules forbid.
-
-| Site | Reference | What it gives us | Licence |
-| --- | --- | --- | --- |
-| gemini.google.com | `11philip22/gemini-chat-api-rs` (crate `gemini-chat-api`) | Cookie auth (`__Secure-1PSID` + `__Secure-1PSIDTS`), `SNlM0e`/`bl`/`f.sid` scraping, `StreamGenerate` request shape, `)]}'` chunk parsing, conversation continuation, image upload | MIT |
-| chatgpt.com | `utksh1/conduit` | Sentinel handshake (`prepare`/`finalize`), proof-of-work in both the current prekey scheme and the legacy SHA3-512 scheme, session warmup, chunked-cookie handling, cf cookie preservation, SSE relay | MIT |
-
-Both must be read before trusting: they are small, single-author projects, and the
-sites they target change without notice. The rule is the same as for Grok — port
-the *behaviour* into our leaf, keep our own account store, our own fingerprint
-policy and our own tests; never call their binaries.
+Decided in [adr-0001-leaf-dependencies.md](adr-0001-leaf-dependencies.md): Gemini
+as a pinned crates.io dependency behind our adapter, ChatGPT as a pinned vendored
+snapshot of `conduit`'s `auth/` and `chatgpt/` modules, refreshed only by
+`scripts/sync-vendor.sh`. Nothing is copied into `src/`.
 
 ## What the engine needs first
 
