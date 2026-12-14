@@ -74,12 +74,15 @@ pub struct AddAccount {
     /// Proxy URL this account leaves through; omit for the host's own network.
     #[serde(default)]
     pub egress: Option<String>,
-    /// Gemini only: `__Secure-1PSID`. Ignored for the other leaves.
+    /// Gemini only: `__Secure-1PSID`, when pasted as its own field.
     #[serde(default)]
     pub psid: Option<String>,
     /// Gemini only: `__Secure-1PSIDTS`. Optional — the site rotates it.
     #[serde(default)]
     pub psidts: Option<String>,
+    /// Gemini only: which Google login under `/u/<n>`, for an account with several.
+    #[serde(default)]
+    pub auth_user: Option<String>,
     /// Gemini only: does this account have a paid Google plan?
     #[serde(default)]
     pub advanced: bool,
@@ -333,11 +336,11 @@ async fn add_gemini(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     use crate::providers::gemini::config::GeminiAccount;
 
-    // The cookies arrive in whichever field the person filled: a Gemini paste is
-    // usually `__Secure-1PSID=...; __Secure-1PSIDTS=...` in one line, so `cookie`
-    // is accepted as a whole header and split here rather than asking a human to
-    // take it apart by hand.
-    let (psid, psidts) = split_gemini_cookies(
+    // A Gemini account is a cookie header, not a token: the site signs requests with
+    // `SAPISID` as well as holding the session in `__Secure-1PSID`. So a full paste
+    // is kept whole, and the two-field form is assembled into a header rather than
+    // asking a human to take it apart by hand.
+    let cookie = assemble_gemini_cookie(
         body.psid.as_deref().unwrap_or_default(),
         body.psidts.as_deref().unwrap_or_default(),
         &body.cookie,
@@ -349,8 +352,13 @@ async fn add_gemini(
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .map(str::to_string),
-        psid,
-        psidts,
+        cookie,
+        auth_user: body
+            .auth_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|user| !user.is_empty())
+            .map(str::to_string),
         egress: body
             .egress
             .as_deref()
@@ -359,7 +367,15 @@ async fn add_gemini(
             .map(str::to_string),
         advanced: body.advanced,
     };
-    candidate.validate().map_err(ApiError::bad_request)?;
+    // Refuse here, with the missing cookie named, rather than on the first request.
+    crate::providers::gemini::web::Session {
+        label: candidate.display_name().to_string(),
+        cookie: candidate.cookie.clone(),
+        auth_user: candidate.auth_user.clone(),
+        egress: candidate.egress.clone(),
+    }
+    .validate()
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
     let config = CLEWDR_CONFIG.load();
     let mut accounts = config.gemini_accounts.clone();
@@ -410,33 +426,23 @@ async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiEr
     Ok(Json(json!({ "removed": id })))
 }
 
-/// Pulls the two Gemini cookies out of whatever the caller pasted.
+/// Builds the cookie header from whatever the caller pasted.
 ///
-/// A Gemini session is pasted as a header (`__Secure-1PSID=...; __Secure-1PSIDTS=...`)
-/// far more often than as two clean values, so a bare `cookie` field is parsed for
-/// both names before falling back to treating it as the PSID itself.
-fn split_gemini_cookies(psid: &str, psidts: &str, cookie: &str) -> (String, String) {
+/// Three shapes arrive in practice: a whole browser header (keep it — it carries
+/// `SAPISID`, which the request signature needs), two clean fields, or one bare
+/// value that is the session cookie. All three end up as a header.
+fn assemble_gemini_cookie(psid: &str, psidts: &str, cookie: &str) -> String {
     if !psid.trim().is_empty() {
-        return (psid.trim().to_string(), psidts.trim().to_string());
-    }
-    let mut found_psid = String::new();
-    let mut found_psidts = String::new();
-    for part in cookie.split(';') {
-        let Some((name, value)) = part.split_once('=') else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"');
-        match name.trim() {
-            "__Secure-1PSID" => found_psid = value.to_string(),
-            "__Secure-1PSIDTS" => found_psidts = value.to_string(),
-            _ => {}
+        let mut header = format!("__Secure-1PSID={}", psid.trim());
+        if !psidts.trim().is_empty() {
+            header.push_str(&format!("; __Secure-1PSIDTS={}", psidts.trim()));
         }
+        return header;
     }
-    if !found_psid.is_empty() {
-        return (found_psid, found_psidts);
+    if cookie.contains('=') {
+        return cookie.trim().to_string();
     }
-    // A bare value with no name at all: treat it as the session cookie.
-    (cookie.trim().to_string(), psidts.trim().to_string())
+    format!("__Secure-1PSID={}", cookie.trim())
 }
 
 /// Writes the configuration back to disk with the current cookies.
@@ -539,30 +545,31 @@ mod tests {
         assert!(account.validate().is_err());
     }
     #[test]
-    fn a_pasted_gemini_header_yields_both_cookies() {
-        let (psid, psidts) = split_gemini_cookies(
+    fn a_pasted_header_is_kept_whole_because_it_carries_the_signing_cookie() {
+        // Attaching only PSID would drop `SAPISID`, which the request signature is
+        // built from — an account that looks configured and cannot send anything.
+        let header = assemble_gemini_cookie(
             "",
             "",
-            "__Secure-1PSID=g.a000xyz; __Secure-1PSIDTS=sidts.abc; NID=511",
+            "__Secure-1PSID=g.a000xyz; SAPISID=sign-me; NID=511",
         );
-        assert_eq!(psid, "g.a000xyz");
-        assert_eq!(psidts, "sidts.abc");
+        assert!(header.contains("__Secure-1PSID=g.a000xyz"), "{header}");
+        assert!(header.contains("SAPISID=sign-me"), "{header}");
     }
 
     #[test]
-    fn two_clean_fields_win_over_the_header() {
-        let (psid, psidts) =
-            split_gemini_cookies(" clean-psid ", " clean-psidts ", "__Secure-1PSID=ignored");
-        assert_eq!(psid, "clean-psid");
-        assert_eq!(psidts, "clean-psidts");
+    fn two_clean_fields_are_assembled_into_a_header() {
+        let header = assemble_gemini_cookie(" clean-psid ", " clean-psidts ", "");
+        assert_eq!(header, "__Secure-1PSID=clean-psid; __Secure-1PSIDTS=clean-psidts");
     }
 
     #[test]
     fn a_bare_value_is_taken_as_the_session_cookie() {
-        // People paste the value alone all the time; that is a usable account.
-        let (psid, psidts) = split_gemini_cookies("", "", " g.a000bare ");
-        assert_eq!(psid, "g.a000bare");
-        assert!(psidts.is_empty());
+        // People paste the value alone all the time; that is a usable start.
+        assert_eq!(
+            assemble_gemini_cookie("", "", " g.a000bare "),
+            "__Secure-1PSID=g.a000bare"
+        );
     }
 
 }

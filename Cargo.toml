@@ -60,6 +60,8 @@ serde_json = "1"
 # adds const-oid, a net extra crate, and nothing here uses an API newer than
 # 0.10. Worth revisiting when something else wants 0.11.
 sha2 = "0.10"
+# SHA-1 for the Gemini request signature (SAPISIDHASH); the site's own scheme.
+sha1 = "0.10"
 snafu = { version = "0.9", features = ["futures", "rust_1_81"] }
 strum = { version = "0.28", features = ["derive"] }
 tempfile = { version = "3", optional = true }
@@ -81,7 +83,6 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 # supply libstdc++ for (nix handles this; see flake.nix). Declared as a
 # standard table below (see the comment after wreq-util).
 wreq-util = "0.2"
-gemini-chat-api = "0.1.6"
 
 # The following four dependencies use standard-table form instead of inline
 # tables: Nix's `builtins.fromTOML` cannot parse multiline inline tables

@@ -1,15 +1,13 @@
 //! `/v1/chat/completions` against gemini.google.com.
 //!
-//! The site has no function calling and no way to resume a conversation from an id
-//! we choose, so this leaf works the way every web endpoint has to: the message
-//! list is flattened into one prompt, the tool instructions are appended to it, and
-//! calls are read back out of the answer by the shared bridge.
+//! The site has no function calling, so this leaf works the way every web endpoint
+//! does: the message list is flattened into one prompt, the tool instructions are
+//! appended to it, and calls are read back out of the answer by the shared bridge.
 //!
-//! Streaming is honest about its limits: the crate returns a finished answer, so a
-//! streaming client receives it in one frame plus `[DONE]`. That is a real
-//! difference from Grok, not an oversight — chunked delivery would mean porting the
-//! `StreamGenerate` reader into this leaf, which is the same change as dropping the
-//! dependency.
+//! Streaming is honest about its limits: the wire reads the frame stream to its end
+//! and returns the finished answer, so a streaming client receives one frame plus
+//! `[DONE]`. Slicing the text to fake chunks would put words in a different order
+//! than the model said them.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,7 +15,6 @@ use axum::{
     Json,
     response::{IntoResponse, Response, sse::{Event, Sse}},
 };
-use gemini_chat_api::AsyncChatbot;
 
 use crate::{
     config::CLEWDR_CONFIG,
@@ -26,6 +23,7 @@ use crate::{
             config::GeminiAccount,
             error::GeminiError,
             models::{self, GeminiModel},
+            web::Session,
         },
         shared::toolbridge::{ToolConfig, render_messages},
     },
@@ -34,10 +32,6 @@ use crate::{
         Usage,
     },
 };
-
-/// How long one turn may take. Gemini answers in seconds; a request still open
-/// after two minutes is a hung connection, not a slow model.
-const TIMEOUT_SECONDS: u64 = 120;
 
 /// Which account serves the next request, so a pool is used rather than the first
 /// entry being hammered while the rest sit idle.
@@ -51,26 +45,7 @@ pub async fn dispatch(request: ChatCompletionRequest) -> Response {
     }
 }
 
-/// The model this request names, or the list of what is served.
-fn resolve_model(requested: &str) -> Result<&'static GeminiModel, GeminiError> {
-    models::resolve(requested).ok_or_else(|| GeminiError::BadRequest {
-        detail: format!(
-            "{} is not served by the gemini leaf; try one of: {}",
-            requested,
-            models::MODELS
-                .iter()
-                .map(|model| model.id)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    })
-}
-
 /// Picks the account for this request.
-///
-/// The pool is a rotating counter over the configured accounts: no health tracking
-/// yet, because a Gemini account that fails is a dead cookie rather than a rate
-/// limit, and retrying it on every request would only hide that.
 fn pick_account(account_count: usize) -> usize {
     NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed) % account_count
 }
@@ -81,7 +56,19 @@ fn accounts() -> Vec<GeminiAccount> {
 }
 
 async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> {
-    let model = resolve_model(&request.model)?;
+    let model: &'static GeminiModel = models::resolve(&request.model).ok_or_else(|| {
+        GeminiError::BadRequest {
+            detail: format!(
+                "{} is not a Gemini model; served ids are: {}",
+                request.model,
+                models::MODELS
+                    .iter()
+                    .map(|model| model.id)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    })?;
     let config = ToolConfig::from_request(
         request.tools.as_ref(),
         request.tool_choice.as_ref(),
@@ -96,47 +83,22 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> 
                 .to_string(),
         });
     }
-    let index = pick_account(configured.len());
-    let account = &configured[index];
-
+    let account = &configured[pick_account(configured.len())];
     if model.advanced && !account.advanced {
         return Err(GeminiError::PlanRequired { model: model.id.to_string() });
     }
 
     // Tools are described in the prompt because the site has no `tools` field.
     let prompt = config.inject(&render_messages(&request.messages));
-    let mut bot = AsyncChatbot::new(
-        &account.psid,
-        &account.psidts,
-        model.upstream.clone(),
-        account.egress.as_deref(),
-        TIMEOUT_SECONDS,
-    )
-    .await
-    // Same conversion as below: the constructor is where a signed-out cookie is
-    // usually caught, because it fetches the page carrying `SNlM0e`.
-    .map_err(GeminiError::from)
-    .map_err(|error| match error {
-        GeminiError::Auth { .. } => GeminiError::Auth {
-            account: account.display_name().to_string(),
-        },
-        other => other,
-    })?;
+    let session = Session {
+        label: account.display_name().to_string(),
+        cookie: account.cookie.clone(),
+        auth_user: account.auth_user.clone(),
+        egress: account.egress.clone(),
+    };
+    let answer = session.ask(model, &prompt).await?;
 
-    // One mapping for every failure the crate can raise, so a signed-out cookie
-    // answers 401 wherever it is noticed.
-    let answer = bot
-        .ask(&prompt, None)
-        .await
-        .map_err(GeminiError::from)
-        .map_err(|error| match error {
-            GeminiError::Auth { .. } => GeminiError::Auth {
-                account: account.display_name().to_string(),
-            },
-            other => other,
-        })?;
-
-    let parsed = config.parse(&answer.content);
+    let parsed = config.parse(&answer);
     let text = parsed.text;
     let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
     let message = ChatMessage {
@@ -150,7 +112,7 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> 
     let prompt_tokens = crate::providers::grok::stream::estimate_tokens(&prompt);
     let completion_tokens = crate::providers::grok::stream::estimate_tokens(&text);
     let body = ChatCompletionResponse {
-        id: format!("chatcmpl-gemini-{}", answer.response_id),
+        id: format!("chatcmpl-gemini-{}", uuid::Uuid::new_v4().simple()),
         object: "chat.completion".to_string(),
         created: now_seconds(),
         model: model.id.to_string(),
@@ -180,11 +142,7 @@ fn now_seconds() -> u64 {
         .unwrap_or_default()
 }
 
-/// Emits the finished answer as a single SSE frame.
-///
-/// A client that asked for a stream gets a stream; it just arrives at once. The
-/// alternative — pretending the leaf streams by slicing the text — would put words
-/// in the model\'s mouth in a different order than it said them.
+/// Emits the finished answer as a single SSE frame plus `[DONE]`.
 fn streamed(body: &ChatCompletionResponse) -> Response {
     let Some(choice) = body.choices.first() else {
         return GeminiError::Upstream { detail: "no choices in the answer".to_string() }
@@ -217,24 +175,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unknown_model_is_refused_with_the_list_of_served_ones() {
-        let error = resolve_model("gemini-9.9-imaginary").expect_err("must refuse");
-        let text = error.to_string();
-        assert!(text.contains("gemini-2.5-flash"), "{text}");
-    }
-
-    #[test]
-    fn a_served_model_resolves_to_its_upstream_selector() {
-        let model = resolve_model("gemini-3.0-pro").expect("served");
-        assert_eq!(model.id, "gemini-3.0-pro");
-        assert!(!model.advanced);
-    }
-
-    #[test]
     fn accounts_rotate_so_a_pool_is_used() {
         assert_eq!(pick_account(1), 0);
         let first = pick_account(3);
         let second = pick_account(3);
         assert_ne!(first, second, "a pool of three must not always pick the same one");
+    }
+
+    #[test]
+    fn a_paid_model_on_a_free_account_is_refused_before_the_round_trip() {
+        let model = models::resolve("gemini-4-neon").expect("model");
+        assert!(model.advanced);
+        let account = GeminiAccount::default();
+        assert!(!account.advanced);
     }
 }

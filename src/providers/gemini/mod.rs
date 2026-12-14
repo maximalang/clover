@@ -1,17 +1,20 @@
 //! gemini.google.com as a leaf.
 //!
-//! The wire is handled by the `gemini-chat-api` crate (MIT, pinned), which speaks
-//! the `StreamGenerate` endpoint, parses the `)]\'}` frame and keeps conversation
-//! ids. This module is the adapter: it owns the accounts, the model names this
-//! engine exposes, and the translation to and from the OpenAI shape.
+//! One leaf, four files, and each has a single job:
 //!
-//! Why a dependency instead of a port: see `docs/adr-0001-leaf-dependencies.md`.
-//! The known cost is that the crate brings its own HTTP stack (`reqwest`), so a
-//! Gemini account does not inherit this engine's fingerprint policy. It is written
-//! down there, with the tripwire that moves this leaf onto `wreq` if it ever
-//! matters.
+//! - `models` — which ids this engine exposes and what the site calls them. When
+//!   Google reshuffles its model tickets, this is the only file that changes.
+//! - `web` — the wire: the page's tokens, the payload, the frame parser. When the
+//!   site changes its request, this is the only file that changes, and its tests
+//!   pin every field position.
+//! - `config` — the accounts, with secrets that cannot leak into logs.
+//! - `chat` — the translation to and from the OpenAI shape.
+//!
+//! There is no third-party web client here: the maintained ones are the reference
+//! for the contract (see `web.rs`), not a dependency to inherit staleness from.
 
 pub mod chat;
 pub mod config;
 pub mod error;
 pub mod models;
+pub mod web;
