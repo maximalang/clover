@@ -218,7 +218,11 @@ impl ClaudeWebState {
         res.json::<Value>()
             .await
             .inspect_err(|e| {
-                warn!("fetch_web_usage: parse failed for {}: {}", cookie.cookie, e);
+                warn!(
+                    "fetch_web_usage: parse failed for {}: {}",
+                    cookie.cookie.redacted(),
+                    e
+                );
             })
             .ok()
     }

@@ -90,7 +90,7 @@ pub async fn api_post_cookie(
         return Err(ApiError::unauthorized());
     }
     c.reset_time = None;
-    info!("Cookie accepted: {}", c.cookie);
+    info!("Cookie accepted: {}", c.cookie.redacted());
     s.submit(c);
     // Clear cache to ensure fresh data on next request
     invalidate_cookie_status();
@@ -208,7 +208,7 @@ pub async fn api_delete_cookie(
 
     match s.delete(&c) {
         Ok(()) => {
-            info!("Cookie deleted successfully: {}", c.cookie);
+            info!("Cookie deleted successfully: {}", c.cookie.redacted());
             // Clear cache to ensure fresh data on next request
             invalidate_cookie_status();
             info!("Cookie status cache invalidated");
@@ -392,14 +392,18 @@ async fn try_oauth_usage(
     handle: &CookiePool,
 ) -> Result<serde_json::Value, ()> {
     let Ok(mut state) = ClaudeCodeState::from_cookie(handle.clone(), cookie.clone()) else {
-        warn!("try_oauth_usage: from_cookie failed for {}", cookie.cookie);
+        warn!("try_oauth_usage: from_cookie failed for {}", cookie.cookie.redacted());
         return Err(());
     };
     let result = state.fetch_usage_metrics().await;
     state.return_cookie(None);
     result
         .inspect_err(|e| {
-            warn!("try_oauth_usage: fetch failed for {}: {}", cookie.cookie, e);
+            warn!(
+                "try_oauth_usage: fetch failed for {}: {}",
+                cookie.cookie.redacted(),
+                e
+            );
         })
         .map_err(|_| ())
 }

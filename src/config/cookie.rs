@@ -336,13 +336,58 @@ impl Display for ClewdrCookie {
 
 impl Debug for ClewdrCookie {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(self, f)
+        // `Display` is the wire format: it is what becomes the `Cookie` header.
+        // `Debug` is what reaches logs and error messages, so it must never be the
+        // same thing — otherwise any `{:?}` on a session dumps the secret.
+        write!(f, "ClewdrCookie({})", self.redacted())
+    }
+}
+
+impl ClewdrCookie {
+    /// A form that is safe to log: enough to tell two sessions apart, useless to
+    /// anyone who reads the log.
+    #[must_use]
+    pub fn redacted(&self) -> String {
+        let prefix: String = self.inner.chars().take(6).collect();
+        format!("sessionKey={prefix}…({} chars)", self.inner.chars().count())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cookie that satisfies the strict `sessionKey` grammar, with a marker
+    /// inside so a leak is greppable.
+    fn marked_session_key() -> String {
+        format!("sk-ant-sid01-SECRETMARKER{}-bbbbbbAA", "a".repeat(74))
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_session_key() {
+            // The engine used to log `Cookie accepted: sessionKey=...`, putting a live
+            // session into clover.log. `Display` stays the wire format; anything
+            // diagnostic has to be redacted.
+            let secret = marked_session_key();
+            let cookie: ClewdrCookie = format!("sessionKey={secret}").parse().expect("cookie");
+            let debug = format!("{cookie:?}");
+            assert!(!debug.contains("SECRETMARKER"), "debug leaked: {debug}");
+            assert!(debug.contains("sessionKey="), "debug lost all context: {debug}");
+            assert!(debug.contains("chars)"), "debug lost the length hint: {debug}");
+            assert_eq!(
+                cookie.to_string(),
+                format!("sessionKey={secret}"),
+                "Display must stay the exact wire format"
+            );
+        }
+
+    #[test]
+    fn redacted_keeps_a_usable_prefix_and_the_length() {
+        let cookie: ClewdrCookie = marked_session_key().parse().expect("cookie");
+        let shown = cookie.redacted();
+        assert!(shown.starts_with("sessionKey=sk-ant"), "{shown}");
+        assert!(!shown.contains("SECRETMARKER"), "{shown}");
+    }
 
     fn make_base_cookie_with_len(prefix_len: usize) -> String {
         format!("{}-{}AA", "a".repeat(prefix_len), "b".repeat(6))
