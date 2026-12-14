@@ -35,4 +35,10 @@ pub mod error;
 pub mod models;
 pub mod state;
 pub mod stream;
-pub mod tools;
+
+/// The tool bridge used to live here. It was never Grok-specific: it describes
+/// `tools` to a model with no function calling and reads calls back out of the
+/// answer, which is what every web endpoint needs. A re-export, so this leaf's
+/// code and the modules that reference `providers::grok::tools` keep working
+/// while the file itself sits in [`crate::providers::shared`].
+pub use crate::providers::shared::toolbridge as tools;

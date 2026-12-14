@@ -15,7 +15,8 @@
 /// Kept because selection is not entirely ours: a request for `heavy` from a
 /// Basic account is rejected upstream, and saying so up front beats forwarding
 /// a call that can only 403.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum GrokTier {
     /// Free / Basic web account.
     Basic,
@@ -23,6 +24,14 @@ pub enum GrokTier {
     Super,
     /// Heavy tier.
     Heavy,
+}
+
+impl Default for GrokTier {
+    /// A web account with no subscription is the common case, and the one that
+    /// must never be flattered into asking for products it cannot have.
+    fn default() -> Self {
+        Self::Basic
+    }
 }
 
 impl GrokTier {

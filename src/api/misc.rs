@@ -260,9 +260,19 @@ pub async fn api_get_models() -> Json<Value> {
         .collect::<Vec<_>>();
     // Models served by the Grok leaf are listed from its own catalogue, so a
     // model the engine cannot actually route is never advertised.
+    let best_plan = crate::config::CLEWDR_CONFIG
+        .load()
+        .grok_accounts
+        .iter()
+        .map(|account| account.tier)
+        .max()
+        .unwrap_or_default();
     data.extend(
         crate::providers::grok::models::CHAT_MODELS
             .iter()
+            // A model no configured account can call is not a model this engine
+            // serves; listing it would only teach a client to ask for a refusal.
+            .filter(|model| model.tier <= best_plan)
             .map(|model| {
                 json!({
                     "id": model.id,

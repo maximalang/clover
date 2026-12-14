@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_PROFILE: &str = "chrome145";
 
 /// One grok.com account.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// `Default` exists so tests and callers can name only the fields that matter to
+/// them; a real account always carries a cookie, which `validate` checks.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrokAccount {
     /// Free-form name, only used in logs and error messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,6 +41,22 @@ pub struct GrokAccount {
     /// config cannot silently re-brand a live account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Egress for this account, as a proxy URL (`http://user:pass@host:port`).
+    ///
+    /// Part of the account's identity, not a global setting: the site sees one
+    /// session arriving from one address, and a pool where every account leaves
+    /// through the same IP looks like one machine cycling cookies. Absent means
+    /// "the host's own connection", which is right for a single account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<String>,
+    /// What grok.com plan this account is on.
+    ///
+    /// Defaults to `basic` — a free web account — because that is what an account
+    /// with no declared tier almost always is, and because the failure this
+    /// prevents is the annoying one: asking for `grok-chat-heavy` from a free
+    /// account, waiting out the round trip, and getting an opaque `502`.
+    #[serde(default)]
+    pub tier: crate::providers::grok::models::GrokTier,
 }
 
 impl GrokAccount {
@@ -92,6 +111,8 @@ impl fmt::Debug for GrokAccount {
             .field("label", &self.label)
             .field("cookie", &"<redacted>")
             .field("profile", &self.profile)
+            .field("egress", &self.egress.as_ref().map(|_| "<configured>"))
+            .field("tier", &self.tier)
             .finish()
     }
 }
@@ -101,7 +122,12 @@ mod tests {
     use super::*;
 
     fn account(cookie: &str) -> GrokAccount {
-        GrokAccount { label: Some("test".into()), cookie: cookie.into(), profile: None }
+        GrokAccount {
+            label: Some("test".into()),
+            cookie: cookie.into(),
+            profile: None,
+            ..Default::default()
+        }
     }
 
     #[test]

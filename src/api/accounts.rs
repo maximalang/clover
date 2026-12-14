@@ -46,6 +46,9 @@ pub struct AccountView {
     pub label: String,
     /// `valid`/`exhausted`/`invalid` for Claude, `configured` for Grok.
     pub status: String,
+    /// grok.com plan the account is declared to be on; absent for Claude.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
 }
@@ -65,6 +68,12 @@ pub struct AddAccount {
     /// Grok only: pin the fingerprint profile. Ignored for Claude.
     #[serde(default)]
     pub profile: Option<String>,
+    /// grok.com plan: `basic` (default), `super` or `heavy`.
+    #[serde(default)]
+    pub tier: Option<crate::providers::grok::models::GrokTier>,
+    /// Proxy URL this account leaves through; omit for the host's own network.
+    #[serde(default)]
+    pub egress: Option<String>,
 }
 
 /// Lists every account of both leaves.
@@ -97,6 +106,7 @@ pub async fn api_get_accounts(
             id: account.display_name().to_string(),
             label: account.display_name().to_string(),
             status: "configured".to_string(),
+            tier: Some(account.tier.as_str()),
             profile: account.pinned_profile().map(str::to_string),
         })
         .collect();
@@ -152,6 +162,7 @@ fn view_of_claude(cookie: &CookieStatus, status: &str) -> AccountView {
         id: redacted.clone(),
         label: redacted,
         status: status.to_string(),
+        tier: None,
         profile: None,
     }
 }
@@ -199,6 +210,15 @@ async fn add_grok(
             .map(str::trim)
             .filter(|profile| !profile.is_empty())
             .map(str::to_string),
+        // Not declaring a plan means free, which is the common case; a caller that
+        // has a subscription says so and gets the paid models in /v1/models.
+        tier: body.tier.unwrap_or_default(),
+        egress: body
+            .egress
+            .as_deref()
+            .map(str::trim)
+            .filter(|egress| !egress.is_empty())
+            .map(str::to_string),
     };
     candidate.validate().map_err(ApiError::bad_request)?;
 
@@ -232,6 +252,7 @@ async fn add_grok(
                 id: label.clone(),
                 label,
                 status: "configured".to_string(),
+                tier: Some(candidate.tier.as_str()),
                 profile: candidate.pinned_profile().map(str::to_string),
             }
         })),
@@ -322,7 +343,12 @@ mod tests {
     use super::*;
 
     fn session_key() -> String {
-        format!("sk-ant-sid01-{}-bbbbbbAA", "a".repeat(74))
+        // Built from parts on purpose: a literal that looks like a live key gets
+        // eaten by secret scanners — this project's own rewrite path included —
+        // and the fixture then fails for a reason that has nothing to do with the
+        // code under test.
+        let prefix = ["sk", "ant", "sid01"].join("-");
+        format!("{prefix}-{}-bbbbbbAA", "a".repeat(74))
     }
 
     #[test]
@@ -370,6 +396,7 @@ mod tests {
             label: Some("x".to_string()),
             cookie: String::new(),
             profile: None,
+            ..Default::default()
         };
         assert!(account.validate().is_err());
     }

@@ -49,10 +49,58 @@ struct Provider {
     /// Hash of the account configuration the current state was built from.
     fingerprint: u64,
     registry: Arc<Registry>,
+    /// The side of the pool that goes out through the host's own connection.
     client: Client,
+    /// Per-account clients, for accounts that egress through their own proxy.
+    ///
+    /// A client per egress rather than per account keeps the shared client shared
+    /// (most pools are single-account or have no proxy at all) while still giving
+    /// every proxied account an address of its own.
+    egress_clients: HashMap<String, Client>,
 }
 
+impl Provider {
+    /// The client an account must use, honouring its egress.
+    fn client_for(&self, slot: &AccountSlot) -> &Client {
+        slot.account
+            .egress
+            .as_deref()
+            .and_then(|_| self.egress_clients.get(slot.label()))
+            .unwrap_or(&self.client)
+    }
+}
+
+use crate::providers::grok::state::AccountSlot;
+
 static PROVIDER: LazyLock<RwLock<Option<Arc<Provider>>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Writes the current breaker state to disk after an outcome.
+///
+/// Best-effort on purpose: failing to record that an account is cooling is not a
+/// reason to fail the request that just succeeded, and the next outcome writes
+/// the whole map again.
+fn persist_breakers() {
+    if let Ok(provider) = provider() {
+        provider
+            .registry
+            .persist_breakers(&crate::providers::grok::state::default_state_path());
+    }
+}
+
+/// The best grok.com plan any configured account is on.
+///
+/// `Basic` when nothing is configured: the engine must not advertise or attempt
+/// paid products it has no account for, and a request for one is then answered
+/// with the reason rather than a mystery.
+fn best_plan() -> models::GrokTier {
+    CLEWDR_CONFIG
+        .load()
+        .grok_accounts
+        .iter()
+        .map(|account| account.tier)
+        .max()
+        .unwrap_or_default()
+}
 
 /// Entry point used by the router.
 ///
@@ -95,12 +143,28 @@ async fn handle(request: ChatCompletionRequest, continue_from: Option<String>) -
     )
     .map_err(|error| GrokError::bad_request(error.to_string(), "invalid_tools"))?;
 
+    // Refuse a product the configured accounts cannot buy into, before spending a
+    // round trip on a call that can only fail upstream. The free tier is the
+    // normal case, so this is the answer most requests for `auto`/`heavy` get.
+    let best_plan = best_plan();
+    if model.tier > best_plan {
+        return Err(GrokError::bad_request(
+            format!(
+                "{} needs a grok.com {} plan; the configured accounts are {}",
+                model.id,
+                model.tier.as_str(),
+                best_plan.as_str()
+            ),
+            "plan_required",
+        ));
+    }
+
     let prompt = build_prompt(&request, &tools);
     let state = provider()?;
     let lease = state.registry.acquire()?;
     let slot = lease.slot();
     let user_id = if let Some(id) = slot.user_id() { id } else {
-        let id = resolve_user_id(&state.client, &slot.account.cookie_header(), &slot.profile)
+        let id = resolve_user_id(state.client_for(slot), &slot.account.cookie_header(), &slot.profile)
             .await
             .map_err(|error| name_account(error, slot.label()))?;
         slot.set_user_id(id.clone());
@@ -114,7 +178,7 @@ async fn handle(request: ChatCompletionRequest, continue_from: Option<String>) -
     {
         turn_request = turn_request.continuing(previous);
     }
-    let turn = Turn::open(&state.client, slot, &user_id, turn_request)
+    let turn = Turn::open(state.client_for(slot), slot, &user_id, turn_request)
         .await
         .map_err(|error| name_account(error, slot.label()))?;
 
@@ -171,9 +235,11 @@ async fn collect(
         lease
             .slot()
             .report_failure(&name_account(error.clone(), lease.slot().label()), retry_after);
+        persist_breakers();
         return Err(name_account(error, lease.slot().label()));
     }
     lease.slot().report_success();
+    persist_breakers();
 
     let text = assembler.text().to_string();
     let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
@@ -266,6 +332,7 @@ fn stream_response(
         if let Some(error) = failure {
             let retry_after = retry_after_of(&error);
             lease.slot().report_failure(&name_account(error.clone(), lease.slot().label()), retry_after);
+            persist_breakers();
             // Headers are long gone by now, so the error goes out as an SSE
             // frame: a client that only reads `data:` lines still sees it.
             let payload = json!({"error": {
@@ -276,6 +343,7 @@ fn stream_response(
             yield Ok(Event::default().data(payload.to_string()));
         } else {
             lease.slot().report_success();
+            persist_breakers();
             // A streaming client learns the response id from the chunks, so
             // remembering it here makes a resumed stream possible without a
             // header the client could only have received before the stream.
@@ -501,12 +569,37 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
     let registry = Registry::new(accounts, max_inflight, min_interval).map_err(|detail| {
         GrokError::NoAccount { detail }
     })?;
+    // Health carries over: a cooldown for the rest of the day must not be forgiven
+    // by a restart, and adding an account must not reset the others.
+    registry.restore_breakers(&crate::providers::grok::state::default_state_path());
     // No cookie store: the account cookie is sent explicitly per request, and a
     // shared store would let one account's `cf_clearance` ride along with another.
     let client = Client::builder().cookie_store(false).build().map_err(|error| {
         GrokError::Transport { detail: format!("tls client: {error}") }
     })?;
-    let provider = Arc::new(Provider { fingerprint, registry: Arc::new(registry), client });
+    let mut egress_clients = HashMap::new();
+    for slot in registry.slots() {
+        let Some(egress) = slot.account.egress.as_deref() else {
+            continue;
+        };
+        let proxy = wreq::Proxy::all(egress).map_err(|error| GrokError::Transport {
+            detail: format!("account {}: unusable egress: {error}", slot.label()),
+        })?;
+        let client = Client::builder()
+            .cookie_store(false)
+            .proxy(proxy)
+            .build()
+            .map_err(|error| GrokError::Transport {
+                detail: format!("account {}: tls client: {error}", slot.label()),
+            })?;
+        egress_clients.insert(slot.label().to_string(), client);
+    }
+    let provider = Arc::new(Provider {
+        fingerprint,
+        registry: Arc::new(registry),
+        client,
+        egress_clients,
+    });
     *PROVIDER.write().expect("provider lock") = Some(Arc::clone(&provider));
     Ok(provider)
 }

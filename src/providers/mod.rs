@@ -16,6 +16,7 @@ use crate::error::ClewdrError;
 
 pub mod claude;
 pub mod grok;
+pub mod shared;
 
 #[async_trait]
 pub trait LLMProvider: Send + Sync {

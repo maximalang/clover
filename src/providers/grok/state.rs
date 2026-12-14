@@ -17,12 +17,16 @@
 //!   carried with the account, never re-randomised per request.
 
 use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::providers::grok::{
     config::{DEFAULT_PROFILE, GrokAccount},
@@ -188,6 +192,43 @@ impl AccountSlot {
         true
     }
 
+    /// The slot's breaker as it should be stored.
+    fn stored_breaker(&self) -> StoredBreaker {
+        let breaker = lock(&self.breaker);
+        let now = now_ms();
+        StoredBreaker {
+            quarantined: breaker.quarantined.clone(),
+            until_ms: breaker.until.map_or(0, |until| {
+                let remaining = until.saturating_duration_since(Instant::now());
+                now + u64::try_from(remaining.as_millis()).unwrap_or(0)
+            }),
+            cooldown_ms: u64::try_from(breaker.cooldown.as_millis()).unwrap_or(0),
+            consecutive: breaker.consecutive,
+            last_error: breaker.last_error.clone(),
+        }
+    }
+
+    /// Adopts stored state, if the deadline has not already passed.
+    ///
+    /// A cooldown that expired while the process was down is *not* restored:
+    /// parking an account for a wait that already happened would take a healthy
+    /// account out of rotation for no reason.
+    fn restore_breaker(&self, stored: StoredBreaker) {
+        let mut breaker = lock(&self.breaker);
+        breaker.consecutive = stored.consecutive;
+        breaker.cooldown = Duration::from_millis(stored.cooldown_ms);
+        breaker.last_error = stored.last_error;
+        if let Some(reason) = stored.quarantined {
+            breaker.quarantined = Some(reason);
+            breaker.until = None;
+            return;
+        }
+        let remaining = stored.until_ms.saturating_sub(now_ms());
+        if remaining > 0 {
+            breaker.until = Some(Instant::now() + Duration::from_millis(remaining));
+        }
+    }
+
     /// Releases one in-flight slot.
     fn release(&self) {
         self.inflight.fetch_sub(1, Ordering::AcqRel);
@@ -300,6 +341,48 @@ impl Drop for Lease {
     }
 }
 
+/// What an account is not allowed to do, in a form that survives a restart.
+///
+/// `Instant` cannot be written to disk — it is meaningless in another process, let
+/// alone after a reboot — so the deadline is stored as an absolute unix time and
+/// re-based against the clock when it is read back.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredBreaker {
+    /// Reason the account is parked, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quarantined: Option<String>,
+    /// Unix millis the cooldown ends; `0` when there is none.
+    #[serde(default)]
+    until_ms: u64,
+    /// Length of the last cooldown, so an escalating backoff keeps escalating.
+    #[serde(default)]
+    cooldown_ms: u64,
+    /// How many failures in a row, so a restart does not restart the count.
+    #[serde(default)]
+    consecutive: u32,
+    /// Last error text, for the human reading `/api/accounts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+/// Unix millis now, saturating at the epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// Where breaker state lives: beside the config file, so a checkout that is
+/// copied wholesale keeps its account health with it.
+#[must_use]
+pub fn default_state_path() -> PathBuf {
+    crate::config::CONFIG_PATH.parent().map_or_else(
+        || PathBuf::from("grok-breakers.json"),
+        |parent| parent.join("grok-breakers.json"),
+    )
+}
+
 /// All accounts known to this process.
 #[derive(Debug)]
 pub struct Registry {
@@ -325,6 +408,59 @@ impl Registry {
             max_inflight: max_inflight.max(1),
             min_interval,
         })
+    }
+
+    /// Reads breaker state from `path` into the slots.
+    ///
+    /// Called on every registry build, which is what makes a config edit — adding
+    /// an account, pinning a profile — stop resetting the health of the accounts
+    /// that were already there. A missing or unreadable file is not an error: the
+    /// engine starts with healthy accounts and learns otherwise from the sites.
+    pub fn restore_breakers(&self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(stored) = serde_json::from_slice::<HashMap<String, StoredBreaker>>(&bytes) else {
+            tracing::warn!(path = %path.display(), "ignoring unreadable grok breaker state");
+            return;
+        };
+        for slot in &self.slots {
+            if let Some(state) = stored.get(slot.label()) {
+                slot.restore_breaker(state.clone());
+            }
+        }
+    }
+
+    /// Writes breaker state to `path`, atomically.
+    ///
+    /// Written through a temporary file and renamed, because the file is rewritten
+    /// on every failure and a crash mid-write must not leave a pool that believes
+    /// every account is healthy.
+    pub fn persist_breakers(&self, path: &Path) {
+        let mut map = HashMap::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let stored = slot.stored_breaker();
+            let quiet = stored.quarantined.is_none()
+                && stored.until_ms == 0
+                && stored.consecutive == 0
+                && stored.cooldown_ms == 0;
+            if !quiet {
+                map.insert(slot.label().to_string(), stored);
+            }
+        }
+        let Ok(json) = serde_json::to_vec_pretty(&map) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(%error, "could not create the breaker state directory");
+            return;
+        }
+        if let Err(error) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)) {
+            tracing::warn!(%error, path = %path.display(), "could not persist grok breaker state");
+        }
     }
 
     /// Number of configured accounts.
@@ -442,7 +578,11 @@ mod tests {
     use super::*;
 
     fn account(label: &str) -> GrokAccount {
-        GrokAccount { label: Some(label.into()), cookie: format!("sso={label}"), profile: None }
+        GrokAccount {
+            label: Some(label.into()),
+            cookie: format!("sso={label}"),
+            ..Default::default()
+        }
     }
 
     fn registry(count: usize) -> Registry {
@@ -462,7 +602,12 @@ mod tests {
 
     #[test]
     fn empty_cookie_is_rejected_at_construction() {
-        let bad = GrokAccount { label: Some("x".into()), cookie: "  ".into(), profile: None };
+        let bad = GrokAccount {
+            label: Some("x".into()),
+            cookie: "  ".into(),
+            profile: None,
+            ..Default::default()
+        };
         assert!(Registry::new(vec![bad], 1, Duration::ZERO).is_err());
     }
 
@@ -593,6 +738,7 @@ mod tests {
             label: Some("b".into()),
             cookie: "sso=b".into(),
             profile: Some("firefox139".into()),
+            ..Default::default()
         };
         let slot = AccountSlot::new(pinned).expect("slot");
         assert_eq!(slot.profile, "firefox139");
@@ -606,5 +752,77 @@ mod tests {
         assert!(!snapshot[0].user_id_known);
         registry.slots()[0].set_user_id("u-1");
         assert!(registry.snapshot()[0].user_id_known);
+    }
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("clover-breakers-{}-{tag}.json", std::process::id()))
+    }
+
+    #[test]
+    fn a_cooldown_survives_a_restart() {
+        let path = temp_path("cooldown");
+        let _ = std::fs::remove_file(&path);
+        let before = registry(1);
+        before.slots()[0].report_failure(
+            &GrokError::RateLimit { retry_after: Some(Duration::from_secs(120)) },
+            Some(Duration::from_secs(120)),
+        );
+        before.persist_breakers(&path);
+
+        // A new process, same config: it must not treat the account as healthy.
+        let after = registry(1);
+        assert!(after.slots()[0].ready_in().is_none(), "fresh registry starts ready");
+        after.restore_breakers(&path);
+        let wait = after.slots()[0].ready_in().expect("cooling after restore");
+        assert!(wait > Duration::from_secs(60), "cooldown came back as {wait:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_quarantine_survives_a_restart() {
+        let path = temp_path("quarantine");
+        let _ = std::fs::remove_file(&path);
+        let before = registry(1);
+        before.slots()[0].report_failure(&GrokError::Auth { account: "acc0".into() }, None);
+        before.persist_breakers(&path);
+
+        let after = registry(1);
+        after.restore_breakers(&path);
+        assert!(matches!(
+            after.slots()[0].availability(1),
+            Availability::Quarantined { .. }
+        ));
+        assert!(after.acquire().is_err(), "a parked account must not be leased");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_wait_that_elapsed_while_down_is_not_restored() {
+        // Parking an account for a wait that already happened would take a healthy
+        // account out of rotation for nothing.
+        let path = temp_path("expired");
+        let stale = format!(
+            r#"{{"acc0":{{"until_ms":{},"cooldown_ms":900000}}}}"#,
+            now_ms().saturating_sub(1_000)
+        );
+        std::fs::write(&path, stale).expect("write");
+        let registry = registry(1);
+        registry.restore_breakers(&path);
+        assert!(registry.slots()[0].ready_in().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_healthy_pool_writes_no_state_and_survives_garbage() {
+        let path = temp_path("healthy");
+        let _ = std::fs::remove_file(&path);
+        let registry = registry(2);
+        registry.persist_breakers(&path);
+        let written = std::fs::read_to_string(&path).expect("state file");
+        assert_eq!(written.trim(), "{}", "healthy accounts must not be parked");
+
+        std::fs::write(&path, b"not json at all").expect("write");
+        registry.restore_breakers(&path); // must not panic or park anything
+        assert!(registry.slots()[0].ready_in().is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }
