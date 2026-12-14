@@ -132,15 +132,30 @@ impl AccountSlot {
         now_millis() >= self.next_allowed_ms.load(Ordering::Acquire)
     }
 
-    /// When the spacing gate opens, for a caller that wants to wait instead of
-    /// picking another account.
+    /// How long until this account may be used again.
+    ///
+    /// Covers both gates: the spacing between requests and a breaker cooldown
+    /// after a failure. Reporting only the spacing gate told callers "retry in
+    /// 1s" for an account parked for fifteen minutes after a quota error, which
+    /// is worse than saying nothing.
     pub fn ready_in(&self) -> Option<Duration> {
-        if self.interval_elapsed() {
-            return None;
+        let mut wait: Option<Duration> = None;
+        {
+            let breaker = lock(&self.breaker);
+            if let Some(until) = breaker.until {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    wait = Some(remaining);
+                }
+            }
         }
-        let now = now_millis();
-        let target = self.next_allowed_ms.load(Ordering::Acquire);
-        Some(Duration::from_millis(target.saturating_sub(now)))
+        if !self.interval_elapsed() {
+            let now = now_millis();
+            let target = self.next_allowed_ms.load(Ordering::Acquire);
+            let spacing = Duration::from_millis(target.saturating_sub(now));
+            wait = Some(wait.map_or(spacing, |current| current.min(spacing)));
+        }
+        wait
     }
 
     /// Claims one in-flight slot and schedules the next allowed start.
@@ -360,6 +375,10 @@ impl Registry {
                 Availability::Cooling { .. } => {
                     if let Some(wait) = slot.ready_in() {
                         earliest = Some(earliest.map_or(wait, |best| best.min(wait)));
+                    } else {
+                        // Cooling with no interval left still has to report the
+                        // cooldown, so the caller waits the right amount.
+                        earliest = Some(earliest.map_or(BASE_COOLDOWN, |best| best.min(BASE_COOLDOWN)));
                     }
                 }
                 Availability::Quarantined { reason } => {
@@ -493,6 +512,26 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_cooling_account_reports_the_cooldown_not_the_spacing() {
+        // Live bug: after a quota error the account was parked for fifteen
+        // minutes, but the caller was told "retry in 1s" because only the spacing
+        // gate was consulted.
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        slot.report_failure(&GrokError::Quota { account: "a".into() }, None);
+        let wait = slot.ready_in().expect("a parked account must report a wait");
+        assert!(
+            wait > Duration::from_secs(60),
+            "cooldown reported as {wait:?}, which is the spacing gate"
+        );
+    }
+
+    #[test]
+    fn a_ready_account_reports_no_wait() {
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        assert_eq!(slot.ready_in(), None);
     }
 
     #[test]
