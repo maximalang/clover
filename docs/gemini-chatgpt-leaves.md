@@ -1,7 +1,7 @@
 # Gemini and ChatGPT leaves: reuse, not rewrite
 
-Status: planned. Claude account remains blocked on Anthropic's verification portal;
-these two leaves do not depend on it.
+Status: Gemini leaf written and wired; ChatGPT leaf still planned. Claude account
+remains blocked on Anthropic's verification portal; neither leaf depends on it.
 
 ## How the upstream code is taken
 
@@ -16,15 +16,15 @@ snapshot of `conduit`'s `auth/` and `chatgpt/` modules, refreshed only by
    the dispatcher asks the table instead of hard-coding a provider.
 2. **Account store** — done for claude and grok (`/api/accounts`). Both new leaves
    plug into the same endpoints with their own `provider` string.
-3. **Shared tool bridge** — not done. `src/providers/grok/tools.rs` (1,228 lines)
-   is the whole prompt-based tool protocol: instruction preamble, stream sieve,
-   JSON extraction, `tool_calls` reconstruction, continuation after `role: tool`.
-   Gemini and ChatGPT have no native function calling on the web endpoints, so they
-   need exactly this. Extract it as `providers/shared/toolbridge.rs` before writing
-   either leaf, or the same parser gets written three times.
-4. **Per-account fingerprint** — done for both leaves now (`utils::profile_for_account`).
-   Both new leaves must use it from the first commit.
-5. **Sticky egress** — not done. One proxy per account, not one for the engine.
+3. **Shared tool bridge** — done. `providers/shared/toolbridge.rs`, moved out of the
+   Grok leaf with a re-export so nothing else had to move. Gemini uses it today;
+   ChatGPT will. Message flattening (`render_messages`) moved with it.
+4. **Per-account fingerprint** — done for the engine's own clients
+   (`utils::profile_for_account`). The Gemini leaf cannot honour it: its client is
+   the crate's `reqwest`, recorded in the ADR as the price of the dependency.
+5. **Sticky egress** — done for Grok and Gemini (`egress` on the account, its own
+   client per egress). Claude accounts are bare session keys in `cookie_array` and
+   have nowhere to hang a proxy yet.
 
 ## Acceptance per leaf
 

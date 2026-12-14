@@ -1,4 +1,7 @@
-//! Tool bridge for the Grok leaf.
+//! The tool bridge: how a leaf serves OpenAI `tools` on a site that has none.
+//!
+//! Written for grok.com first and used by every web leaf since — Gemini and
+//! `ChatGPT` has no `tools` field either.
 //!
 //! grok.com has no `tools` field anywhere in its web protocol. The reference
 //! gateway (`chenyme/grok2api`, MIT) therefore *teaches* the model an XML
@@ -30,7 +33,9 @@ use regex::Regex;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::types::openai::{FunctionCall, FunctionDefinition, Tool, ToolCall, ToolChoice};
+use crate::types::openai::{
+    ChatMessage, FunctionCall, FunctionDefinition, MessageContent, Tool, ToolCall, ToolChoice,
+};
 
 /// What the caller asked for regarding tool use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -776,6 +781,46 @@ static NAME_TAG_F: LazyLock<Regex> = LazyLock::new(|| {
 static ARGS_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<arguments\s*>(.*?)</arguments\s*>").expect("static pattern")
 });
+
+/// Renders an OpenAI message list as the plain text a web endpoint can accept.
+///
+/// Site-agnostic on purpose: every web chat box takes one blob of text, so the
+/// flattening rule — one `[role]` block per turn, tool results labelled with their
+/// id, tool calls rendered back in the same XML the bridge parses — is the same
+/// everywhere. A leaf that needs a different shape can post-process this.
+#[must_use]
+pub fn render_messages(messages: &[ChatMessage]) -> String {
+    let mut blocks: Vec<String> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let mut text = message
+            .content
+            .as_ref()
+            .and_then(MessageContent::as_text)
+            .unwrap_or_default();
+        if role == "tool" {
+            let id = message.tool_call_id.as_deref().unwrap_or("unknown");
+            text = format!("Tool result ({id}): {text}");
+        }
+        if let Some(calls) = message.tool_calls.as_ref().filter(|calls| !calls.is_empty()) {
+            let rendered = render_calls_xml(calls);
+            if !rendered.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&rendered);
+            }
+        }
+        if text.trim().is_empty() {
+            // An assistant turn that only called tools, or an empty system
+            // message: nothing to say to the model, so no block.
+            continue;
+        }
+        let role = if role.is_empty() { "user".to_string() } else { role };
+        blocks.push(format!("[{role}]\n{text}"));
+    }
+    blocks.join("\n\n")
+}
 
 #[cfg(test)]
 mod tests {

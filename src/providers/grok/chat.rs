@@ -37,7 +37,7 @@ use crate::providers::grok::{
     models,
     state::{Lease, Registry},
     stream::{Assembler, Emission, chunk, estimate_tokens},
-    tools::{ToolConfig, render_calls_xml},
+    tools::ToolConfig,
 };
 use crate::types::openai::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatChoice, ChatMessage,
@@ -409,39 +409,9 @@ pub const CONVERSATION_HEADER: header::HeaderName =
 /// The reference implementation does exactly this, and the shape matters: a
 /// `[role]` block per message, blank line between turns, tool calls rendered as
 /// the XML convention the tool instructions teach, and tool results labelled with
-/// the call id they answer.
-pub fn flatten(messages: &[ChatMessage]) -> String {
-    let mut blocks: Vec<String> = Vec::with_capacity(messages.len());
-    for message in messages {
-        let role = message.role.trim().to_ascii_lowercase();
-        let mut text = message
-            .content
-            .as_ref()
-            .and_then(MessageContent::as_text)
-            .unwrap_or_default();
-        if role == "tool" {
-            let id = message.tool_call_id.as_deref().unwrap_or("unknown");
-            text = format!("Tool result ({id}): {text}");
-        }
-        if let Some(calls) = message.tool_calls.as_ref().filter(|c| !c.is_empty()) {
-            let rendered = render_calls_xml(calls);
-            if !rendered.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&rendered);
-            }
-        }
-        if text.trim().is_empty() {
-            // An assistant turn that only called tools, or an empty system
-            // message: nothing to say to the model, so no block.
-            continue;
-        }
-        let role = if role.is_empty() { "user".to_string() } else { role };
-        blocks.push(format!("[{role}]\n{text}"));
-    }
-    blocks.join("\n\n")
-}
+/// The message renderer lives in the shared bridge now; the name stays for this
+/// leaf's callers and tests.
+pub use crate::providers::shared::toolbridge::render_messages as flatten;
 
 /// Flattens and injects the tool instructions.
 #[must_use]

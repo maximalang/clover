@@ -55,6 +55,15 @@ pub async fn api_oai_chat(
     // Which leaf claims this model? The table lives in `providers`, so a new site
     // is a new module plus one entry there, not an edit here.
     let claimed = claimed_leaf(&bytes);
+    if claimed == Some("gemini") {
+        return match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
+            Ok(request) => crate::providers::gemini::chat::dispatch(request).await,
+            Err(error) => bad_request(
+                "invalid_json",
+                format!("request body is not a chat completion: {error}"),
+            ),
+        };
+    }
     if claimed == Some("grok") {
         // Opt-in continuation: a client that echoes the key from a previous
         // response resumes that conversation on the site.

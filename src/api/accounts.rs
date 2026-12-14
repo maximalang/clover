@@ -74,6 +74,15 @@ pub struct AddAccount {
     /// Proxy URL this account leaves through; omit for the host's own network.
     #[serde(default)]
     pub egress: Option<String>,
+    /// Gemini only: `__Secure-1PSID`. Ignored for the other leaves.
+    #[serde(default)]
+    pub psid: Option<String>,
+    /// Gemini only: `__Secure-1PSIDTS`. Optional — the site rotates it.
+    #[serde(default)]
+    pub psidts: Option<String>,
+    /// Gemini only: does this account have a paid Google plan?
+    #[serde(default)]
+    pub advanced: bool,
 }
 
 /// Lists every account of both leaves.
@@ -110,11 +119,26 @@ pub async fn api_get_accounts(
             profile: account.pinned_profile().map(str::to_string),
         })
         .collect();
+    let gemini: Vec<AccountView> = config
+        .gemini_accounts
+        .iter()
+        .map(|account| AccountView {
+            provider: "gemini",
+            id: account.display_name().to_string(),
+            label: account.display_name().to_string(),
+            // `free`/`advanced` is the only status a Gemini account has until a
+            // request proves something else.
+            status: if account.advanced { "advanced" } else { "free" }.to_string(),
+            tier: None,
+            profile: None,
+        })
+        .collect();
     drop(config);
 
     Ok(Json(json!({
         "claude": claude,
         "grok": grok,
+        "gemini": gemini,
     })))
 }
 
@@ -131,8 +155,9 @@ pub async fn api_post_account(
     match provider.as_str() {
         "claude" => add_claude(&pool, body).await,
         "grok" => add_grok(&pool, body).await,
+        "gemini" => add_gemini(&pool, body).await,
         other => Err(ApiError::bad_request(format!(
-            "unknown provider `{other}`; expected `claude` or `grok`"
+            "unknown provider `{other}`; expected `claude`, `grok` or `gemini`"
         ))),
     }
 }
@@ -149,8 +174,9 @@ pub async fn api_delete_account(
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" => delete_claude(&pool, &id).await,
         "grok" => delete_grok(&pool, &id).await,
+        "gemini" => delete_gemini(&pool, &id).await,
         other => Err(ApiError::bad_request(format!(
-            "unknown provider `{other}`; expected `claude` or `grok`"
+            "unknown provider `{other}`; expected `claude`, `grok` or `gemini`"
         ))),
     }
 }
@@ -301,6 +327,118 @@ async fn delete_grok(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiErro
     Ok(Json(json!({ "removed": id })))
 }
 
+async fn add_gemini(
+    pool: &CookiePool,
+    body: AddAccount,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use crate::providers::gemini::config::GeminiAccount;
+
+    // The cookies arrive in whichever field the person filled: a Gemini paste is
+    // usually `__Secure-1PSID=...; __Secure-1PSIDTS=...` in one line, so `cookie`
+    // is accepted as a whole header and split here rather than asking a human to
+    // take it apart by hand.
+    let (psid, psidts) = split_gemini_cookies(
+        body.psid.as_deref().unwrap_or_default(),
+        body.psidts.as_deref().unwrap_or_default(),
+        &body.cookie,
+    );
+    let candidate = GeminiAccount {
+        label: body
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_string),
+        psid,
+        psidts,
+        egress: body
+            .egress
+            .as_deref()
+            .map(str::trim)
+            .filter(|egress| !egress.is_empty())
+            .map(str::to_string),
+        advanced: body.advanced,
+    };
+    candidate.validate().map_err(ApiError::bad_request)?;
+
+    let config = CLEWDR_CONFIG.load();
+    let mut accounts = config.gemini_accounts.clone();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+
+    let label = candidate.display_name().to_string();
+    match accounts.iter().position(|existing| existing.display_name() == label) {
+        Some(position) => accounts[position] = candidate.clone(),
+        None => accounts.push(candidate.clone()),
+    }
+    next.gemini_accounts = accounts;
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(pool).await?;
+    info!("account added: gemini ({label}) advanced={}", candidate.advanced);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "account": AccountView {
+                provider: "gemini",
+                id: label.clone(),
+                label,
+                status: if candidate.advanced { "advanced" } else { "free" }.to_string(),
+                tier: None,
+                profile: None,
+            }
+        })),
+    ))
+}
+
+async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
+    let config = CLEWDR_CONFIG.load();
+    let mut accounts = config.gemini_accounts.clone();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+    let before = accounts.len();
+    accounts.retain(|account| account.display_name() != id && account.label.as_deref() != Some(id));
+    if accounts.len() == before {
+        return Err(ApiError::bad_request(format!("no gemini account matches `{id}`")));
+    }
+    next.gemini_accounts = accounts;
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(pool).await?;
+    info!("account removed: gemini ({id})");
+    Ok(Json(json!({ "removed": id })))
+}
+
+/// Pulls the two Gemini cookies out of whatever the caller pasted.
+///
+/// A Gemini session is pasted as a header (`__Secure-1PSID=...; __Secure-1PSIDTS=...`)
+/// far more often than as two clean values, so a bare `cookie` field is parsed for
+/// both names before falling back to treating it as the PSID itself.
+fn split_gemini_cookies(psid: &str, psidts: &str, cookie: &str) -> (String, String) {
+    if !psid.trim().is_empty() {
+        return (psid.trim().to_string(), psidts.trim().to_string());
+    }
+    let mut found_psid = String::new();
+    let mut found_psidts = String::new();
+    for part in cookie.split(';') {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match name.trim() {
+            "__Secure-1PSID" => found_psid = value.to_string(),
+            "__Secure-1PSIDTS" => found_psidts = value.to_string(),
+            _ => {}
+        }
+    }
+    if !found_psid.is_empty() {
+        return (found_psid, found_psidts);
+    }
+    // A bare value with no name at all: treat it as the session cookie.
+    (cookie.trim().to_string(), psidts.trim().to_string())
+}
+
 /// Writes the configuration back to disk with the current cookies.
 async fn persist(pool: &CookiePool) -> Result<(), ApiError> {
     CLEWDR_CONFIG
@@ -400,4 +538,31 @@ mod tests {
         };
         assert!(account.validate().is_err());
     }
+    #[test]
+    fn a_pasted_gemini_header_yields_both_cookies() {
+        let (psid, psidts) = split_gemini_cookies(
+            "",
+            "",
+            "__Secure-1PSID=g.a000xyz; __Secure-1PSIDTS=sidts.abc; NID=511",
+        );
+        assert_eq!(psid, "g.a000xyz");
+        assert_eq!(psidts, "sidts.abc");
+    }
+
+    #[test]
+    fn two_clean_fields_win_over_the_header() {
+        let (psid, psidts) =
+            split_gemini_cookies(" clean-psid ", " clean-psidts ", "__Secure-1PSID=ignored");
+        assert_eq!(psid, "clean-psid");
+        assert_eq!(psidts, "clean-psidts");
+    }
+
+    #[test]
+    fn a_bare_value_is_taken_as_the_session_cookie() {
+        // People paste the value alone all the time; that is a usable account.
+        let (psid, psidts) = split_gemini_cookies("", "", " g.a000bare ");
+        assert_eq!(psid, "g.a000bare");
+        assert!(psidts.is_empty());
+    }
+
 }

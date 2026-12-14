@@ -282,6 +282,30 @@ pub async fn api_get_models() -> Json<Value> {
                 })
             }),
     );
+    // Models served by the Gemini leaf, on the same principle: none when no
+    // account of that leaf is configured, and no advanced model on a free account.
+    let gemini = {
+        let config = crate::config::CLEWDR_CONFIG.load();
+        let configured = !config.gemini_accounts.is_empty();
+        let paid = config.gemini_accounts.iter().any(|account| account.advanced);
+        configured.then(|| {
+            crate::providers::gemini::models::MODELS
+                .iter()
+                .filter(move |model| !model.advanced || paid)
+                .map(|model| {
+                    json!({
+                        "id": model.id,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "gemini",
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(models) = gemini {
+        data.extend(models);
+    }
     Json(json!({
         "object": "list",
         "data": data,

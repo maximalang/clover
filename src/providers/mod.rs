@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use crate::error::ClewdrError;
 
 pub mod claude;
+pub mod gemini;
 pub mod grok;
 pub mod shared;
 
@@ -38,10 +39,10 @@ pub struct LeafSpec {
 ///
 /// Grok is listed first only because its model names are a strict prefix and
 /// cannot collide with Claude's; a leaf with a broader rule belongs at the end.
-pub static LEAVES: &[LeafSpec] = &[LeafSpec {
-    name: "grok",
-    owns: grok::models::is_grok_name,
-}];
+pub static LEAVES: &[LeafSpec] = &[
+    LeafSpec { name: "grok", owns: grok::models::is_grok_name },
+    LeafSpec { name: "gemini", owns: gemini::models::is_gemini_name },
+];
 
 /// The leaf that claims `model`, if any.
 ///
@@ -75,8 +76,14 @@ mod tests {
     #[test]
     fn unknown_models_are_not_claimed() {
         assert!(leaf_for("gpt-4o").is_none());
-        assert!(leaf_for("gemini-3.0-pro").is_none());
         assert!(leaf_for("").is_none());
+    }
+
+    #[test]
+    fn gemini_claims_its_own_models() {
+        for model in ["gemini-2.5-flash", "gemini-3.0-pro", "GEMINI-2.0-flash"] {
+            assert_eq!(leaf_for(model).map(|leaf| leaf.name), Some("gemini"), "{model}");
+        }
     }
 
     #[test]

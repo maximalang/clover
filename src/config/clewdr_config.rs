@@ -236,6 +236,9 @@ pub struct ClewdrConfig {
     // lives (the file itself is created with owner-only permissions).
     #[serde(default)]
     pub grok_accounts: Vec<crate::providers::grok::config::GrokAccount>,
+    // Gemini leaf, same rules: the cookies are secrets that live only here.
+    #[serde(default)]
+    pub gemini_accounts: Vec<crate::providers::gemini::config::GeminiAccount>,
     /// Requests allowed in flight per account. One by default: a browser tab does
     /// not run two prompts on one cookie at once.
     #[serde(default = "default_grok_max_inflight")]
@@ -297,6 +300,7 @@ impl Default for ClewdrConfig {
             skip_rate_limit: default_skip_cool_down(),
             skip_normal_pro: false,
             grok_accounts: Vec::new(),
+            gemini_accounts: Vec::new(),
             grok_max_inflight: default_grok_max_inflight(),
             grok_min_interval_secs: default_grok_min_interval_secs(),
             grok_timeout_secs: default_grok_timeout_secs(),
@@ -435,6 +439,7 @@ impl From<clewdr_types::ConfigApi> for ClewdrConfig {
             // the accounts over: the file it is about to rewrite is the only
             // copy of those cookies.
             grok_accounts: CLEWDR_CONFIG.load().grok_accounts.clone(),
+            gemini_accounts: CLEWDR_CONFIG.load().gemini_accounts.clone(),
             grok_max_inflight: CLEWDR_CONFIG.load().grok_max_inflight,
             grok_min_interval_secs: CLEWDR_CONFIG.load().grok_min_interval_secs,
             grok_timeout_secs: CLEWDR_CONFIG.load().grok_timeout_secs,

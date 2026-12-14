@@ -81,6 +81,7 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 # supply libstdc++ for (nix handles this; see flake.nix). Declared as a
 # standard table below (see the comment after wreq-util).
 wreq-util = "0.2"
+gemini-chat-api = "0.1.6"
 
 # The following four dependencies use standard-table form instead of inline
 # tables: Nix's `builtins.fromTOML` cannot parse multiline inline tables

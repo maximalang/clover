@@ -85,6 +85,22 @@ request it needs:
 - account CRUD through `/api/accounts` with its own `provider` string;
 - fixtures recorded live and replayed in tests, as Grok does.
 
+## What the Gemini leaf actually cost, measured
+
+`gemini-chat-api 0.1.6` landed as a dependency and the leaf is written against it.
+The prediction in the cost table held, and two things were not predicted:
+
+- The second TLS stack is real: `reqwest` + `rustls` + `webpki-roots` now sit in the
+  tree next to `wreq`. It compiles and links, but a Gemini account has no
+  fingerprint of ours — it is a stock `reqwest` client with `Cookie` header values.
+- The crate returns a finished answer, so the leaf cannot stream. A streaming client
+  gets the whole answer in one SSE frame and `[DONE]`. That is a visible difference
+  from Grok, recorded here rather than papered over.
+
+What the shared bridge saved: the leaf needed no tool parsing of its own — tools are
+described into the prompt and calls are read back by `providers::shared::toolbridge`,
+which moved out of the Grok leaf for exactly this.
+
 ## Rejected
 
 - **Fork clewdr-style for each site.** Four forks, four upgrade paths, four sets
