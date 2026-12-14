@@ -3,7 +3,7 @@ use colored::{ColoredString, Colorize};
 use tokio::spawn;
 use tracing::error;
 use wreq::{Client, Proxy};
-use wreq_util::Emulation;
+use wreq_util::Profile;
 
 use crate::{
     config::{CLEWDR_CONFIG, LOG_DIR},
@@ -56,14 +56,62 @@ pub fn print_out_text(text: String, file_name: &str) {
     });
 }
 
-/// Build the shared HTTP client, optionally behind `proxy`.
+/// Browser profiles an account may be pinned to.
+///
+/// Every entry must be a *recent* Chrome: the sites in front of these leaves look
+/// at the request shape, so a client claiming an ancient version stands out more
+/// than one claiming a slightly older build.
+const ACCOUNT_PROFILES: [Profile; 4] = [
+    Profile::Chrome149,
+    Profile::Chrome148,
+    Profile::Chrome147,
+    Profile::Chrome145,
+];
+
+/// Names of [`ACCOUNT_PROFILES`], in the same order.
+///
+/// `Profile` has no `Debug` or `PartialEq`, so the tests and the logs need a
+/// printable handle for the same choice. Keeping the two lists adjacent and the
+/// same length is the price of that; a test checks it.
+const ACCOUNT_PROFILE_NAMES: [&str; 4] = ["chrome149", "chrome148", "chrome147", "chrome145"];
+
+/// The one profile an account keeps for its whole life.
+///
+/// The anti-block rule is "one account, one fingerprint, forever": a cookie that
+/// changes its TLS fingerprint between requests looks like the same session being
+/// replayed from several machines, which is exactly the pattern the sites flag.
+/// Deriving the profile from the cookie makes it stable across restarts without
+/// storing anything extra, and spreads different accounts across profiles so the
+/// pool does not look like one browser wearing many hats.
+#[must_use]
+pub fn profile_for_account(seed: &str) -> Profile {
+    ACCOUNT_PROFILES[profile_index(seed)]
+}
+
+/// The printable name of the profile an account is pinned to.
+#[must_use]
+pub fn profile_name_for_account(seed: &str) -> &'static str {
+    ACCOUNT_PROFILE_NAMES[profile_index(seed)]
+}
+
+fn profile_index(seed: &str) -> usize {
+    // FNV-1a: small, dependency-free, and stable across releases — the whole point
+    // is that this mapping never changes for an existing account.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let buckets = u64::try_from(ACCOUNT_PROFILES.len()).unwrap_or(1);
+    usize::try_from(hash % buckets).unwrap_or_default()
+}
+
+/// Build an HTTP client, optionally behind `proxy`, pretending to be `emulation`.
 ///
 /// # Errors
 /// If the TLS backend or the proxy configuration cannot be initialised.
-pub fn build_http_client(proxy: Option<&Proxy>) -> Result<Client, wreq::Error> {
-    let mut builder = Client::builder()
-        .cookie_store(true)
-        .emulation(Emulation::Chrome145);
+pub fn build_http_client(proxy: Option<&Proxy>, emulation: Profile) -> Result<Client, wreq::Error> {
+    let mut builder = Client::builder().cookie_store(true).emulation(emulation);
     if let Some(proxy) = proxy {
         builder = builder.proxy(proxy.to_owned());
     }
@@ -72,6 +120,7 @@ pub fn build_http_client(proxy: Option<&Proxy>) -> Result<Client, wreq::Error> {
 
 /// Timezone for the API
 pub const TIME_ZONE: &str = "America/New_York";
+
 
 /// Re-wrap an upstream response as an axum response, preserving status,
 /// headers and the body stream.
@@ -96,4 +145,53 @@ pub fn forward_response(in_: wreq::Response) -> Result<http::Response<Body>, Cle
     }
 
     Ok(res.body(Body::from_stream(stream))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_keeps_the_same_profile_for_ever() {
+        // The whole anti-block rule rests on this: the same cookie must produce the
+        // same fingerprint on every request, in every process, forever.
+        let seed = "sessionKey=«redacted:sk-…»";
+        let first = profile_name_for_account(seed);
+        for _ in 0..100 {
+            assert_eq!(first, profile_name_for_account(seed));
+        }
+    }
+
+    #[test]
+    fn different_accounts_spread_across_profiles() {
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..32 {
+            seen.insert(profile_name_for_account(&format!("cookie-{index}")));
+        }
+        assert!(
+            seen.len() >= 3,
+            "32 accounts collapsed into {} profiles; the pool would look like one browser",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn the_mapping_is_pinned() {
+        // Guards against a refactor silently reshuffling every existing account's
+        // fingerprint, which is the one thing that must never happen: an account
+        // that changes fingerprint looks like a stolen session.
+        assert_eq!(profile_name_for_account("sessionKey=«redacted:sk-…»"), {
+            let hash = "sessionKey=«redacted:sk-…»"
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                });
+            ACCOUNT_PROFILE_NAMES[(hash % 4) as usize]
+        });
+    }
+
+    #[test]
+    fn the_name_table_lines_up_with_the_profile_table() {
+        assert_eq!(ACCOUNT_PROFILES.len(), ACCOUNT_PROFILE_NAMES.len());
+    }
 }

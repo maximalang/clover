@@ -650,6 +650,19 @@ impl ClewdrConfig {
     /// Validate the configuration
     #[must_use]
     pub fn validate(mut self) -> Self {
+        // Clover is a fork: upstream releases are not this binary, and the built-in
+        // updater downloads from the project this was forked from. Left alone it
+        // would replace the engine with vanilla clewdr — grok.com accounts and all
+        // — the first time a release came out. Update Clover from our own repository
+        // by hand instead.
+        if self.check_update || self.auto_update {
+            warn!(
+                "self-update is disabled in this build: upstream releases are not Clover"
+            );
+        }
+        self.check_update = false;
+        self.auto_update = false;
+
         if self.password.trim().is_empty() {
             self.password = generate_password();
         }

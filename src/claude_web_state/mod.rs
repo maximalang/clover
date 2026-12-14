@@ -16,7 +16,7 @@ use crate::{
     error::{ClewdrError, WreqSnafu},
     middleware::claude::ClaudeApiFormat,
     services::cookie_pool::CookiePool,
-    utils::build_http_client,
+    utils::{build_http_client, profile_for_account},
 };
 
 pub mod bootstrap;
@@ -78,8 +78,10 @@ impl ClaudeWebState {
         self
     }
 
-    fn build_client(proxy: Option<&Proxy>) -> Result<Client, wreq::Error> {
-        build_http_client(proxy)
+    fn build_client(proxy: Option<&Proxy>, seed: &str) -> Result<Client, wreq::Error> {
+        // Pin the fingerprint to the account: the same cookie must look like the
+        // same machine on every request and after every restart.
+        build_http_client(proxy, profile_for_account(seed))
     }
 
     /// Build a request with the current cookie and proxy settings
@@ -134,9 +136,10 @@ impl ClaudeWebState {
         // Always pull latest proxy/endpoint before building the client
         self.proxy.clone_from(&CLEWDR_CONFIG.load().wreq_proxy);
         self.endpoint = CLEWDR_CONFIG.load().endpoint();
-        self.client = Self::build_client(self.proxy.as_ref()).context(WreqSnafu {
-            msg: "Failed to build client with new cookie",
-        })?;
+        self.client = Self::build_client(self.proxy.as_ref(), res.cookie.to_string().as_str())
+            .context(WreqSnafu {
+                msg: "Failed to build client with new cookie",
+            })?;
         self.cookie_header_value = HeaderValue::from_str(res.cookie.to_string().as_str())?;
         Ok(res)
     }
@@ -185,7 +188,8 @@ impl ClaudeWebState {
         state.cookie = Some(cookie.clone());
         state.proxy.clone_from(&CLEWDR_CONFIG.load().wreq_proxy);
         state.endpoint = CLEWDR_CONFIG.load().endpoint();
-        state.client = Self::build_client(state.proxy.as_ref()).ok()?;
+        state.client =
+            Self::build_client(state.proxy.as_ref(), cookie.cookie.to_string().as_str()).ok()?;
         state.cookie_header_value =
             HeaderValue::from_str(cookie.cookie.to_string().as_str()).ok()?;
 

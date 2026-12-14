@@ -71,7 +71,11 @@ impl ClaudeCodeState {
             .to_string();
         let header_value = HeaderValue::from_str(cookie_value.as_str())?;
         state.cookie_header_value = header_value.clone();
-        state.client = build_http_client(state.proxy.as_ref()).context(WreqSnafu {
+        state.client = build_http_client(
+            state.proxy.as_ref(),
+            crate::utils::profile_for_account(&cookie_value),
+        )
+        .context(WreqSnafu {
             msg: "Failed to build client for cookie",
         })?;
         Ok(state)
@@ -119,7 +123,11 @@ impl ClaudeCodeState {
         // Always pull latest proxy/endpoint before building the client
         self.proxy.clone_from(&CLEWDR_CONFIG.load().wreq_proxy);
         self.endpoint = CLEWDR_CONFIG.load().endpoint();
-        self.client = build_http_client(self.proxy.as_ref()).context(WreqSnafu {
+        self.client = build_http_client(
+            self.proxy.as_ref(),
+            crate::utils::profile_for_account(res.cookie.to_string().as_str()),
+        )
+        .context(WreqSnafu {
             msg: "Failed to build client with new cookie",
         })?;
         Ok(res)

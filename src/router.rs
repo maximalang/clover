@@ -12,7 +12,7 @@ use crate::{
     api::{
         api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web, api_delete_account,
         api_delete_cookie, api_get_accounts, api_get_config, api_get_cookies, api_get_models,
-        api_oai_chat, api_post_account, api_post_config, api_post_cookie, api_version,
+        api_health, api_oai_chat, api_post_account, api_post_config, api_post_cookie, api_version,
     },
     middleware::{
         RequireAdminAuth, RequireBearerAuth, RequireFlexibleAuth,
@@ -122,7 +122,12 @@ impl RouterBuilder {
                     .layer(from_extractor::<RequireAdminAuth>()),
             )
             .route("/api/version", get(api_version));
-        self.inner = self.inner.merge(router);
+        // Health needs the pool, so it gets its own state rather than joining the
+        // stateless router above; it is public and carries no secrets.
+        let health_router = Router::new()
+            .route("/healthz", get(api_health))
+            .with_state(self.cookie_pool.clone());
+        self.inner = self.inner.merge(router).merge(health_router);
         self
     }
 

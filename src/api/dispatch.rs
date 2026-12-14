@@ -27,6 +27,7 @@ use crate::{
         LLMProvider,
         claude::{ClaudeInvocation, ClaudeProviderResponse, ClaudeWebProvider},
         grok::chat,
+        leaf_for,
     },
     types::openai::{ChatCompletionRequest, ErrorResponse},
 };
@@ -51,7 +52,10 @@ pub async fn api_oai_chat(
         }
     };
 
-    if chat::is_grok_body(&bytes).is_some() {
+    // Which leaf claims this model? The table lives in `providers`, so a new site
+    // is a new module plus one entry there, not an edit here.
+    let claimed = claimed_leaf(&bytes);
+    if claimed == Some("grok") {
         // Opt-in continuation: a client that echoes the key from a previous
         // response resumes that conversation on the site.
         let continue_from = parts
@@ -88,6 +92,17 @@ pub async fn api_oai_chat(
     let mut response = response;
     response.extensions_mut().insert(context);
     response
+}
+
+/// The leaf that claims the model named in this body.
+///
+/// A body that is not JSON, or carries no `model`, claims nothing: the Claude path
+/// then answers exactly as it always did, which is what a malformed request
+/// deserves.
+fn claimed_leaf(bytes: &[u8]) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let model = value.get("model")?.as_str()?;
+    leaf_for(model).map(|leaf| leaf.name)
 }
 
 /// OpenAI-shaped `400` for a body this gateway cannot accept.

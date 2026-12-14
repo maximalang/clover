@@ -1,5 +1,6 @@
 mod accounts;
 mod claude_code;
+mod health;
 mod claude_web;
 mod dispatch;
 mod config;
@@ -8,6 +9,8 @@ mod misc;
 /// Account management shared by every leaf
 pub use accounts::{api_delete_account, api_get_accounts, api_post_account};
 pub use claude_code::{api_claude_code, api_claude_code_count_tokens};
+/// Liveness plus per-leaf readiness, public and secret-free
+pub use health::api_health;
 /// Message handling endpoints for creating and managing chat conversations
 pub use claude_web::api_claude_web;
 /// Provider dispatch for the OpenAI chat endpoint
