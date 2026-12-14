@@ -94,6 +94,13 @@ against the WinLibs `libstdc++-6.dll`, and an MSYS2 `ucrt64` copy earlier in
   thinks it knows better. Passing `tool_choice: "required"` makes it reliable.
 * Measured on this host: 11.5 MB resident idle, 17.6 MB during three concurrent
   streams, ~3 s per answer with `fast`, ~25 s when the model decides to search.
+* **A fresh free account runs out after roughly a dozen `fast` messages.** The
+  engine then answers `429 upstream_quota_exhausted` ("no quota left on the site")
+  and parks the account for fifteen minutes; follow-up requests report the real
+  remaining wait. Plan for one account per active user, not one per fleet.
+* Compliance on `tool_choice: "auto"` measured at 1 of 2 completed attempts on the
+  same prompt: the mechanism works, the model's willingness is not reliable. Any
+  automation that depends on tool calls should send `tool_choice: "required"`.
 
 ## What each failure means
 
