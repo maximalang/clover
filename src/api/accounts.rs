@@ -1,0 +1,376 @@
+//! Account management for every leaf, over one HTTP surface.
+//!
+//! Until now each family had its own way in: Claude cookies went through
+//! `POST /api/cookie` (the web UI calls it), while grok.com accounts could only be
+//! added by editing `clover.toml` and restarting. That is the wrong shape for
+//! something a person does whenever an account runs out: the engine already keeps
+//! its configuration in an `ArcSwap`, so both families can be changed live and
+//! persisted in one place.
+//!
+//! Three endpoints, one vocabulary:
+//!
+//! * `GET /api/accounts` — every account of every leaf, with the cookie redacted.
+//! * `POST /api/accounts` — add (or replace) one account.
+//! * `DELETE /api/accounts/{provider}/{id}` — remove one.
+//!
+//! Secrets never travel back out: the identifier is a redacted form, and the same
+//! redaction is what the logs use. Adding an account writes the config file and
+//! swaps the in-memory configuration, so the next request already uses it — the
+//! Grok registry rebuilds itself from the changed fingerprint, and the Claude pool
+//! is updated in place.
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tracing::info;
+
+use super::error::ApiError;
+use crate::{
+    config::{CLEWDR_CONFIG, ClewdrCookie, CookieStatus},
+    providers::grok::config::GrokAccount,
+    services::cookie_pool::CookiePool,
+};
+
+/// One account as the API reports it.
+///
+/// `id` is what a caller passes back to `DELETE`; it is derived from redacted
+/// material, never from the secret itself.
+#[derive(Debug, Serialize)]
+pub struct AccountView {
+    pub provider: &'static str,
+    pub id: String,
+    pub label: String,
+    /// `valid`/`exhausted`/`invalid` for Claude, `configured` for Grok.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Request body for adding an account.
+#[derive(Debug, Deserialize)]
+pub struct AddAccount {
+    /// `claude` or `grok`.
+    pub provider: String,
+    /// Human name. Optional for one account, but required to address it later, so
+    /// it is derived from the redacted cookie when omitted.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// A `Cookie:` header, a bare `sessionKey`/`sso` value, or a pasted
+    /// `sessionKey=...` line — whatever the person had on hand.
+    pub cookie: String,
+    /// Grok only: pin the fingerprint profile. Ignored for Claude.
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Lists every account of both leaves.
+///
+/// # Errors
+/// [`ApiError::internal`] if the pool cannot be inspected.
+pub async fn api_get_accounts(
+    State(pool): State<CookiePool>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot = pool.snapshot();
+
+    let mut claude = Vec::new();
+    for cookie in &snapshot.cookies {
+        claude.push(view_of_claude(cookie, "valid"));
+    }
+    for wasted in &snapshot.wasted {
+        let as_status = CookieStatus {
+            cookie: wasted.cookie.clone(),
+            ..Default::default()
+        };
+        claude.push(view_of_claude(&as_status, &format!("{:?}", wasted.reason)));
+    }
+
+    let config = CLEWDR_CONFIG.load();
+    let grok: Vec<AccountView> = config
+        .grok_accounts
+        .iter()
+        .map(|account| AccountView {
+            provider: "grok",
+            id: account.display_name().to_string(),
+            label: account.display_name().to_string(),
+            status: "configured".to_string(),
+            profile: account.pinned_profile().map(str::to_string),
+        })
+        .collect();
+    drop(config);
+
+    Ok(Json(json!({
+        "claude": claude,
+        "grok": grok,
+    })))
+}
+
+/// Adds or replaces one account and persists the configuration.
+///
+/// # Errors
+/// [`ApiError::bad_request`] for an unknown provider or a cookie the engine cannot
+/// parse, [`ApiError::internal`] if the configuration cannot be saved.
+pub async fn api_post_account(
+    State(pool): State<CookiePool>,
+    Json(body): Json<AddAccount>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let provider = body.provider.trim().to_ascii_lowercase();
+    match provider.as_str() {
+        "claude" => add_claude(&pool, body).await,
+        "grok" => add_grok(&pool, body).await,
+        other => Err(ApiError::bad_request(format!(
+            "unknown provider `{other}`; expected `claude` or `grok`"
+        ))),
+    }
+}
+
+/// Removes one account by its identifier.
+///
+/// # Errors
+/// [`ApiError::bad_request`] when nothing matches, [`ApiError::internal`] when the
+/// configuration cannot be saved.
+pub async fn api_delete_account(
+    State(pool): State<CookiePool>,
+    Path((provider, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" => delete_claude(&pool, &id).await,
+        "grok" => delete_grok(&pool, &id).await,
+        other => Err(ApiError::bad_request(format!(
+            "unknown provider `{other}`; expected `claude` or `grok`"
+        ))),
+    }
+}
+
+fn view_of_claude(cookie: &CookieStatus, status: &str) -> AccountView {
+    let redacted = cookie.cookie.redacted();
+    AccountView {
+        provider: "claude",
+        id: redacted.clone(),
+        label: redacted,
+        status: status.to_string(),
+        profile: None,
+    }
+}
+
+async fn add_claude(
+    pool: &CookiePool,
+    body: AddAccount,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let parsed = parse_claude_cookie(&body.cookie).map_err(ApiError::bad_request)?;
+    let view = view_of_claude(
+        &CookieStatus {
+            cookie: parsed.clone(),
+            ..Default::default()
+        },
+        "valid",
+    );
+    if let Some(label) = body.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+        info!("account added: claude ({label}) {}", parsed.redacted());
+    } else {
+        info!("account added: claude {}", parsed.redacted());
+    }
+    pool.submit(CookieStatus {
+        cookie: parsed,
+        ..Default::default()
+    });
+    persist(pool).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "account": view }))))
+}
+
+async fn add_grok(
+    pool: &CookiePool,
+    body: AddAccount,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let candidate = GrokAccount {
+        label: body
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_string),
+        cookie: body.cookie.trim().to_string(),
+        profile: body
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+            .map(str::to_string),
+    };
+    candidate.validate().map_err(ApiError::bad_request)?;
+
+    let config = CLEWDR_CONFIG.load();
+    let mut accounts = config.grok_accounts.clone();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+
+    // Replacing by label keeps the endpoint idempotent: a re-run with a fresh
+    // cookie updates the account instead of adding a duplicate that round-robins
+    // against its own stale copy.
+    let label = candidate.display_name().to_string();
+    match accounts.iter().position(|existing| existing.display_name() == label) {
+        Some(position) => accounts[position] = candidate.clone(),
+        None => accounts.push(candidate.clone()),
+    }
+    next.grok_accounts = accounts;
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(pool).await?;
+
+    info!(
+        "account added: grok ({label}) profile={}",
+        candidate.pinned_profile().unwrap_or("default")
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "account": AccountView {
+                provider: "grok",
+                id: label.clone(),
+                label,
+                status: "configured".to_string(),
+                profile: candidate.pinned_profile().map(str::to_string),
+            }
+        })),
+    ))
+}
+
+async fn delete_claude(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
+    let snapshot = pool.snapshot();
+    let candidates: Vec<CookieStatus> = snapshot
+        .cookies
+        .iter()
+        .cloned()
+        .chain(snapshot.wasted.iter().map(|wasted| CookieStatus {
+            cookie: wasted.cookie.clone(),
+            ..Default::default()
+        }))
+        .collect();
+    let found = candidates
+        .into_iter()
+        .find(|cookie| cookie.cookie.redacted() == id)
+        .ok_or_else(|| ApiError::bad_request(format!("no claude account matches `{id}`")))?;
+    pool.delete(&found)
+        .map_err(|error| ApiError::internal(format!("could not delete: {error}")))?;
+    persist(pool).await?;
+    info!("account removed: claude {}", found.cookie.redacted());
+    Ok(Json(json!({ "removed": id })))
+}
+
+async fn delete_grok(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
+    let config = CLEWDR_CONFIG.load();
+    let mut accounts = config.grok_accounts.clone();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+    let before = accounts.len();
+    accounts.retain(|account| account.display_name() != id && account.label.as_deref() != Some(id));
+    if accounts.len() == before {
+        return Err(ApiError::bad_request(format!(
+            "no grok account matches `{id}`"
+        )));
+    }
+    next.grok_accounts = accounts;
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(pool).await?;
+    info!("account removed: grok ({id})");
+    Ok(Json(json!({ "removed": id })))
+}
+
+/// Writes the configuration back to disk with the current cookies.
+async fn persist(pool: &CookiePool) -> Result<(), ApiError> {
+    CLEWDR_CONFIG
+        .load()
+        .save(&pool.snapshot())
+        .await
+        .map_err(|error| ApiError::internal(format!("could not save the config: {error}")))
+}
+
+/// Accepts whatever the person had: a `sessionKey=...` line, a whole `Cookie:`
+/// header, or the bare value. The parsing rules live in [`ClewdrCookie`].
+fn parse_claude_cookie(raw: &str) -> Result<ClewdrCookie, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("the cookie is empty".to_string());
+    }
+    extract_session_key(trimmed)
+        .parse::<ClewdrCookie>()
+        .map_err(|error| format!("that is not a claude.ai session: {error}; expected `sessionKey=sk-ant-sid..-..`"))
+}
+
+/// Pulls the `sessionKey` value out of a whole `Cookie:` header.
+///
+/// `ClewdrCookie`'s parser strips everything that is not part of a value, so a
+/// header ending in `; more=2` used to be glued onto the key and rejected. Someone
+/// who copies the header out of devtools should not have to hand-trim it.
+fn extract_session_key(raw: &str) -> String {
+    let marker = "sessionKey=";
+    match raw.find(marker) {
+        Some(start) => {
+            let rest = &raw[start + marker.len()..];
+            rest.split(';').next().unwrap_or(rest).trim().to_string()
+        }
+        None => raw.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_key() -> String {
+        format!("sk-ant-sid01-{}-bbbbbbAA", "a".repeat(74))
+    }
+
+    #[test]
+    fn a_pasted_session_line_is_accepted() {
+        let parsed = parse_claude_cookie(&format!("sessionKey={}", session_key())).expect("cookie");
+        assert!(!parsed.redacted().contains("aaaa"), "the log form leaked the value");
+    }
+
+    #[test]
+    fn a_bare_value_is_accepted() {
+        assert!(parse_claude_cookie(&session_key()).is_ok());
+    }
+
+    #[test]
+    fn a_whole_cookie_header_is_accepted() {
+        let header = format!("other=1; sessionKey={}; more=2", session_key());
+        assert!(parse_claude_cookie(&header).is_ok());
+    }
+
+    #[test]
+    fn junk_is_rejected_with_a_useful_message() {
+        let error = parse_claude_cookie("hello").expect_err("must not parse");
+        assert!(error.contains("claude.ai session"), "{error}");
+        assert!(parse_claude_cookie("").is_err());
+    }
+
+    #[test]
+    fn the_identifier_is_redacted() {
+        let parsed = parse_claude_cookie(&session_key()).expect("cookie");
+        let view = view_of_claude(
+            &CookieStatus {
+                cookie: parsed,
+                ..Default::default()
+            },
+            "valid",
+        );
+        let encoded = serde_json::to_string(&view).expect("json");
+        assert!(!encoded.contains("aaaa"), "the response leaked the session: {encoded}");
+        assert!(encoded.contains("chars)"), "{encoded}");
+    }
+
+    #[test]
+    fn a_grok_account_needs_a_cookie() {
+        let account = GrokAccount {
+            label: Some("x".to_string()),
+            cookie: String::new(),
+            profile: None,
+        };
+        assert!(account.validate().is_err());
+    }
+}

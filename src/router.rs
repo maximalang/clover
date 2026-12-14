@@ -10,9 +10,9 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer};
 
 use crate::{
     api::{
-        api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web, api_delete_cookie,
-        api_get_config, api_get_cookies, api_get_models, api_oai_chat, api_post_config,
-        api_post_cookie, api_version,
+        api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web, api_delete_account,
+        api_delete_cookie, api_get_accounts, api_get_config, api_get_cookies, api_get_models,
+        api_oai_chat, api_post_account, api_post_config, api_post_cookie, api_version,
     },
     middleware::{
         RequireAdminAuth, RequireBearerAuth, RequireFlexibleAuth,
@@ -104,6 +104,11 @@ impl RouterBuilder {
         let cookie_router = Router::new()
             .route("/cookies", get(api_get_cookies))
             .route("/cookie", delete(api_delete_cookie).post(api_post_cookie))
+            .route(
+                "/accounts",
+                get(api_get_accounts).post(api_post_account),
+            )
+            .route("/accounts/{provider}/{id}", delete(api_delete_account))
             .with_state(self.cookie_pool.clone());
         let admin_router = Router::new()
             .route("/auth", get(api_auth))
