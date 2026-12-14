@@ -44,6 +44,13 @@ const BASE_COOLDOWN: Duration = Duration::from_secs(20);
 const MAX_COOLDOWN: Duration = Duration::from_mins(15);
 /// Consecutive failures that take an account out of rotation entirely.
 const FAILURES_TO_QUARANTINE: u32 = 6;
+/// How long a quota-exhausted account stays out of rotation.
+///
+/// The site's free quota does not come back in minutes: parking for the generic
+/// cooldown sent every other request into an account that could only fail, which
+/// reads as a flaky engine. Six hours is long enough to stop wasting turns and
+/// short enough that a daily user sees the account return on its own.
+const QUOTA_PARK: Duration = Duration::from_hours(6);
 /// Default spacing between requests on the same account.
 pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -213,7 +220,7 @@ impl AccountSlot {
             }
             GrokError::Quota { .. } => {
                 // Out of quota is a state for the rest of the day, not a hiccup.
-                let wait = retry_after.unwrap_or(MAX_COOLDOWN);
+                let wait = retry_after.unwrap_or(QUOTA_PARK);
                 breaker.until = Some(Instant::now() + wait);
                 breaker.cooldown = wait;
                 return;
@@ -525,6 +532,17 @@ mod tests {
         assert!(
             wait > Duration::from_secs(60),
             "cooldown reported as {wait:?}, which is the spacing gate"
+        );
+    }
+
+    #[test]
+    fn a_quota_exhausted_account_is_parked_for_hours_not_minutes() {
+        let slot = AccountSlot::new(account("a")).expect("slot");
+        slot.report_failure(&GrokError::Quota { account: "a".into() }, None);
+        let wait = slot.ready_in().expect("parked accounts report a wait");
+        assert!(
+            wait > Duration::from_hours(3),
+            "quota park is only {wait:?}; the next turn would waste itself on it"
         );
     }
 
