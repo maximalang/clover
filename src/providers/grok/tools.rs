@@ -271,7 +271,20 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
                     .map_or("{}", |m| m.as_str());
                 push_call(&mut parsed.calls, name, arguments, available);
             }
-            remove_block(&mut parsed.text, whole.start(), whole.end());
+            let mut start = whole.start();
+            let mut end = whole.end();
+            // A fence around the block is part of the call, not of the answer.
+            if let Some(found) = FENCE_OPEN_TAIL.find(&parsed.text[..start])
+                && found.end() == start
+            {
+                start = found.start();
+            }
+            if let Some(found) = FENCE_CLOSE_HEAD.find(&parsed.text[end..])
+                && found.start() == 0
+            {
+                end += found.end();
+            }
+            remove_block(&mut parsed.text, start, end);
             return parsed;
         }
 
@@ -289,7 +302,20 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
                 .and_then(|c| c.get(1))
                 .map_or("{}", |m| m.as_str());
             push_call(&mut parsed.calls, name, arguments, available);
-            remove_block(&mut parsed.text, whole.start(), whole.end());
+            let mut start = whole.start();
+            let mut end = whole.end();
+            // A fence around the block is part of the call, not of the answer.
+            if let Some(found) = FENCE_OPEN_TAIL.find(&parsed.text[..start])
+                && found.end() == start
+            {
+                start = found.start();
+            }
+            if let Some(found) = FENCE_CLOSE_HEAD.find(&parsed.text[end..])
+                && found.start() == 0
+            {
+                end += found.end();
+            }
+            remove_block(&mut parsed.text, start, end);
             return parsed;
         }
 
@@ -496,51 +522,72 @@ impl StreamSieve {
 
     /// Feeds one upstream delta.
     pub fn feed(&mut self, chunk: &str) -> SieveOutput {
-        if self.done || chunk.is_empty() {
-            return SieveOutput { safe_text: chunk.to_string(), ..Default::default() };
+        if self.done {
+            // A call has already been taken from this response. Anything the model
+            // says afterwards is dropped, not forwarded: clients stop reading
+            // content once they see `tool_calls`, and in practice the trailing text
+            // is the fence the call was wrapped in arriving late, which would show
+            // up as a stray ```html in the answer.
+            return SieveOutput::default();
         }
-        let mut combined = std::mem::take(&mut self.buffer);
-        combined.push_str(chunk);
+        if chunk.is_empty() {
+            return SieveOutput::default();
+        }
+        // `buffer` holds whatever the previous call could not decide: either a
+        // trailing prefix that might become an opening tag, or — while capturing —
+        // the block assembled so far. Text before it in this delta is safe either
+        // way and is released immediately.
+        let carried = std::mem::take(&mut self.buffer);
+        let mut available = format!("{carried}{chunk}");
+        let mut released = String::new();
 
         if !self.capturing {
-            let lower = combined.to_ascii_lowercase();
+            let lower = available.to_ascii_lowercase();
             match lower.find(OPEN_TAG) {
                 None => {
-                    let (safe, pending) = split_open_prefix(&combined);
+                    let (safe, pending) = split_open_prefix(&available);
                     self.buffer = pending;
                     return SieveOutput { safe_text: safe, ..Default::default() };
                 }
                 Some(index) => {
                     self.capturing = true;
-                    self.buffer = combined[index..].to_string();
-                    combined.truncate(index);
+                    self.buffer = available[index..].to_string();
+                    // Everything before the tag is the model's own words, minus a
+                    // code fence that was only there to wrap the call.
+                    let mut before = available[..index].to_string();
+                    strip_fence_open(&mut before);
+                    released.push_str(&before);
+                    available.clear();
                 }
             }
         }
 
-        let lower = self.buffer.to_ascii_lowercase();
+        // Capturing: `self.buffer` starts the block, and this delta may finish it.
+        let mut block = std::mem::take(&mut self.buffer);
+        block.push_str(&available);
+        let lower = block.to_ascii_lowercase();
         let Some(end) = lower.find(CLOSE_TAG) else {
-            // Still inside the block: hold it, but let the text before it through.
-            return SieveOutput { safe_text: combined, ..Default::default() };
+            // Still inside the block: hold it all, release nothing.
+            self.buffer = block;
+            return SieveOutput { safe_text: released, ..Default::default() };
         };
         let end = end + CLOSE_TAG.len();
-        let mut raw = self.buffer[..end].to_string();
-        let remainder = self.buffer[end..].to_string();
-        let parsed = parse_with(&self.allow(), &raw);
-        self.buffer.clear();
+        let matched = block[..end].to_string();
+        let remainder = block[end..].to_string();
+        let parsed = parse_with(&self.allow(), &matched);
         self.capturing = false;
         self.done = !parsed.calls.is_empty();
         if parsed.calls.is_empty() {
             // Unusable block: give the model's own words back rather than
             // swallowing an answer the user can still use.
-            raw.push_str(&remainder);
-            return SieveOutput {
-                safe_text: format!("{combined}{raw}"),
-                calls: Vec::new(),
-                complete: true,
-            };
+            released.push_str(&matched);
+            released.push_str(&remainder);
+            return SieveOutput { safe_text: released, calls: Vec::new(), complete: true };
         }
-        SieveOutput { safe_text: combined, calls: parsed.calls, complete: true }
+        // The text after a real call block is the model's commentary, minus the
+        // fence that closed the one the call was wrapped in.
+        released.push_str(strip_fence_close(&remainder));
+        SieveOutput { safe_text: released, calls: parsed.calls, complete: true }
     }
 
     /// Releases whatever the stream ended holding.
@@ -562,8 +609,76 @@ impl StreamSieve {
     }
 }
 
-/// Holds back a trailing prefix of `<tool_calls` so a tag split across two
-/// deltas is not streamed as text and then duplicated by the block.
+/// Removes a dangling code fence that opened a block.
+///
+/// The model very often writes the block inside a fenced code span even though
+/// the instructions forbid it. Keeping the fence and dropping the block leaves
+/// an empty ```xml shell in the answer, which looks like a bug to the user, so
+/// the fence is treated as part of the call.
+fn strip_fence_open(text: &mut String) {
+    // Whatever the sieve withheld may be a fence (or an empty fenced pair) that
+    // was only there to wrap the call. Drop every trailing fence run, including
+    // the language tag that follows the backticks.
+    loop {
+        let trimmed = text.trim_end();
+        let Some(open) = last_unclosed_fence(trimmed) else {
+            // A closed pair at the tail: drop it only if it is empty, otherwise it
+            // was a code sample the model meant to show.
+            match last_closed_empty_fence(trimmed) {
+                Some(at) => {
+                    text.truncate(at);
+                    continue;
+                }
+                None => break,
+            }
+        };
+        text.truncate(open);
+    }
+}
+
+/// Start of a trailing ```...``` pair whose body is empty.
+///
+/// A language tag counts as empty body: "```xml\n\n```" is an empty block, not a
+/// code sample, and it is the exact shape the model emits before a real call.
+fn last_closed_empty_fence(text: &str) -> Option<usize> {
+    let trimmed = text.trim_end();
+    let close = trimmed.rfind("```")?;
+    if !trimmed[close + 3..].trim().is_empty() {
+        return None;
+    }
+    let open = trimmed[..close].rfind("```")?;
+    // Body is the opener's language line plus whatever follows it. Only the first
+    // word is a language tag; anything after that would be code.
+    let body = &trimmed[open + 3..close];
+    let mut lines = body.lines();
+    let first = lines.next().unwrap_or_default().trim();
+    let rest_is_blank = lines.all(|line| line.trim().is_empty());
+    let first_is_a_tag = !first.is_empty()
+        && first.len() <= 16
+        && first.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c));
+    if rest_is_blank && (first.is_empty() || first_is_a_tag) {
+        Some(open)
+    } else {
+        None
+    }
+}
+
+/// Removes a closing fence that followed a block.
+fn strip_fence_close(text: &str) -> &str {
+    match FENCE_CLOSE_HEAD.find(text) {
+        Some(found) if found.start() == 0 => &text[found.end()..],
+        _ => text,
+    }
+}
+
+/// Holds back a trailing fragment that might still turn into a call.
+///
+/// Two things qualify: a prefix of `<tool_calls` (the tag itself split across
+/// deltas), and a code fence that is still open at the end of the text. The fence
+/// matters because the model habitually wraps the block in one, sometimes even an
+/// empty ```xml pair first; once backticks have been streamed as content they
+/// cannot be taken back, so anything from the first unmatched fence onwards is
+/// withheld until it either completes into a call or proves to be plain prose.
 fn split_open_prefix(value: &str) -> (String, String) {
     let lower = value.to_ascii_lowercase();
     let max = lower.len().min(OPEN_TAG.len() - 1);
@@ -573,9 +688,54 @@ fn split_open_prefix(value: &str) -> (String, String) {
             return (value[..cut].to_string(), value[cut..].to_string());
         }
     }
+    // An unclosed fence, or a closed-but-empty pair, may be about to wrap a call:
+    // both are withheld so backticks never reach the client ahead of the block.
+    let mut cut = value.len();
+    if let Some(fence) = last_unclosed_fence(value) {
+        cut = cut.min(fence);
+    }
+    if let Some(fence) = last_closed_empty_fence(value) {
+        cut = cut.min(fence);
+    }
+    if cut < value.len() {
+        return (value[..cut].to_string(), value[cut..].to_string());
+    }
     (value.to_string(), String::new())
 }
 
+/// Byte offset of the first backtick run that is never closed again.
+///
+/// Counting fence markers rather than matching a shape is what makes the empty
+/// ```xml / ``` pair work: it opens and closes within the same tail, so the offset
+/// moves back to include it as one unit.
+fn last_unclosed_fence(value: &str) -> Option<usize> {
+    let mut open: Option<usize> = None;
+    let mut index = 0;
+    while let Some(found) = value[index..].find("```") {
+        let at = index + found;
+        open = match open {
+            None => Some(at),
+            Some(_) => None,
+        };
+        index = at + 3;
+    }
+    open
+}
+
+static FENCE_OPEN_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)```[A-Za-z0-9_+.-]*\n?$").expect("static pattern")
+});
+/// A closing fence at the end of the text.
+static FENCE_CLOSE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)```[ \t]*\n?$").expect("static pattern")
+});
+/// A trailing, still-open fence: the backticks and any partial language tag.
+static FENCE_ANY_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)```[A-Za-z0-9_+.-]{0,16}[ \t]*\n?$").expect("static pattern")
+});
+static FENCE_CLOSE_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)^\n?```[ \t]*\n?").expect("static pattern")
+});
 static NAME_OK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("static pattern"));
 static SYNTAX: LazyLock<Regex> = LazyLock::new(|| {
@@ -790,6 +950,51 @@ mod tests {
     }
 
     #[test]
+    fn the_exact_live_answer_parses() {
+        // Copied verbatim from a live grok.com response (2026-12-14) that the
+        // gateway failed to turn into a tool call. Kept as its own test because
+        // the shape differs from the hand-written ones in ways that mattered.
+        let cfg = ToolConfig::from_request(
+            Some(&vec![Tool {
+                r#type: Some("function".into()),
+                function: FunctionDefinition {
+                    name: "lookup_internal_record".into(),
+                    description: Some("Look up a private internal record by id".into()),
+                    parameters: Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"record_id": {"type": "string"}},
+                        "required": ["record_id"]
+                    })),
+                },
+            }]),
+            Some(&ToolChoice::Mode("required".into())),
+            None,
+        )
+        .expect("valid");
+        let answer = "```html\n<tool_calls>\n  <tool_call>\n    <tool_name>lookup_internal_record</tool_name>\n    <parameters>{\"record_id\": \"A-1\"}</parameters>\n  </tool_call>\n</tool_calls>\n```";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 1, "saw syntax: {}, text: {:?}", parsed.saw_syntax, parsed.text);
+        assert_eq!(parsed.calls[0].function.name, "lookup_internal_record");
+        assert_eq!(parsed.calls[0].function.arguments, r#"{"record_id":"A-1"}"#);
+        // Observed live: the answer was left as an empty ```xml shell once the
+        // block was taken, which reads as a broken response.
+        assert!(parsed.text.is_empty(), "leftover text: {:?}", parsed.text);
+    }
+
+    #[test]
+    fn a_block_wrapped_in_a_markdown_fence_still_parses() {
+        // Observed live: the model wraps the block in ```html despite the
+        // instruction not to. The call is perfectly usable, so it must be taken.
+        let cfg = config(None, None);
+        let answer = "I need the tool.\n```html\n<tool_calls>\n  <tool_call>\n    <tool_name>get_weather</tool_name>\n    <parameters>{\"city\": \"Perm\"}</parameters>\n  </tool_call>\n</tool_calls>\n```";
+        let parsed = cfg.parse(answer);
+        assert_eq!(parsed.calls.len(), 1, "text was: {answer}");
+        assert_eq!(parsed.calls[0].function.name, "get_weather");
+        assert_eq!(parsed.calls[0].function.arguments, r#"{"city":"Perm"}"#);
+        assert!(!parsed.text.contains("tool_call"));
+    }
+
+    #[test]
     fn a_tool_of_another_type_is_named_in_the_error() {
         // `web_search` tools have no `function`, and the caller should be told
         // that this type is unsupported rather than that a field is missing.
@@ -883,6 +1088,72 @@ mod tests {
     }
 
     #[test]
+    fn sieve_drops_a_fence_that_shares_a_delta_with_the_block() {
+        // Live shape: the whole prefix, fence and tag, in one delta.
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let out = sieve.feed("```html\n\n```\n<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>");
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.safe_text, "", "leaked: {:?}", out.safe_text);
+    }
+
+    #[test]
+    fn sieve_drops_an_empty_fence_the_model_wrote_before_the_block() {
+        // Observed live: "```xml\n\n```" then the real block. Both fences belong
+        // to the call, so neither may reach the client.
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let deltas = [
+            "**I must use the tool.**\n\n",
+            "```xml\n",
+            "\n",
+            "```\n",
+            "<tool_calls>\n",
+            "  <tool_call>\n    <tool_name>get_weather</tool_name>\n    <parameters>{\"city\":\"Perm\"}</parameters>\n  </tool_call>\n",
+            "</tool_calls>",
+        ];
+        let mut safe = String::new();
+        let mut calls = Vec::new();
+        for delta in deltas {
+            let out = sieve.feed(delta);
+            safe.push_str(&out.safe_text);
+            calls.extend(out.calls);
+        }
+        assert_eq!(calls.len(), 1, "safe text was: {safe:?}");
+        assert!(!safe.contains("```"), "fence leaked: {safe:?}");
+        assert!(safe.contains("I must use the tool."), "safe text was: {safe:?}");
+    }
+
+    #[test]
+    fn sieve_assembles_a_block_delivered_in_many_small_deltas() {
+        // This is how the site actually streams, and the shape that once leaked:
+        // the sieve dropped its own buffer when a delta arrived mid-block.
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let deltas = [
+            "Let me look.\n```html\n",
+            "<tool_calls>\n",
+            "  <tool_call>\n",
+            "    <tool_name>get_weather</tool_name>\n",
+            "    <parameters>{\"city\": \"Perm\"}</parameters>\n",
+            "  </tool_call>\n",
+            "</tool_calls>\n```",
+        ];
+        let mut safe = String::new();
+        let mut calls = Vec::new();
+        for delta in deltas {
+            let out = sieve.feed(delta);
+            safe.push_str(&out.safe_text);
+            calls.extend(out.calls);
+        }
+        assert_eq!(calls.len(), 1, "safe text was: {safe:?}");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Perm"}"#);
+        assert!(!safe.contains("tool_name"), "markup leaked: {safe:?}");
+        // The prose before the block survives; the fence around it does not, so
+        // the answer cannot end in an empty ```html shell.
+        assert!(safe.contains("Let me look."), "safe text was: {safe:?}");
+        assert!(!safe.contains("```"), "fence leaked: {safe:?}");
+    }
+
+    #[test]
     fn sieve_holds_a_tag_split_across_deltas_and_never_leaks_xml() {
         let mut sieve = StreamSieve::new(&config(None, None));
         assert_eq!(sieve.feed("Checking").safe_text, "Checking");
@@ -927,10 +1198,15 @@ mod tests {
     }
 
     #[test]
-    fn sieve_stops_holding_once_a_call_was_found() {
+    fn sieve_drops_everything_after_a_call_was_found() {
+        // Live shape: the closing fence of the block arrives as its own later
+        // delta. Forwarding trailing text after a call put a bare ```html into the
+        // answer, so nothing after the call is passed on.
         let mut sieve = StreamSieve::new(&config(None, None));
-        sieve.feed("<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>");
-        let out = sieve.feed("trailing note");
-        assert_eq!(out.safe_text, "trailing note");
+        let out = sieve.feed("<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>");
+        assert_eq!(out.calls.len(), 1);
+        let trailing = sieve.feed("\n```");
+        assert_eq!(trailing.safe_text, "", "leaked: {:?}", trailing.safe_text);
+        assert!(trailing.calls.is_empty());
     }
 }
