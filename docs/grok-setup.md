@@ -75,6 +75,26 @@ The WinLibs directory must also come first in `PATH`: `libclang.dll` from it lin
 against the WinLibs `libstdc++-6.dll`, and an MSYS2 `ucrt64` copy earlier in
 `PATH` makes the load fail with "procedure not found".
 
+## What the live run taught us (2026-12-14, free Google account)
+
+* **Only `grok-chat-fast` is usable on a free account.** `auto`, `expert` and
+  `heavy` answer `502 upstream_error` with "This model is temporarily
+  unavailable": they need a paid tier. Keep `fast` as the default and treat the
+  others as gated by the account, not by the engine.
+* **The tool block must be asked for twice.** A single leading instruction is
+  routinely ignored: the model narrates "Running the command now" and invents the
+  output. The prompts that work put the contract before *and* a short reminder
+  after the user request (this is what `ToolConfig::inject` now emits).
+* **The model wraps the block in a code fence**, sometimes an empty `xml` pair
+  first, and the closing fence often arrives after the call. The engine strips
+  both; nothing after a taken call is forwarded.
+* **Tool calling on `auto` is still a willingness problem, not a protocol one.**
+  With the reminder in place it works for requests the model cannot answer from
+  knowledge (host clock, hostname), and it may still answer in prose when it
+  thinks it knows better. Passing `tool_choice: "required"` makes it reliable.
+* Measured on this host: 11.5 MB resident idle, 17.6 MB during three concurrent
+  streams, ~3 s per answer with `fast`, ~25 s when the model decides to search.
+
 ## What each failure means
 
 | what you see | what it means | what to do |

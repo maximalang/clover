@@ -619,7 +619,8 @@ mod tests {
         .expect("tools");
         let prompt = build_prompt(&request, &tools);
         assert_eq!(prompt.matches("Tool: get_weather").count(), 1);
-        assert!(prompt.ends_with("[user]\nweather?"));
+        assert!(prompt.contains("[user]\nweather?"));
+        assert!(prompt.contains("TOOL REMINDER:"));
     }
 
     #[test]

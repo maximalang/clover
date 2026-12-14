@@ -212,6 +212,17 @@ impl ToolConfig {
             definitions.push_str(&schema_text(function.parameters.as_ref()));
         }
 
+        let reminder = if self.definitions.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<&str> = self.definitions.iter().map(|d| d.name.as_str()).collect();
+            format!(
+                "if this request needs any of [{}], your entire reply must be the \
+<tool_calls> XML block and nothing else. Do not describe the call, do not claim to \
+have run anything, do not invent its result.",
+                names.join(", ")
+            )
+        };
         let choice_instruction = match &self.choice {
             Some(Choice::Named(name)) => format!(
                 "You MUST call the tool named \"{name}\" and must not write a plain-text reply."
@@ -229,9 +240,18 @@ TOOL CALL FORMAT - follow these rules exactly:\n\
 - Do not use Markdown code fences.\n\n\
 <tool_calls>\n  <tool_call>\n    <tool_name>TOOL_NAME</tool_name>\n    \
 <parameters>{{\"key\":\"value\"}}</parameters>\n  </tool_call>\n</tool_calls>\n\n\
+Never claim to have used a tool and never invent a tool result. If the task needs \
+a tool, the whole reply is that XML block and nothing else; the tool is executed \
+for you and its result comes back in the next turn.\n\n\
 WHEN TO CALL: {choice_instruction}"
         );
-        format!("[system]\n{system}\n\n{prompt}")
+        // The instruction goes both before and after the prompt. Models weight the
+        // end of a long prompt much more heavily, and a single leading block is
+        // routinely ignored at the exact moment a tool is needed — observed live:
+        // the model narrated "Running the command now" instead of emitting a call.
+        format!(
+            "[system]\n{system}\n\n{prompt}\n\n[system]\nTOOL REMINDER: {reminder}"
+        )
     }
 
     /// Scans an answer for calls, returning the calls and the text without them.
@@ -612,8 +632,8 @@ impl StreamSieve {
 /// Removes a dangling code fence that opened a block.
 ///
 /// The model very often writes the block inside a fenced code span even though
-/// the instructions forbid it. Keeping the fence and dropping the block leaves
-/// an empty ```xml shell in the answer, which looks like a bug to the user, so
+/// the instructions forbid it. Keeping the fence and dropping the block leaves an
+/// empty "xml" fence shell in the answer, which looks like a bug to the user, so
 /// the fence is treated as part of the call.
 fn strip_fence_open(text: &mut String) {
     // Whatever the sieve withheld may be a fence (or an empty fenced pair) that
@@ -676,7 +696,7 @@ fn strip_fence_close(text: &str) -> &str {
 /// Two things qualify: a prefix of `<tool_calls` (the tag itself split across
 /// deltas), and a code fence that is still open at the end of the text. The fence
 /// matters because the model habitually wraps the block in one, sometimes even an
-/// empty ```xml pair first; once backticks have been streamed as content they
+/// empty "xml" pair first; once backticks have been streamed as content they
 /// cannot be taken back, so anything from the first unmatched fence onwards is
 /// withheld until it either completes into a call or proves to be plain prose.
 fn split_open_prefix(value: &str) -> (String, String) {
@@ -725,14 +745,7 @@ fn last_unclosed_fence(value: &str) -> Option<usize> {
 static FENCE_OPEN_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)```[A-Za-z0-9_+.-]*\n?$").expect("static pattern")
 });
-/// A closing fence at the end of the text.
-static FENCE_CLOSE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)```[ \t]*\n?$").expect("static pattern")
-});
-/// A trailing, still-open fence: the backticks and any partial language tag.
-static FENCE_ANY_TAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)```[A-Za-z0-9_+.-]{0,16}[ \t]*\n?$").expect("static pattern")
-});
+
 static FENCE_CLOSE_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)^\n?```[ \t]*\n?").expect("static pattern")
 });
@@ -799,7 +812,11 @@ mod tests {
         assert!(injected.contains(
             "WHEN TO CALL: Call a tool when it is clearly needed. Otherwise respond in plain text."
         ));
-        assert!(injected.ends_with("what is the weather?"));
+        // The instructions bracket the prompt: a leading block alone is ignored
+        // often enough that the reminder has to come last too.
+        assert!(injected.contains("what is the weather?"));
+        assert!(injected.ends_with("do not invent its result."));
+        assert!(injected.contains("TOOL REMINDER:"));
     }
 
     #[test]
