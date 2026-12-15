@@ -26,6 +26,16 @@ pub async fn api_health(State(pool): State<CookiePool>) -> Json<Value> {
         .iter()
         .map(|account| account.display_name().to_string())
         .collect();
+    let gemini: Vec<String> = config
+        .gemini_accounts
+        .iter()
+        .map(|account| account.display_name().to_string())
+        .collect();
+    let chatgpt: Vec<String> = config
+        .chatgpt_accounts
+        .iter()
+        .map(|account| account.display_name().to_string())
+        .collect();
     drop(config);
 
     // Degraded means "answering, but at least one leaf has nothing to answer
@@ -47,6 +57,16 @@ pub async fn api_health(State(pool): State<CookiePool>) -> Json<Value> {
                 "ready": grok_ready,
                 "accounts": grok.len(),
                 "labels": grok,
+            },
+            "gemini": {
+                "ready": !gemini.is_empty(),
+                "accounts": gemini.len(),
+                "labels": gemini,
+            },
+            "chatgpt": {
+                "ready": !chatgpt.is_empty(),
+                "accounts": chatgpt.len(),
+                "labels": chatgpt,
             },
         },
     }))

@@ -1,7 +1,8 @@
 # Gemini and ChatGPT leaves: reuse, not rewrite
 
-Status: Gemini leaf written and wired; ChatGPT leaf started — its proof-of-work is
-ported and tested, its wire is next. Claude account remains blocked on Anthropic's
+Status: both leaves written and wired. Gemini is held back only by egress (see the
+Gemini section); ChatGPT serves live turns, streaming and tool calls on a free
+account. Claude account remains blocked on Anthropic's
 verification portal; neither leaf depends on it.
 
 ## The ChatGPT gate, measured (2026-12-15)

@@ -43,6 +43,7 @@ pub struct LeafSpec {
 pub static LEAVES: &[LeafSpec] = &[
     LeafSpec { name: "grok", owns: grok::models::is_grok_name },
     LeafSpec { name: "gemini", owns: gemini::models::is_gemini_name },
+    LeafSpec { name: "chatgpt", owns: chatgpt::models::is_chatgpt_name },
 ];
 
 /// The leaf that claims `model`, if any.
@@ -76,7 +77,10 @@ mod tests {
 
     #[test]
     fn unknown_models_are_not_claimed() {
-        assert!(leaf_for("gpt-4o").is_none());
+        // An OpenAI-looking id belongs to the chatgpt leaf even when it serves no
+        // such model: the leaf answers with the list of ids it does serve, which is
+        // more useful than handing the name to a path that means nothing by it.
+        assert_eq!(leaf_for("gpt-4o").map(|leaf| leaf.name), Some("chatgpt"));
         assert!(leaf_for("").is_none());
     }
 

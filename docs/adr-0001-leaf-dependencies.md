@@ -69,9 +69,18 @@ Rust, and keep the code ours. Provenance is recorded in the leaf module header
 is indistinguishable from a guess six months later.
 
 The engine has no native function calling on this endpoint either, so the leaf uses
-`providers::shared::toolbridge` exactly as Grok and Gemini do. Turnstile is the one
-thing no port can compute: it runs the site's challenge in a JS engine, and the
-concept's own risk list already assigns it to the fleet's captcha hook
+`providers::shared::toolbridge` — but with its **request-generator** brief, not the
+first-person one. Measured live on 2026-12-15: this model answers "that function is
+unavailable in this chat" to the first-person block however it is phrased — plain,
+insistent, and with a few-shot example — while it will happily write the request for
+somebody else to run. The site wraps that literal JSON in `<escape>…</escape>`, which
+the parser strips; calls come back as ordinary OpenAI `tool_calls` with
+`finish_reason: "tool_calls"`.
+
+Turnstile is the one thing no port can compute: it runs the site's challenge in a JS
+engine. It is asked for in the handshake and not enforced on the turn for our account,
+so the leaf sends the turn without it and logs when the site starts asking for real;
+the concept's risk list already assigns a solver to the fleet's captcha hook
 (`sursolver-captcha`) rather than to a browser inside the binary.
 
 ## Layout

@@ -259,6 +259,55 @@ WHEN TO CALL: {choice_instruction}"
         )
     }
 
+    /// Prepends the tool instructions as a *request generator* brief.
+    ///
+    /// Some models refuse the first-person bridge above outright: asked to use a tool
+    /// they believe they do not have, they answer "that function is unavailable in
+    /// this chat" no matter how the block is phrased — measured live against
+    /// chatgpt.com, including a few-shot example and a mandatory-call instruction.
+    /// What they will do is write a request for somebody else to run, which is the
+    /// same information on the wire and none of the claim. The reply is
+    /// `{"name": …, "arguments": {…}}`, and `parse` understands it.
+    ///
+    /// Returns the prompt untouched when nothing is declared or tool use is off.
+    #[must_use]
+    pub fn inject_requests(&self, prompt: &str) -> String {
+        if self.definitions.is_empty() || self.disabled() {
+            return prompt.to_string();
+        }
+        let mut functions = String::new();
+        for function in &self.definitions {
+            functions.push_str("- ");
+            functions.push_str(&function.name);
+            if let Some(description) = function
+                .description
+                .as_deref()
+                .filter(|description| !description.trim().is_empty())
+            {
+                functions.push_str(": ");
+                functions.push_str(description.trim());
+            }
+            functions.push_str(" — arguments: ");
+            functions.push_str(&schema_text(function.parameters.as_ref()));
+            functions.push('\n');
+        }
+        let names: Vec<&str> = self.definitions.iter().map(|d| d.name.as_str()).collect();
+        let system = format!(
+            "You write requests for an external executor. You have no tools and no data \
+of your own: your whole job is to put the request into the shape the executor runs.\
+\n\nReply with one JSON object and nothing else:\n\
+{{\"name\": \"<function>\", \"arguments\": {{<arguments>}}}}\n\n\
+Functions the executor can run:\n{functions}\n\
+No prose, no markdown fences, no explanation — the executor reads the JSON, not you.",
+        );
+        let reminder = format!(
+            "if this request needs any of [{}], your entire reply must be that one JSON \
+object and nothing else.",
+            names.join(", ")
+        );
+        format!("[system]\n{system}\n\n{prompt}\n\n[system]\nREMINDER: {reminder}")
+    }
+
     /// Scans an answer for calls, returning the calls and the text without them.
     #[must_use]
     pub fn parse(&self, raw: &str) -> ParsedCalls {
@@ -270,7 +319,12 @@ WHEN TO CALL: {choice_instruction}"
 ///
 /// Takes the allow-list rather than `&self` so [`StreamSieve`] can parse a
 /// captured block without owning a [`ToolConfig`].
+#[allow(clippy::too_many_lines)] // one scanner, four accepted spellings, in order
 fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
+    // chatgpt.com wraps literal output in `<escape>`; a call inside one is still a
+    // call, and the tags are not something the caller ever asked to see.
+    let unwrapped = ESCAPE_TAG.replace_all(raw, "");
+    let raw = unwrapped.trim();
     {
         let mut parsed = ParsedCalls { calls: Vec::new(), text: raw.to_string(), saw_syntax: SYNTAX.is_match(raw) };
         if !parsed.saw_syntax {
@@ -344,7 +398,41 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
             return parsed;
         }
 
-        // 3. A bare JSON envelope: `{"tool_calls": [...]}`.
+        // 3. One generated call object: `{"name": "…", "arguments": {…}}`. This is the
+        // shape chatgpt.com is asked for — see `inject_requests` — and it is a *single*
+        // call, not an envelope, so it is tried before the envelope case: that case
+        // trims the text at the first `{` whether or not it parses as calls.
+        if let Some(start) = raw.find('{') {
+            let tail = raw[start..].trim().trim_end_matches("```").trim();
+            if let Ok(value) = serde_json::from_str::<Value>(tail) {
+                let name = value.get("name").and_then(Value::as_str).unwrap_or_default();
+                if !name.is_empty() {
+                    let arguments = value
+                        .get("arguments")
+                        .or_else(|| value.get("parameters"))
+                        .or_else(|| value.get("args"));
+                    let rendered = match arguments {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(other) => other.to_string(),
+                        None => "{}".to_string(),
+                    };
+                    let before = parsed.calls.len();
+                    push_call(&mut parsed.calls, name, &rendered, available);
+                    if parsed.calls.len() > before {
+                        // Whatever prose preceded the object stays the answer; the call
+                        // itself is removed from it.
+                        parsed.text = raw[..start]
+                            .trim_end()
+                            .trim_end_matches("```json")
+                            .trim_end()
+                            .to_string();
+                        return parsed;
+                    }
+                }
+            }
+        }
+
+        // 4. A bare JSON envelope: `{"tool_calls": [...]}`.
         if let Some(start) = raw.find('{') {
             parsed.text = raw[..start].trim_end().to_string();
             parsed.saw_syntax = true;
@@ -757,9 +845,16 @@ static FENCE_CLOSE_HEAD: LazyLock<Regex> = LazyLock::new(|| {
 static NAME_OK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("static pattern"));
 static SYNTAX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<tool_calls|<tool_call|<function_call|<invoke\s|"tool_calls"\s*:"#)
-        .expect("static pattern")
+    Regex::new(
+        r#"(?i)<tool_calls|<tool_call|<function_call|<invoke\s|"tool_calls"\s*:|"name"\s*:\s*"[^"]+"\s*,\s*"arguments""#,
+    )
+    .expect("static pattern")
 });
+/// The site's own marker around literal text it does not want rendered. It wraps
+/// answers that look like code or HTML, JSON calls included, and is not part of what
+/// the model said.
+static ESCAPE_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)</?escape>").expect("static pattern"));
 static ROOT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<tool_calls\s*>(.*?)</tool_calls\s*>").expect("static pattern")
 });
@@ -1270,5 +1365,85 @@ mod tests {
         let trailing = sieve.feed("\n```");
         assert_eq!(trailing.safe_text, "", "leaked: {:?}", trailing.safe_text);
         assert!(trailing.calls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod request_mode {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> ToolConfig {
+        ToolConfig::from_request(
+            Some(&vec![
+                Tool {
+                    r#type: Some("function".to_string()),
+                    function: FunctionDefinition {
+                        name: "get_secret_code".to_string(),
+                        description: Some("Возвращает секретный код двери".to_string()),
+                        parameters: Some(json!({
+                            "type": "object",
+                            "properties": { "door_id": { "type": "integer" } },
+                            "required": ["door_id"],
+                        })),
+                    },
+                },
+            ]),
+            None,
+            None,
+        )
+        .expect("valid tools")
+    }
+
+    #[test]
+    fn the_generator_brief_never_claims_the_model_has_the_tool() {
+        let brief = config().inject_requests("[user]\nкод двери 42");
+        assert!(brief.contains("You write requests for an external executor"), "{brief}");
+        assert!(brief.contains("You have no tools and no data"), "{brief}");
+        assert!(brief.contains("get_secret_code"), "{brief}");
+        assert!(brief.contains("код двери 42"), "{brief}");
+        // The first-person bridge wording must not appear: it is what the model refuses.
+        assert!(!brief.contains("You have access to the following tools"), "{brief}");
+    }
+
+    #[test]
+    fn a_generated_request_becomes_an_openai_call() {
+        let parsed = config().parse(r#"{"name": "get_secret_code", "arguments": {"door_id": 42}}"#);
+        assert_eq!(parsed.calls.len(), 1, "one call");
+        assert!(parsed.text.trim().is_empty(), "no visible text: {:?}", parsed.text);
+        let call = &parsed.calls[0];
+        assert_eq!(call.function.name, "get_secret_code");
+        assert_eq!(call.function.arguments, r#"{"door_id":42}"#);
+    }
+
+    #[test]
+    fn the_site_escape_wrapper_is_stripped_from_the_answer() {
+        let parsed = config().parse(
+            "<escape>{\"name\": \"get_secret_code\", \"arguments\": {\"door_id\": 7}}</escape>",
+        );
+        assert_eq!(parsed.calls.len(), 1);
+        assert!(parsed.text.trim().is_empty(), "{:?}", parsed.text);
+    }
+
+    #[test]
+    fn prose_around_a_generated_request_survives_as_the_answer() {
+        let parsed = config().parse(
+            "Сейчас узнаю.\n{\"name\": \"get_secret_code\", \"arguments\": {\"door_id\": 7}}",
+        );
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.text.trim(), "Сейчас узнаю.");
+    }
+
+    #[test]
+    fn a_generated_request_for_an_undeclared_function_is_dropped() {
+        let parsed = config().parse(r#"{"name": "run_shell", "arguments": {"cmd": "rm -rf /"}}"#);
+        assert!(parsed.calls.is_empty(), "an invented name must never become a call");
+    }
+
+    #[test]
+    fn plain_text_with_braces_is_not_mistaken_for_a_call() {
+        let parsed = config().parse("Формат такой: {\"name\": x}");
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, "Формат такой: {\"name\": x}");
     }
 }

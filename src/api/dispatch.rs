@@ -64,6 +64,15 @@ pub async fn api_oai_chat(
             ),
         };
     }
+    if claimed == Some("chatgpt") {
+        return match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
+            Ok(request) => crate::providers::chatgpt::chat::dispatch(request).await,
+            Err(error) => bad_request(
+                "invalid_json",
+                format!("request body is not a chat completion: {error}"),
+            ),
+        };
+    }
     if claimed == Some("grok") {
         // Opt-in continuation: a client that echoes the key from a previous
         // response resumes that conversation on the site.

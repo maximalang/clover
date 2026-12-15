@@ -284,6 +284,27 @@ pub async fn api_get_models() -> Json<Value> {
     );
     // Models served by the Gemini leaf, on the same principle: none when no
     // account of that leaf is configured, and no advanced model on a free account.
+    // Models served by the ChatGPT leaf: none until an account exists, and no paid
+    // model on a free account.
+    let chatgpt = {
+        let config = crate::config::CLEWDR_CONFIG.load();
+        let configured = !config.chatgpt_accounts.is_empty();
+        let paid = config.chatgpt_accounts.iter().any(|account| account.advanced);
+        configured.then(|| {
+            crate::providers::chatgpt::models::MODELS
+                .iter()
+                .filter(move |model| !model.advanced || paid)
+                .map(|model| {
+                    json!({
+                        "id": model.id,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "chatgpt",
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    };
     let gemini = {
         let config = crate::config::CLEWDR_CONFIG.load();
         let configured = !config.gemini_accounts.is_empty();
@@ -303,6 +324,9 @@ pub async fn api_get_models() -> Json<Value> {
                 .collect::<Vec<_>>()
         })
     };
+    if let Some(models) = chatgpt {
+        data.extend(models);
+    }
     if let Some(models) = gemini {
         data.extend(models);
     }

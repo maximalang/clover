@@ -86,6 +86,11 @@ pub struct AddAccount {
     /// Gemini only: does this account have a paid Google plan?
     #[serde(default)]
     pub advanced: bool,
+    /// Chatgpt only: the `oai-device-id` header from the same browser the cookie came
+    /// from.
+    /// Omitted is fine — a stable one is derived from the label.
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 /// Lists every account of both leaves.
@@ -136,12 +141,27 @@ pub async fn api_get_accounts(
             profile: None,
         })
         .collect();
+    let chatgpt: Vec<AccountView> = config
+        .chatgpt_accounts
+        .iter()
+        .map(|account| AccountView {
+            provider: "chatgpt",
+            id: account.display_name().to_string(),
+            label: account.display_name().to_string(),
+            // `free`/`advanced` is the only status an account has until a turn proves
+            // something else, exactly as on the Gemini leaf.
+            status: if account.advanced { "advanced" } else { "free" }.to_string(),
+            tier: None,
+            profile: None,
+        })
+        .collect();
     drop(config);
 
     Ok(Json(json!({
         "claude": claude,
         "grok": grok,
         "gemini": gemini,
+        "chatgpt": chatgpt,
     })))
 }
 
@@ -159,8 +179,9 @@ pub async fn api_post_account(
         "claude" => add_claude(&pool, body).await,
         "grok" => add_grok(&pool, body).await,
         "gemini" => add_gemini(&pool, body).await,
+        "chatgpt" => add_chatgpt(&pool, body).await,
         other => Err(ApiError::bad_request(format!(
-            "unknown provider `{other}`; expected `claude`, `grok` or `gemini`"
+            "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
         ))),
     }
 }
@@ -178,8 +199,9 @@ pub async fn api_delete_account(
         "claude" => delete_claude(&pool, &id).await,
         "grok" => delete_grok(&pool, &id).await,
         "gemini" => delete_gemini(&pool, &id).await,
+        "chatgpt" => delete_chatgpt(&pool, &id).await,
         other => Err(ApiError::bad_request(format!(
-            "unknown provider `{other}`; expected `claude`, `grok` or `gemini`"
+            "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
         ))),
     }
 }
@@ -431,6 +453,101 @@ async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiEr
 /// Three shapes arrive in practice: a whole browser header (keep it — it carries
 /// `SAPISID`, which the request signature needs), two clean fields, or one bare
 /// value that is the session cookie. All three end up as a header.
+async fn add_chatgpt(
+    pool: &CookiePool,
+    body: AddAccount,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use crate::providers::chatgpt::{config::ChatgptAccount, wire::Session};
+
+    let candidate = ChatgptAccount {
+        label: body
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_string),
+        cookie: body.cookie.trim().to_string(),
+        device_id: body
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|device| !device.is_empty())
+            .map(str::to_string),
+        egress: body
+            .egress
+            .as_deref()
+            .map(str::trim)
+            .filter(|egress| !egress.is_empty())
+            .map(str::to_string),
+        advanced: body.advanced,
+    };
+    // Refuse here, naming the missing cookie, rather than on the first turn — and ask
+    // the site who we are, so a dead cookie never reaches the pool.
+    let probe = Session::of(&candidate)
+        .probe()
+        .await
+        .map_err(|error| ApiError::bad_request(error.message()))?;
+
+    let config = CLEWDR_CONFIG.load();
+    let mut accounts = config.chatgpt_accounts.clone();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+
+    let label = candidate.display_name().to_string();
+    // The site knows the plan; trust it over the flag a caller guessed.
+    let mut candidate = candidate;
+    if probe.paid {
+        candidate.advanced = true;
+    }
+    match accounts.iter().position(|existing| existing.display_name() == label) {
+        Some(position) => accounts[position] = candidate.clone(),
+        None => accounts.push(candidate.clone()),
+    }
+    next.chatgpt_accounts = accounts;
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(pool).await?;
+    info!(
+        "account added: chatgpt ({label}) advanced={} email={}",
+        candidate.advanced,
+        probe.email.as_deref().unwrap_or("<not reported>")
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "account": AccountView {
+                provider: "chatgpt",
+                id: label.clone(),
+                label,
+                status: if candidate.advanced { "advanced" } else { "free" }.to_string(),
+                tier: None,
+                profile: None,
+            },
+            "email": probe.email,
+        })),
+    ))
+}
+
+async fn delete_chatgpt(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
+    let config = CLEWDR_CONFIG.load();
+    let mut accounts = config.chatgpt_accounts.clone();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+
+    let before = accounts.len();
+    accounts.retain(|account| account.display_name() != id);
+    if accounts.len() == before {
+        return Err(ApiError::bad_request(format!("no chatgpt account matches `{id}`")));
+    }
+    next.chatgpt_accounts = accounts;
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(pool).await?;
+    info!("account removed: chatgpt ({id})");
+    Ok(Json(json!({ "removed": id })))
+}
+
 fn assemble_gemini_cookie(psid: &str, psidts: &str, cookie: &str) -> String {
     if !psid.trim().is_empty() {
         let mut header = format!("__Secure-1PSID={}", psid.trim());

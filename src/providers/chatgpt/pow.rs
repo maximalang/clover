@@ -65,11 +65,11 @@ pub struct Config {
 }
 
 /// A cheap random source: the clock, stirred.
+#[allow(clippy::cast_possible_truncation)] // truncation is the point: this is a seed
 fn clock_seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64);
     // xorshift64*, so two calls in the same nanosecond still differ.
     let mut x = nanos | 1;
     x ^= x >> 12;
@@ -80,6 +80,7 @@ fn clock_seed() -> u64 {
 
 /// The locale-shaped timestamp the reference builds: UTC-5 rendered as if it were
 /// Central European summer time. Nonsense as a clock, faithful as a fingerprint.
+#[must_use]
 pub fn parse_time_now() -> String {
     let shifted = chrono::Utc::now() - chrono::Duration::hours(5);
     format!(
@@ -90,6 +91,7 @@ pub fn parse_time_now() -> String {
 
 impl Config {
     /// A fresh fingerprint for `user_agent`.
+    #[must_use]
     pub fn fresh(user_agent: &str) -> Self {
         let r = clock_seed();
         Self {
@@ -98,16 +100,16 @@ impl Config {
             user_agent: user_agent.to_string(),
             nav_key: NAVIGATOR_KEYS[(r / 7 % 3) as usize],
             window_key: WINDOW_KEYS[(r / 11 % 3) as usize],
-            perf_now: (r % 100_000) as f64 / 1000.0,
+            perf_now: f64::from(u32::try_from(r % 100_000).unwrap_or(0)) / 1000.0,
             uuid: pseudo_uuid(r),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+                .map_or(0, |d| d.as_secs()),
         }
     }
 
     /// The 18-slot array with both counters substituted, JSON-encoded compactly.
+    #[must_use]
     pub fn payload(&self, counter: u64) -> String {
         format!(
             "[{},\"{}\",null,{},\"{}\",null,\"{}\",\"en-US\",\"en-US,es-US,en,es\",{},\"{}\",\"location\",\"{}\",{},\"{}\",\"\",8,{}]",
@@ -142,19 +144,21 @@ fn format_f64(v: f64) -> String {
 }
 
 /// A UUID-shaped identifier without pulling in a uuid crate.
+#[allow(clippy::cast_possible_truncation)] // every slice here is deliberate
 fn pseudo_uuid(r: u64) -> String {
-    let a = r as u32;
-    let b = (r >> 16) as u16;
-    let c = ((r >> 32) as u16 & 0x0fff) | 0x4000;
-    let d = ((r >> 40) as u16 & 0x3fff) | 0x8000;
-    let e = (r.rotate_left(17) & 0xffff_ffff_ffff) as u64;
-    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
+    let head = r as u32;
+    let high = (r >> 16) as u16;
+    let third = ((r >> 32) as u16 & 0x0fff) | 0x4000;
+    let fourth = ((r >> 40) as u16 & 0x3fff) | 0x8000;
+    let tail = r.rotate_left(17) & 0xffff_ffff_ffff;
+    format!("{head:08x}-{high:04x}-{third:04x}-{fourth:04x}-{tail:012x}")
 }
 
 /// Search for a counter whose hash sorts at or below `difficulty`.
 ///
 /// Returns the base64 payload, or `None` when the search is exhausted — the caller
 /// decides whether that is an error or a retry, the reference raises.
+#[must_use]
 pub fn solve(config: &Config, seed: &str, difficulty: &str) -> Option<String> {
     let target = hex::decode(difficulty).ok()?;
     if target.is_empty() || target.len() > 32 {
@@ -178,13 +182,16 @@ pub fn solve(config: &Config, seed: &str, difficulty: &str) -> Option<String> {
 ///
 /// The seed is a random float rendered as text, exactly as the reference does; the
 /// difficulty is constant because the client picks it, not the server.
+#[must_use]
 pub fn requirements_token(config: &Config) -> Option<String> {
-    let seed = format_f64((clock_seed() % 1_000_000) as f64 / 1_000_000.0);
+    let micros = f64::from(u32::try_from(clock_seed() % 1_000_000).unwrap_or(0));
+    let seed = format_f64(micros / 1_000_000.0);
     solve(config, &seed, REQUIREMENTS_DIFFICULTY).map(|base| format!("{REQUIREMENTS_PREFIX}{base}"))
 }
 
 /// The answer token: the proof the server asked for, with its own seed and
 /// difficulty.
+#[must_use]
 pub fn answer_token(config: &Config, seed: &str, difficulty: &str) -> Option<String> {
     solve(config, seed, difficulty).map(|base| format!("{ANSWER_PREFIX}{base}"))
 }
