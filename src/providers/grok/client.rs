@@ -408,8 +408,23 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 #[must_use]
 pub fn session_create_frame(model_mode: &str, previous: Option<&PreviousTurn>, event_id: &str) -> Value {
     let mut x_grok = serde_json::Map::new();
-    x_grok.insert("protocol_capabilities".to_string(), json!(["conversation_attached", "custom_methods_v1"]));
+    x_grok.insert(
+        "protocol_capabilities".to_string(),
+        json!([
+            "conversation_attached",
+            "custom_methods_v1",
+            "workspace_servers_v1"
+        ]),
+    );
     x_grok.insert("use_chunk".to_string(), json!(true));
+    // The site's own front end asks for these two, and without them the turn is
+    // served as a legacy one: a single visible answer with no reasoning and no
+    // tool phases, which is exactly the "answers but does nothing" behaviour.
+    x_grok.insert("accept_interleaved_phases".to_string(), json!(true));
+    x_grok.insert(
+        "client_side_toolsets".to_string(),
+        json!(["connectors-v3", "location"]),
+    );
     x_grok.insert("enable_side_by_side".to_string(), json!(true));
     x_grok.insert("force_side_by_side".to_string(), json!(false));
     x_grok.insert("enable_image_generation".to_string(), json!(true));
@@ -691,12 +706,20 @@ mod tests {
         assert_eq!(frame["event"]["session"]["model"], "fast");
         let x_grok = &frame["event"]["session"]["x_grok"];
         assert_eq!(x_grok["use_chunk"], true);
+        // Without these the site serves a legacy turn: no reasoning phases and
+        // no tool phases, which reads as an assistant that only chats.
+        assert_eq!(x_grok["accept_interleaved_phases"], true);
+        assert_eq!(x_grok["client_side_toolsets"], json!(["connectors-v3", "location"]));
         assert_eq!(x_grok["is_temporary"], true);
         assert_eq!(x_grok["disable_memory"], true);
         assert_eq!(x_grok["load_existing"], Value::Null);
         assert_eq!(
             x_grok["protocol_capabilities"],
-            json!(["conversation_attached", "custom_methods_v1"])
+            json!([
+                "conversation_attached",
+                "custom_methods_v1",
+                "workspace_servers_v1"
+            ]),
         );
     }
 

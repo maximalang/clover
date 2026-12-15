@@ -48,6 +48,12 @@ pub enum GrokError {
         /// How long to wait, when the site said so.
         retry_after: Option<Duration>,
     },
+    /// The whole site is under load, not this account. Every account gets the
+    /// same refusal, so parking one and trying the next only burns the pool.
+    Congestion {
+        /// How long to wait, when the site said so.
+        retry_after: Option<Duration>,
+    },
     /// The site believes this client is a bot. Retrying cannot help: something
     /// in the fingerprint, egress or UA is inconsistent with the account.
     AntiBot,
@@ -80,7 +86,7 @@ impl GrokError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::RateLimit { .. } | Self::Timeout | Self::Transport { .. } => true,
+            Self::RateLimit { .. } | Self::Congestion { .. } | Self::Timeout | Self::Transport { .. } => true,
             Self::Upstream { code, .. } => code.is_none_or(|c| (500..600).contains(&c)),
             _ => false,
         }
@@ -95,6 +101,9 @@ impl GrokError {
             Self::Auth { .. } => StatusCode::UNAUTHORIZED,
             // Out of quota and rate limited answer the same way: wait, then try.
             Self::Quota { .. } | Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
+            // Site-wide load is not the caller's fault and not this account's:
+            // 503 says "try later", which is exactly what the site told us.
+            Self::Congestion { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::AntiBot => StatusCode::FORBIDDEN,
             // Both mean "the other side broke", which is what a gateway error is.
             Self::Upstream { .. } | Self::Transport { .. } => StatusCode::BAD_GATEWAY,
@@ -107,7 +116,7 @@ impl GrokError {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::BadRequest { .. } => "invalid_request_error",
-            Self::NoAccount { .. } => "service_unavailable",
+            Self::NoAccount { .. } | Self::Congestion { .. } => "service_unavailable",
             Self::Auth { .. } => "authentication_error",
             Self::Quota { .. } | Self::RateLimit { .. } => "rate_limit_error",
             Self::AntiBot => "permission_error",
@@ -124,6 +133,7 @@ impl GrokError {
             Self::Auth { .. } => "upstream_auth_failed",
             Self::Quota { .. } => "upstream_quota_exhausted",
             Self::RateLimit { .. } => "upstream_rate_limited",
+            Self::Congestion { .. } => "upstream_congested",
             Self::AntiBot => "upstream_antibot",
             Self::Upstream { .. } => "upstream_error",
             Self::Transport { .. } => "upstream_transport",
@@ -148,6 +158,14 @@ impl GrokError {
                 Some(wait) => format!("grok.com asked to retry in {}s", wait.as_secs().max(1)),
                 None => "grok.com is rate limiting this account".to_string(),
             },
+            Self::Congestion { retry_after } => {
+                let wait = retry_after.map_or(0, |w| w.as_secs().max(1));
+                if wait > 0 {
+                    format!("grok.com is under global load (free tier is deprioritised); retry in {wait}s")
+                } else {
+                    "grok.com is under global load (free tier is deprioritised); retry later".to_string()
+                }
+            }
             Self::AntiBot => {
                 "grok.com rejected the request as automated; the account's browser profile or \
                  egress does not match its session"
@@ -176,7 +194,9 @@ impl IntoResponse for GrokError {
         let status = self.status();
         let body = ErrorResponse::new(self.kind_name(), Some(self.code_name()), self.message());
         let mut response = (status, Json(body)).into_response();
-        if let GrokError::RateLimit { retry_after: Some(wait) } = self {
+        if let GrokError::RateLimit { retry_after: Some(wait) }
+        | GrokError::Congestion { retry_after: Some(wait) } = self
+        {
             let seconds = wait.as_secs().max(1).to_string();
             if let Ok(value) = HeaderValue::from_str(&seconds) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);

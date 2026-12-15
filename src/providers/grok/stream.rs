@@ -213,6 +213,17 @@ pub fn classify_error(error: &Value) -> GrokError {
         .get("code")
         .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse().ok())));
     let lower = message.to_ascii_lowercase();
+    // `global_rate_limit` is the site's own congestion signal: it is about the
+    // whole free tier, not this account, so it must not be read as a personal
+    // rate limit or the pool gets parked for nothing.
+    let kind = error.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if kind == "global_rate_limit"
+        || lower.contains("temporarily unavailable")
+        || lower.contains("high load")
+        || lower.contains("overloaded")
+    {
+        return GrokError::Congestion { retry_after: None };
+    }
     if code == Some(7) || lower.contains("anti-bot") || lower.contains("anti bot") {
         return GrokError::AntiBot;
     }
@@ -515,6 +526,19 @@ mod tests {
             frame(r#"{"event":{"type":"conversation.attached","conversation":{"id":"abc"}}}"#),
             Frame::ConversationAttached { conversation_id: "abc".into() }
         );
+    }
+
+    #[test]
+    fn global_congestion_is_not_a_personal_rate_limit() {
+        // The site marks free-tier congestion with `kind`, and treating it as a
+        // per-account rate limit parks every account for a site-wide problem.
+        let error = frame(
+            r#"{"session_id":"s","event":{"type":"response.grok.output","output":{"stream_error":{"kind":"global_rate_limit","message":"Service temporarily unavailable. Please try again later.","severity":"normal"}}}}"#,
+        );
+        match error {
+            Frame::Failed(GrokError::Congestion { .. }) => {}
+            other => panic!("expected congestion, got {other:?}"),
+        }
     }
 
     #[test]

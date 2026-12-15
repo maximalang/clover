@@ -330,9 +330,14 @@ fn stream_response(
             }
         }
         if let Some(error) = failure {
-            let retry_after = retry_after_of(&error);
-            lease.slot().report_failure(&name_account(error.clone(), lease.slot().label()), retry_after);
-            persist_breakers();
+            // Site-wide congestion says nothing about this account's cookie, so
+            // charging it to the breaker would empty the pool for a reason that
+            // has nothing to do with the account.
+            if !matches!(error, GrokError::Congestion { .. }) {
+                let retry_after = retry_after_of(&error);
+                lease.slot().report_failure(&name_account(error.clone(), lease.slot().label()), retry_after);
+                persist_breakers();
+            }
             // Headers are long gone by now, so the error goes out as an SSE
             // frame: a client that only reads `data:` lines still sees it.
             let payload = json!({"error": {
