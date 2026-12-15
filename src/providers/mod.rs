@@ -14,6 +14,7 @@ use async_trait::async_trait;
 
 use crate::error::ClewdrError;
 
+pub mod chatgpt;
 pub mod claude;
 pub mod gemini;
 pub mod grok;

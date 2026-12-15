@@ -27,36 +27,52 @@ applied, and nobody remembers which lines are ours.
 
 ## Decisions
 
-### gemini.google.com — crates.io dependency
+### gemini.google.com — our own wire, ported from maintained clients
 
-`gemini-chat-api` 0.1.6, MIT, 687 lines, `has_lib`, published 2026-07. It exposes
-`AsyncChatbot::new(psid, psidts, model, proxy, timeout)` and
-`ask(prompt, image) -> ChatResponse`, which is exactly the shape a leaf needs; it
-keeps conversation ids itself. Its dependency tree is small: `reqwest` + `tokio`.
+**This ADR first chose `gemini-chat-api` 0.1.6, and that choice was measured and
+reversed.** The crate still speaks the site's language of June 2024: a hardcoded
+`bl=boq_assistant-bard-web-server_20240625.13_p0`, no `SAPISIDHASH` signature, no
+model ticket. Replayed against the live site on 2026-12-15 that exact request
+answers `400` (`,["er",null,null,null,null,400,…]`), so the dependency produced a
+leaf that could never answer — not a leaf that answered worse. The dependency is
+gone; keeping it would be keeping a corpse.
 
-The cost is honest and must be written down: it brings a **second HTTP stack**
-(`reqwest`, its own TLS) next to our `wreq`, so a Gemini account does not get the
-per-account fingerprint or the engine's sticky egress. For Gemini that is
-acceptable — its gate is session/cookie-based, not TLS — but it is the thing that
-will bite first if it ever bites.
+What stands in its place is one file, taken from the live contract of maintained
+web clients rather than guessed: `bl` scraped from the page, requests signed with
+`SAPISIDHASH` from the `SAPISID` cookie, `X-Goog-AuthUser` for accounts with
+several Google logins, the model as a ticket header plus a numeric mode in payload
+slot 79, and answers read out of the length-prefixed frames. The cost the ADR
+predicted for the dependency — a second TLS stack and no fingerprint of ours — is
+paid off: the leaf uses the same `wreq` client as the others.
 
-Tripwire: if Gemini starts answering 403/429 to a session that works in a browser,
-the adapter's internals get ported onto `wreq` like Grok's. The adapter boundary
-exists so that this is a one-file change.
+Tripwire unchanged: if Gemini starts refusing a session that works in a browser,
+the check is the egress first, the wire second.
 
-### chatgpt.com — pinned vendored snapshot
+### chatgpt.com — ported from a maintained open implementation, kept ours
 
-`conduit` is MIT and already built on **`wreq` 6.0.0-rc.29 + `wreq-util`
-3.0.0-rc.14**, the same HTTP stack as this engine — its request code compiles
-against ours almost as-is. But it is an application: depending on it as a git
-dependency would pull `axum`, `rusqlite` (bundled SQLite), `bcrypt`,
-`jsonwebtoken`, `dotenv`, `tracing-subscriber`, and a database layer we have no
-use for. That is the "лишнее" to refuse.
+**Rewritten 2026-12-15 on the owner's decision.** The earlier plan was a pinned
+vendored snapshot of `conduit`'s `auth/` and `chatgpt/`. Measured and rejected:
 
-So: vendor `src/auth/` (cookie handling, token manager) and `src/chatgpt/`
-(sentinel handshake and proof-of-work) from a pinned commit, drop their
-application-level modules, and keep the rest ours. MIT notice and upstream commit
-travel with the files.
+- `utksh1/conduit` has **no licence file at all**, so its code cannot legally be
+  copied into this repository; the ADR's "conduit is MIT" was never true.
+- Its last push is 2026-09-10, and `src/chatgpt/sentinel.rs` speaks only
+  proof-of-work against `/backend-api/sentinel/chat-requirements`. The live site
+  now runs `chat-requirements/prepare` → `conversation/init` →
+  `chat-requirements/finalize`, demands a **Turnstile** token and a
+  `castle_request_token`, and posts the turn to `/backend-api/f/conversation`.
+  Vendoring it would have bought a protocol from before the gate we cannot pass.
+
+So the rule for this leaf is the owner's: take the protocol from a **maintained
+open implementation in another language** as a reference, port the logic into our
+Rust, and keep the code ours. Provenance is recorded in the leaf module header
+(repository, commit, date, and what was taken), because a port without provenance
+is indistinguishable from a guess six months later.
+
+The engine has no native function calling on this endpoint either, so the leaf uses
+`providers::shared::toolbridge` exactly as Grok and Gemini do. Turnstile is the one
+thing no port can compute: it runs the site's challenge in a JS engine, and the
+concept's own risk list already assigns it to the fleet's captcha hook
+(`sursolver-captcha`) rather than to a browser inside the binary.
 
 ## Layout
 

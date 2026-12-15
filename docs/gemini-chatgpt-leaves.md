@@ -1,7 +1,24 @@
 # Gemini and ChatGPT leaves: reuse, not rewrite
 
-Status: Gemini leaf written and wired; ChatGPT leaf still planned. Claude account
-remains blocked on Anthropic's verification portal; neither leaf depends on it.
+Status: Gemini leaf written and wired; ChatGPT leaf started — its proof-of-work is
+ported and tested, its wire is next. Claude account remains blocked on Anthropic's
+verification portal; neither leaf depends on it.
+
+## The ChatGPT gate, measured (2026-12-15)
+
+The site demands three things of a turn: a requirements token (`p`), a
+proof-of-work answer, and — for some accounts — a Turnstile token. Ported from
+`xtekky/gpt4free` (MIT, active) and replayed against our own account with plain
+Python: `GET /api/auth/session` → build `p` → `POST
+/backend-api/sentinel/chat-requirements` → solve the proof → `POST
+/backend-api/f/conversation` answered **200 with a real reply**. Turnstile came
+back `required: true` in the handshake and was then not enforced on the turn, so
+this account needs **no browser at all**.
+
+That is the whole reason this leaf is a port and not a browser: the reference
+implements Turnstile as a linear bytecode interpreter over the `dx` challenge
+(`process_turnstile`), which ports to Rust, and the account we hold does not even
+reach it.
 
 ## How the upstream code is taken
 
