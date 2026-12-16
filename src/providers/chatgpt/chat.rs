@@ -9,7 +9,13 @@
 //! `[DONE]`. Slicing the text to fake chunks would put words in a different order
 //! than the model said them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Json,
@@ -23,8 +29,10 @@ use crate::{
     config::CLEWDR_CONFIG,
     providers::{
         chatgpt::{
-            config::ChatgptAccount, error::ChatgptError, models::{self, ChatgptModel},
-            wire::Session,
+            config::ChatgptAccount,
+            error::ChatgptError,
+            models::{self, ChatgptModel},
+            wire::{Answer, Session},
         },
         shared::toolbridge::{ToolConfig, render_messages},
     },
@@ -37,6 +45,38 @@ use crate::{
 /// Which account serves the next request, so a pool is used rather than the first
 /// entry being hammered while the rest sit idle.
 static NEXT_ACCOUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// One turn at a time per account.
+///
+/// The site profiles an account by its cookie and device id; two turns in flight on
+/// one cookie at once is exactly the traffic shape a bot check looks for, and it also
+/// races the token handshake with itself. A request for a busy account waits its
+/// turn instead of fanning out.
+static GATES: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The gate of one account, created on first use.
+fn gate_of(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut gates = GATES.lock().expect("gates lock");
+    Arc::clone(gates.entry(key.to_string()).or_default())
+}
+
+/// The key an account's gate is kept under.
+///
+/// The label when there is one. Two accounts may both be unnamed, and then the
+/// cookie is what tells them apart — a hash of it is enough for a key and never
+/// puts the value anywhere it could be read.
+fn gate_key(account: &ChatgptAccount) -> String {
+    match account.label.as_deref() {
+        Some(label) if !label.is_empty() => label.to_string(),
+        _ => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            account.cookie.hash(&mut hasher);
+            format!("anon:{:x}", hasher.finish())
+        }
+    }
+}
 
 /// Axum-facing entry: resolves, calls, and turns any failure into an OpenAI error.
 pub async fn dispatch(request: ChatCompletionRequest) -> Response {
@@ -84,14 +124,18 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError>
                 .to_string(),
         });
     }
-    let account = &configured[pick_account(configured.len())];
-    if model.advanced && !account.advanced {
+    // A paid model is only offered by an account that is marked paid: the free ones
+    // are skipped rather than asked and refused.
+    let eligible: Vec<ChatgptAccount> = configured
+        .into_iter()
+        .filter(|account| !model.advanced || account.advanced)
+        .collect();
+    if eligible.is_empty() {
         return Err(ChatgptError::BadRequest {
             detail: format!(
-                "{} needs a paid ChatGPT plan and account {} is marked free; \
-                 set `advanced: true` when the plan is upgraded",
-                model.id,
-                account.display_name()
+                "{} needs a paid ChatGPT plan and every configured account is marked \
+                 free; set `advanced: true` on the account once its plan is upgraded",
+                model.id
             ),
         });
     }
@@ -99,10 +143,21 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError>
     // Tools are described in the prompt because the site has no `tools` field.
     // The first-person bridge is refused by this model; it will write a request for
     // an executor, which is the same information on the wire (`inject_requests`).
-    let prompt = config.inject_requests(&render_messages(&request.messages));
-    let answer = Session::of(account).ask(model, &prompt).await?;
+    let mut prompt = config.inject_requests(&render_messages(&request.messages));
+    let mut answer = ask_with_fallback(&eligible, model, &prompt).await?;
+    let mut parsed = config.parse(&answer.text);
 
-    let parsed = config.parse(&answer.text);
+    // A forced call that did not come is worth another turn: `tool_choice: required`
+    // is followed only some of the time and the model answers the greeting in prose
+    // instead. Two repeats, then the answer is returned as it is — never a made-up
+    // call.
+    let mut tries = 0;
+    while parsed.calls.is_empty() && config.forces_a_call() && tries < 2 {
+        tries += 1;
+        prompt = config.insist(&prompt);
+        answer = ask_with_fallback(&eligible, model, &prompt).await?;
+        parsed = config.parse(&answer.text);
+    }
     let text = parsed.text;
     let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
     let message = ChatMessage {
@@ -174,9 +229,54 @@ fn streamed(body: &ChatCompletionResponse) -> Response {
     Sse::new(futures::stream::iter(frames)).into_response()
 }
 
+/// Sends the turn to the accounts that can serve this model, moving on to the next
+/// one when this one refuses.
+///
+/// A dead cookie, a spent quota or a challenge is about one account, not about the
+/// request. One turn at a time per account is kept by [`gate_of`].
+async fn ask_with_fallback(
+    eligible: &[ChatgptAccount],
+    model: &ChatgptModel,
+    prompt: &str,
+) -> Result<Answer, ChatgptError> {
+    let start = pick_account(eligible.len());
+    let mut last_error: Option<ChatgptError> = None;
+    for offset in 0..eligible.len() {
+        let account = &eligible[(start + offset) % eligible.len()];
+        let gate = gate_of(&gate_key(account));
+        let _turn = gate.lock().await;
+        match Session::of(account).ask(model, prompt).await {
+            Ok(result) => return Ok(result),
+            Err(error) if worth_another_account(&error) => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| ChatgptError::NoAccount {
+        detail: "no chatgpt account could serve the turn".to_string(),
+    }))
+}
+
+/// Whether another account in the pool might answer where this one did not.
+///
+/// A bad request belongs to the caller and would fail on every account; so would
+/// "no account configured". Everything else this leaf can raise — a refused
+/// session, a rate limit, a challenge, a protocol surprise — is about one account's
+/// cookie or its luck on this turn, and the next account is tried.
+fn worth_another_account(error: &ChatgptError) -> bool {
+    !matches!(error, ChatgptError::BadRequest { .. } | ChatgptError::NoAccount { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dead_cookie_moves_the_request_to_the_next_account() {
+        assert!(worth_another_account(&ChatgptError::Unauthorized { detail: "dead".into() }));
+        assert!(worth_another_account(&ChatgptError::RateLimit { retry_after: None }));
+        assert!(!worth_another_account(&ChatgptError::BadRequest { detail: "bad".into() }));
+        assert!(!worth_another_account(&ChatgptError::NoAccount { detail: "none".into() }));
+    }
 
     #[test]
     fn accounts_rotate_so_a_pool_is_used() {

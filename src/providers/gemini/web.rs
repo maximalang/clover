@@ -39,7 +39,7 @@ const GENERATE_PATH: &str =
 
 /// How long a scraped `bl`/`at` pair is reused. They drift with deployments, so a
 /// stale pair costs one wasted round trip; they expire faster than a request lives.
-const PARAMS_TTL: Duration = Duration::from_secs(20 * 60);
+const PARAMS_TTL: Duration = Duration::from_mins(20);
 
 /// The browser we claim to be. The site serves different markup to a bare client.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -163,12 +163,11 @@ impl Session {
 
     /// Scrapes `bl` and `at` from the app page, reusing a fresh pair.
     async fn params(&self, client: &wreq::Client, force: bool) -> Result<Params, GeminiError> {
-        if !force {
-            if let Some(cached) = PARAMS.read().expect("params lock").get(&self.label) {
-                if cached.read_at.elapsed() < PARAMS_TTL {
-                    return Ok(cached.clone());
-                }
-            }
+        if !force
+            && let Some(cached) = PARAMS.read().expect("params lock").get(&self.label)
+            && cached.read_at.elapsed() < PARAMS_TTL
+        {
+            return Ok(cached.clone());
         }
         let url = format!("{SITE}{}/app?hl=en", self.prefix());
         let mut request = client.get(&url).header("user-agent", USER_AGENT);
@@ -218,6 +217,10 @@ impl Session {
     /// Called when an account's cookies are replaced: the previous `at` belongs to a
     /// session that no longer exists, and with it every turn answers 401 until the
     /// cache expires on its own.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache lock was poisoned by a panic while it was held.
     pub fn forget_params(label: &str) {
         PARAMS.write().expect("params lock").remove(label);
     }

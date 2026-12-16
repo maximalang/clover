@@ -50,6 +50,11 @@ static CLIENTS: LazyLock<RwLock<HashMap<String, wreq::Client>>> =
 static TOKENS: LazyLock<RwLock<HashMap<String, (String, Instant)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Drops the cached access token of one account.
+fn forget_token(label: &str) {
+    TOKENS.write().expect("tokens lock").remove(label);
+}
+
 /// The client for an egress, built on first use.
 fn client_for(egress: Option<&str>) -> Result<wreq::Client, ChatgptError> {
     let key = egress.unwrap_or_default().to_string();
@@ -227,6 +232,27 @@ impl Session {
     /// # Errors
     /// See [`ChatgptError`]; a refused challenge is [`ChatgptError::Challenge`].
     pub async fn ask(&self, model: &ChatgptModel, prompt: &str) -> Result<Answer, ChatgptError> {
+        match self.ask_once(model, prompt).await {
+            // A token minted seconds ago can still be refused before its TTL runs out.
+            // Dropping it and repeating the handshake is the whole recovery; only the
+            // second refusal means the cookie itself is dead.
+            Err(ChatgptError::SessionRefused { detail }) => {
+                forget_token(&self.label);
+                match self.ask_once(model, prompt).await {
+                    Err(ChatgptError::SessionRefused { detail: again }) => {
+                        Err(ChatgptError::Unauthorized {
+                            detail: format!("{detail}; a second attempt was refused too: {again}"),
+                        })
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// One attempt: mint or reuse the token, run the handshake and the turn.
+    async fn ask_once(&self, model: &ChatgptModel, prompt: &str) -> Result<Answer, ChatgptError> {
         self.validate()?;
         let client = client_for(self.egress.as_deref())?;
         let token = self.access_token(&client).await?;
@@ -282,7 +308,7 @@ impl Session {
         let status = response.status().as_u16();
         let text = response.text().await.map_err(|error| transport(&error))?;
         if status == 401 || status == 403 {
-            return Err(ChatgptError::Protocol {
+            return Err(ChatgptError::SessionRefused {
                 detail: format!(
                     "the site refused the turn with {status}; the sentinel handshake was not \
                      accepted: {}",

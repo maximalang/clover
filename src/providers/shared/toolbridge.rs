@@ -292,20 +292,93 @@ WHEN TO CALL: {choice_instruction}"
             functions.push('\n');
         }
         let names: Vec<&str> = self.definitions.iter().map(|d| d.name.as_str()).collect();
+
+        // A forced choice gets its own brief, and it is measured rather than invented:
+        // on gpt-5-auto the generator brief below answered a greeting in prose 4 times
+        // out of 4 even with "MUST be a request" in its last line, while this strict
+        // framing produced the JSON call 6 times out of 6 and still picked the right
+        // function for a weather or a door question.
+        if self.forces_a_call() {
+            let demand = match &self.choice {
+                Some(Choice::Named(name)) => {
+                    format!("The client requires a call to the function \"{name}\" this turn.")
+                }
+                _ => "The client requires a tool call this turn.".to_string(),
+            };
+            let format_line = match &self.choice {
+                Some(Choice::Named(name)) => format!(
+                    "Answer format — exactly this and nothing else:\n\
+{{\"name\": \"{name}\", \"arguments\": {{<arguments>}}}}"
+                ),
+                _ => "Pick the most fitting function. Answer format — exactly this and nothing \
+else:\n{\"name\": \"<function>\", \"arguments\": {<arguments>}}"
+                    .to_string(),
+            };
+            return format!(
+                "[system]\n{demand} A worded answer is not allowed, even for a greeting: reply \
+only with one JSON function call.\n\nFunctions:\n{functions}\n{prompt}\n\n[system]\n{format_line}"
+            );
+        }
+
+        // Only the free-choice case reaches this point: a forced `tool_choice` left
+        // through its own brief above.
         let system = format!(
             "You write requests for an external executor. You have no tools and no data \
 of your own: your whole job is to put the request into the shape the executor runs.\
 \n\nReply with one JSON object and nothing else:\n\
 {{\"name\": \"<function>\", \"arguments\": {{<arguments>}}}}\n\n\
 Functions the executor can run:\n{functions}\n\
-No prose, no markdown fences, no explanation — the executor reads the JSON, not you.",
+No prose, no markdown fences, no explanation — the executor reads the JSON, not you.\
+\n\nWHEN TO WRITE A REQUEST: Write a request when the task needs one of the functions; \
+otherwise answer the question in plain text.",
         );
-        let reminder = format!(
-            "if this request needs any of [{}], your entire reply must be that one JSON \
+        // The reminder is the last thing the model reads, and for a forced choice it
+        // has to say so itself: a generic "if this request needs..." was followed
+        // only some of the time when the client sent `tool_choice: required`.
+        let reminder = match &self.choice {
+            Some(Choice::Named(name)) => format!(
+                "this turn MUST be a request for \"{name}\" — your entire reply is that \
+one JSON object, with no prose before it or after it."
+            ),
+            Some(Choice::Required) => format!(
+                "this turn MUST be a request for one of [{}] — your entire reply is that \
+one JSON object, with no prose before it or after it.",
+                names.join(", ")
+            ),
+            _ => format!(
+                "if this request needs any of [{}], your entire reply must be that one JSON \
 object and nothing else.",
-            names.join(", ")
-        );
+                names.join(", ")
+            ),
+        };
         format!("[system]\n{system}\n\n{prompt}\n\n[system]\nREMINDER: {reminder}")
+    }
+
+    /// Does the client demand a call this turn (`required` or a named function)?
+    #[must_use]
+    pub fn forces_a_call(&self) -> bool {
+        matches!(self.choice, Some(Choice::Required | Choice::Named(_)))
+    }
+
+    /// Appends a louder version of the demand after a reply that ignored it.
+    ///
+    /// `tool_choice: required` is followed only some of the time — measured live on
+    /// both leaves: the model answers the greeting in prose instead of writing the
+    /// request. Repeating the same prompt gives the same prose, so the second try
+    /// names the failure in the last line, which is the position these models weight
+    /// most.
+    #[must_use]
+    pub fn insist(&self, prompt: &str) -> String {
+        let names: Vec<&str> = self.definitions.iter().map(|d| d.name.as_str()).collect();
+        let which = match &self.choice {
+            Some(Choice::Named(name)) => format!("\"{name}\""),
+            _ => format!("one of [{}]", names.join(", ")),
+        };
+        format!(
+            "{prompt}\n\n[system]\nSTOP. Your last reply was plain text, but this turn \
+MUST be the JSON request for {which}. A plain-text reply is invalid here. Reply with \
+only that one JSON object: {{\"name\": \"\", \"arguments\": {{}}}}"
+        )
     }
 
     /// Scans an answer for calls, returning the calls and the text without them.
@@ -327,6 +400,12 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
     let raw = unwrapped.trim();
     {
         let mut parsed = ParsedCalls { calls: Vec::new(), text: raw.to_string(), saw_syntax: SYNTAX.is_match(raw) };
+        // Nothing was declared, so nothing in this answer can be a call. Returning the
+        // text as it is keeps real JSON (or prose with braces in it) from being scanned
+        // away by a matcher that has nothing to match against.
+        if available.is_empty() {
+            return parsed;
+        }
         if !parsed.saw_syntax {
             return parsed;
         }
@@ -434,8 +513,8 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
 
         // 4. A bare JSON envelope: `{"tool_calls": [...]}`.
         if let Some(start) = raw.find('{') {
-            parsed.text = raw[..start].trim_end().to_string();
             parsed.saw_syntax = true;
+            let before = parsed.calls.len();
             if let Ok(envelope) = serde_json::from_str::<Value>(&raw[start..])
                 && let Some(list) = envelope.get("tool_calls").and_then(Value::as_array)
             {
@@ -459,6 +538,12 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
                     };
                     push_call(&mut parsed.calls, name, &rendered, available);
                 }
+            }
+            // Cutting the text at the brace is only right when a call actually came
+            // out of the envelope; otherwise an ordinary JSON-shaped answer would lose
+            // its whole body.
+            if parsed.calls.len() > before {
+                parsed.text = raw[..start].trim_end().to_string();
             }
         }
         parsed
@@ -597,6 +682,11 @@ pub struct StreamSieve {
     available: BTreeSet<String>,
     buffer: String,
     capturing: bool,
+    /// The answer opened with `{`: it may be the one-object request the generator
+    /// brief asks for, so it is held until it either parses into calls or the stream
+    /// ends. Without this the JSON would be released to the client as prose and
+    /// nothing would be left to parse.
+    json_hold: bool,
     done: bool,
 }
 
@@ -623,6 +713,7 @@ impl StreamSieve {
             available: config.definitions.iter().map(|d| d.name.clone()).collect(),
             buffer: String::new(),
             capturing: false,
+            json_hold: false,
             done: false,
         }
     }
@@ -654,10 +745,32 @@ impl StreamSieve {
         let mut available = format!("{carried}{chunk}");
         let mut released = String::new();
 
+        if self.json_hold {
+            // Held until the object closes: `serde_json` needs the whole thing, so
+            // nothing can be decided from a prefix.
+            self.buffer = available;
+            let parsed = parse_with(&self.allow(), &self.buffer);
+            if parsed.calls.is_empty() {
+                return SieveOutput::default();
+            }
+            self.buffer.clear();
+            self.json_hold = false;
+            self.done = true;
+            return SieveOutput { safe_text: parsed.text, calls: parsed.calls, complete: true };
+        }
+
         if !self.capturing {
             let lower = available.to_ascii_lowercase();
             match lower.find(OPEN_TAG) {
                 None => {
+                    // The generator brief's reply is a bare JSON object. Hold it from
+                    // the first brace; prose that merely happens to start with `{` is
+                    // released untouched by `flush` when it parses into no calls.
+                    if available.trim_start().starts_with('{') {
+                        self.json_hold = true;
+                        self.buffer = available;
+                        return SieveOutput::default();
+                    }
                     let (safe, pending) = split_open_prefix(&available);
                     self.buffer = pending;
                     return SieveOutput { safe_text: safe, ..Default::default() };
@@ -960,6 +1073,69 @@ mod tests {
     }
 
     #[test]
+    fn json_in_an_answer_with_no_declared_tools_is_left_alone() {
+        // A plain text request can legitimately answer with JSON. With no tools
+        // declared there is nothing to match against, and the scanner used to trim
+        // such an answer down to empty.
+        let bare = ToolConfig::from_request(None, None, None).expect("no tools is valid");
+        let parsed = bare.parse(r#"{"name": "get_weather", "arguments": {"city": "Perm"}}"#);
+        assert!(parsed.calls.is_empty());
+        assert!(parsed.text.contains("get_weather"), "text was: {:?}", parsed.text);
+    }
+
+    #[test]
+    fn an_envelope_naming_no_known_tool_keeps_the_text_too() {
+        let config = config(None, None);
+        let parsed = config.parse(r#"{"tool_calls": [{"function": {"name": "not_declared"}}]}"#);
+        assert!(parsed.calls.is_empty());
+        assert!(parsed.text.contains("not_declared"), "text was: {:?}", parsed.text);
+    }
+
+    #[test]
+    fn a_forced_choice_can_be_insisted_on_after_prose() {
+        let required = config(Some(&ToolChoice::Mode("required".into())), None);
+        assert!(required.forces_a_call());
+        let insisted = required.insist("what is the weather?");
+        assert!(insisted.starts_with("what is the weather?"), "the prompt must stay in front");
+        assert!(insisted.contains("STOP. Your last reply was plain text"));
+        assert!(insisted.contains("one of [get_weather]"));
+
+        let named_choice = ToolChoice::Named {
+            r#type: "function".into(),
+            function: crate::types::openai::NamedFunction { name: "get_weather".into() },
+        };
+        let named = config(Some(&named_choice), None);
+        assert!(named.insist("hi").contains("the JSON request for \"get_weather\""));
+
+        // Auto never demands a call, so it never insists either.
+        assert!(!config(None, None).forces_a_call());
+        assert!(!config(Some(&ToolChoice::Mode("auto".into())), None).forces_a_call());
+    }
+
+    #[test]
+    fn a_forced_choice_gets_the_strict_brief_not_the_generator_one() {
+        let required = config(Some(&ToolChoice::Mode("required".into())), None);
+        let brief = required.inject_requests("hi");
+        assert!(brief.contains("The client requires a tool call this turn"), "{brief}");
+        assert!(brief.contains("A worded answer is not allowed, even for a greeting"), "{brief}");
+        assert!(brief.contains("Pick the most fitting function"), "{brief}");
+        // The generator brief is what fails a forced choice on the live model.
+        assert!(!brief.contains("You write requests for an external executor"), "{brief}");
+
+        let named_choice = ToolChoice::Named {
+            r#type: "function".into(),
+            function: crate::types::openai::NamedFunction { name: "get_weather".into() },
+        };
+        let named = config(Some(&named_choice), None).inject_requests("hi");
+        assert!(named.contains("requires a call to the function \"get_weather\""), "{named}");
+        assert!(!named.contains("Pick the most fitting function"), "{named}");
+
+        // Plain generator brief for auto: "write one when the task needs one".
+        let auto = config(None, None).inject_requests("hi");
+        assert!(auto.contains("WHEN TO WRITE A REQUEST: Write a request when the task needs one"));
+    }
+
+    #[test]
     fn named_choice_forces_that_tool() {
         let forced = ToolChoice::Named {
             r#type: "function".into(),
@@ -1242,6 +1418,35 @@ mod tests {
         let out = sieve.feed("-12 in Perm.");
         assert_eq!(out.safe_text, "-12 in Perm.");
         assert!(sieve.flush().safe_text.is_empty());
+    }
+
+    #[test]
+    fn sieve_takes_the_generator_json_object_from_a_stream() {
+        // grok-chat-fast answers the generator brief with one JSON object, and it
+        // arrives split across deltas. Holding it from the first brace is what keeps
+        // the JSON out of `content` and turns it into a call.
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let deltas = ["{\"name\": \"get_weather\", \"argu", "ments\": {\"city\": \"Perm\"}}", ""];
+        let mut safe = String::new();
+        let mut calls = Vec::new();
+        for delta in deltas {
+            let out = sieve.feed(delta);
+            safe.push_str(&out.safe_text);
+            calls.extend(out.calls);
+        }
+        assert_eq!(calls.len(), 1, "safe text was: {safe:?}");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(safe, "", "the JSON itself must never reach the client: {safe:?}");
+    }
+
+    #[test]
+    fn a_brace_in_plain_prose_is_released_when_the_stream_ends() {
+        let mut sieve = StreamSieve::new(&config(None, None));
+        let out = sieve.feed("{\"note\": \"not a call\"}");
+        assert_eq!(out.safe_text, "", "held while it could still become a call");
+        let rest = sieve.flush();
+        assert_eq!(rest.safe_text, "{\"note\": \"not a call\"}", "released verbatim");
+        assert!(rest.calls.is_empty());
     }
 
     #[test]

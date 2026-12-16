@@ -97,13 +97,11 @@ impl GrokError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
-            Self::NoAccount { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            // No account left and site-wide load are both "try later" for the caller.
+            Self::NoAccount { .. } | Self::Congestion { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Auth { .. } => StatusCode::UNAUTHORIZED,
             // Out of quota and rate limited answer the same way: wait, then try.
             Self::Quota { .. } | Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
-            // Site-wide load is not the caller's fault and not this account's:
-            // 503 says "try later", which is exactly what the site told us.
-            Self::Congestion { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::AntiBot => StatusCode::FORBIDDEN,
             // Both mean "the other side broke", which is what a gateway error is.
             Self::Upstream { .. } | Self::Transport { .. } => StatusCode::BAD_GATEWAY,

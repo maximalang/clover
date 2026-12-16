@@ -159,34 +159,120 @@ async fn handle(request: ChatCompletionRequest, continue_from: Option<String>) -
         ));
     }
 
-    let prompt = build_prompt(&request, &tools);
     let state = provider()?;
-    let lease = state.registry.acquire()?;
-    let slot = lease.slot();
-    let user_id = if let Some(id) = slot.user_id() { id } else {
-        let id = resolve_user_id(state.client_for(slot), &slot.account.cookie_header(), &slot.profile)
-            .await
-            .map_err(|error| name_account(error, slot.label()))?;
-        slot.set_user_id(id.clone());
-        id
-    };
     let timeout = Duration::from_secs(CLEWDR_CONFIG.load().grok_timeout_secs.max(10));
-    let mut turn_request = TurnRequest::new(prompt.clone(), model.mode, timeout);
-    if let Some(key) = continue_from.as_deref()
-        && let Some((previous, account)) = recall_conversation(key)
-        && account == slot.label()
-    {
-        turn_request = turn_request.continuing(previous);
-    }
-    let turn = Turn::open(state.client_for(slot), slot, &user_id, turn_request)
-        .await
-        .map_err(|error| name_account(error, slot.label()))?;
+    let mut prompt = build_prompt(&request, &tools);
 
-    if request.wants_stream() {
-        Ok(stream_response(model.id, &tools, &prompt, turn, lease))
-    } else {
-        collect(model.id, &tools, prompt, turn, lease).await
+    // `tool_choice: required` is followed only some of the time: the model answers a
+    // greeting in prose instead of writing the request. Repeating the same prompt gets
+    // the same prose, so a missed forced call is retried with a louder instruction —
+    // twice, and then the answer goes back as it is rather than a call invented for it.
+    let mut forced_try = 0;
+    loop {
+        match run_once(&state, model, &tools, &prompt, &request, continue_from.as_deref(), timeout).await? {
+            Attempt::Stream(response) => return Ok(response),
+            Attempt::Complete { response, called } => {
+                if called || !tools.forces_a_call() || forced_try >= 2 {
+                    return Ok(response);
+                }
+                forced_try += 1;
+                prompt = tools.insist(&prompt);
+            }
+        }
     }
+}
+
+/// What one pass over the account pool produced.
+enum Attempt {
+    /// A streaming response, whose headers are already on their way.
+    Stream(Response),
+    /// A finished answer and whether it carried a tool call.
+    Complete { response: Response, called: bool },
+}
+
+/// One pass over the account pool: takes the next slot, opens the turn, runs it, and
+/// moves to another account when this one failed in a way that is about the account.
+#[allow(clippy::too_many_arguments)] // the turn's inputs, passed through untouched
+async fn run_once(
+    state: &Provider,
+    model: &models::GrokModel,
+    tools: &ToolConfig,
+    prompt: &str,
+    request: &ChatCompletionRequest,
+    continue_from: Option<&str>,
+    timeout: Duration,
+) -> Result<Attempt, GrokError> {
+    // One account failing — a dead cookie, an exhausted quota, a socket that went
+    // nowhere — must not fail the request while another account in the pool could
+    // still serve it. Each pass takes the next slot from the registry, so this loop
+    // walks the pool; the breaker the failure charged keeps us from coming back to
+    // the same slot.
+    let attempts = state.registry.len().max(1);
+    let mut last_error: Option<GrokError> = None;
+
+    for _ in 0..attempts {
+        let lease = match state.registry.acquire() {
+            Ok(lease) => lease,
+            // Nothing left to try: the previous account's error is the useful one.
+            Err(error) => return Err(last_error.unwrap_or(error)),
+        };
+        let slot = lease.slot();
+        let user_id = if let Some(id) = slot.user_id() {
+            id
+        } else {
+            match resolve_user_id(state.client_for(slot), &slot.account.cookie_header(), &slot.profile)
+                .await
+            {
+                Ok(id) => {
+                    slot.set_user_id(id.clone());
+                    id
+                }
+                Err(error) => {
+                    let named = name_account(error, slot.label());
+                    charge_failure(slot, &named);
+                    if !account_scoped(&named) {
+                        return Err(named);
+                    }
+                    last_error = Some(named);
+                    continue;
+                }
+            }
+        };
+
+        let mut turn_request = TurnRequest::new(prompt.to_string(), model.mode, timeout);
+        if let Some(key) = continue_from
+            && let Some((previous, account)) = recall_conversation(key)
+            && account == slot.label()
+        {
+            turn_request = turn_request.continuing(previous);
+        }
+        let turn = match Turn::open(state.client_for(slot), slot, &user_id, turn_request).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                let named = name_account(error, slot.label());
+                charge_failure(slot, &named);
+                if !account_scoped(&named) {
+                    return Err(named);
+                }
+                last_error = Some(named);
+                continue;
+            }
+        };
+
+        if request.wants_stream() {
+            return Ok(Attempt::Stream(stream_response(model.id, tools, prompt, turn, lease)));
+        }
+        match collect(model.id, tools, prompt.to_string(), turn, lease).await {
+            Ok((response, called)) => return Ok(Attempt::Complete { response, called }),
+            // `collect` has already charged the breaker and persisted it.
+            Err(error) if account_scoped(&error) => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| GrokError::NoAccount {
+        detail: "no grok account could serve the turn".to_string(),
+    }))
 }
 
 /// Runs the turn to completion and answers with one JSON body.
@@ -196,7 +282,7 @@ async fn collect(
     prompt: String,
     mut turn: Turn,
     lease: Lease,
-) -> Result<Response, GrokError> {
+) -> Result<(Response, bool), GrokError> {
     let mut assembler = Assembler::new(model, tools);
     let mut calls = Vec::new();
     let mut finish = "stop";
@@ -242,12 +328,13 @@ async fn collect(
     persist_breakers();
 
     let text = assembler.text().to_string();
+    let called = !calls.is_empty();
     let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
     let message = ChatMessage {
         role: "assistant".to_string(),
         content,
         name: None,
-        tool_calls: (!calls.is_empty()).then_some(calls),
+        tool_calls: called.then_some(calls),
         tool_call_id: None,
     };
     let prompt_tokens = estimate_tokens(&prompt);
@@ -272,7 +359,7 @@ async fn collect(
             response.headers_mut().insert(CONVERSATION_HEADER, value);
         }
     }
-    Ok(response)
+    Ok((response, called))
 }
 
 /// Builds the SSE response. The lease and the socket live inside the stream, so
@@ -419,9 +506,16 @@ pub const CONVERSATION_HEADER: header::HeaderName =
 pub use crate::providers::shared::toolbridge::render_messages as flatten;
 
 /// Flattens and injects the tool instructions.
+///
+/// The generator brief ([`ToolConfig::inject_requests`]) is used rather than the
+/// first-person one, and that is a measured choice: asked to "call a tool" through
+/// the XML bridge, `grok-chat-fast` needed 189 seconds to answer with the call (or
+/// ran into the deadline), while the same request phrased as "write the request for
+/// an executor" came back correctly in 5.7 seconds. Same JSON on the wire, same
+/// parser — the speaker is the only difference.
 #[must_use]
 pub fn build_prompt(request: &ChatCompletionRequest, tools: &ToolConfig) -> String {
-    tools.inject(&flatten(&request.messages))
+    tools.inject_requests(&flatten(&request.messages))
 }
 
 /// The site's conversation id and the response id a later turn hangs off.
@@ -510,6 +604,41 @@ fn retry_after_of(error: &GrokError) -> Option<Duration> {
     match error {
         GrokError::RateLimit { retry_after } => *retry_after,
         _ => None,
+    }
+}
+
+/// Charges a failure to the account that produced it, except site-wide congestion.
+///
+/// Congestion says nothing about this account's cookie, so charging it to the
+/// breaker would empty the pool for a reason that has nothing to do with the
+/// account (the same rule the streaming path follows).
+fn charge_failure(slot: &AccountSlot, error: &GrokError) {
+    if matches!(error, GrokError::Congestion { .. }) {
+        return;
+    }
+    let named = name_account(error.clone(), slot.label());
+    slot.report_failure(&named, retry_after_of(error));
+    persist_breakers();
+}
+
+/// Whether a failure belongs to one account rather than to the request or the site.
+///
+/// Only these are worth handing to another account in the pool: a dead cookie,
+/// exhausted quota, a rate limit, a bot challenge, or a socket/timeout that went
+/// through this account's egress. A bad request and site-wide congestion would be
+/// the same on every account, and burning the whole pool on them helps nobody.
+fn account_scoped(error: &GrokError) -> bool {
+    match error {
+        GrokError::Auth { .. }
+        | GrokError::Quota { .. }
+        | GrokError::RateLimit { .. }
+        | GrokError::AntiBot
+        | GrokError::Timeout
+        | GrokError::Transport { .. } => true,
+        GrokError::Upstream { code, .. } => code.is_none_or(|code| (500..600).contains(&code)),
+        GrokError::BadRequest { .. }
+        | GrokError::NoAccount { .. }
+        | GrokError::Congestion { .. } => false,
     }
 }
 
@@ -686,9 +815,13 @@ mod tests {
         )
         .expect("tools");
         let prompt = build_prompt(&request, &tools);
-        assert_eq!(prompt.matches("Tool: get_weather").count(), 1);
+        assert_eq!(prompt.matches("- get_weather").count(), 1);
         assert!(prompt.contains("[user]\nweather?"));
-        assert!(prompt.contains("TOOL REMINDER:"));
+        assert!(prompt.contains("REMINDER:"));
+        // The first-person block is the one grok-chat-fast stalls on; it must not
+        // come back through this path.
+        assert!(!prompt.contains("<tool_calls>"));
+        assert!(!prompt.contains("TOOL CALL FORMAT"));
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub enum ChatgptError {
     NoAccount { detail: String },
     /// The cookie is dead or the session token is refused.
     Unauthorized { detail: String },
+    /// The access token was refused on the turn itself. The wire drops the cached
+    /// token and does the handshake once more before calling the cookie dead, so
+    /// this never reaches a client: it is the internal half of that retry.
+    SessionRefused { detail: String },
     /// The site asked us to slow down, with its own wait when it says so.
     RateLimit { retry_after: Option<Duration> },
     /// The site is under load for everyone.
@@ -57,7 +61,7 @@ impl ChatgptError {
             Self::NoAccount { .. } | Self::Congestion { .. } | Self::Challenge { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            Self::Unauthorized { .. } | Self::SessionRefused { .. } => StatusCode::UNAUTHORIZED,
             Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Protocol { .. } | Self::Upstream { .. } => StatusCode::BAD_GATEWAY,
         }
@@ -70,6 +74,7 @@ impl ChatgptError {
             Self::BadRequest { .. } => "invalid_request",
             Self::NoAccount { .. } => "no_account",
             Self::Unauthorized { .. } => "invalid_account",
+            Self::SessionRefused { .. } => "session_refused",
             Self::RateLimit { .. } => "upstream_rate_limited",
             Self::Congestion { .. } => "upstream_congested",
             Self::Challenge { .. } => "challenge_unsupported",
@@ -82,7 +87,9 @@ impl ChatgptError {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::BadRequest { detail } | Self::NoAccount { detail } => detail.clone(),
+            Self::BadRequest { detail }
+            | Self::NoAccount { detail }
+            | Self::SessionRefused { detail } => detail.clone(),
             Self::Unauthorized { detail } => {
                 format!("chatgpt account refused: {detail}; refresh the cookie with POST /api/accounts")
             }

@@ -99,7 +99,10 @@ impl GeminiError {
 impl std::fmt::Display for GeminiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoAccount { detail } | Self::BadRequest { detail } => write!(f, "{detail}"),
+            Self::NoAccount { detail }
+            | Self::BadRequest { detail }
+            | Self::RegionBlocked { detail }
+            | Self::RateLimited { detail } => write!(f, "{detail}"),
             Self::Auth { account } => write!(
                 f,
                 "gemini account {account} is signed out; paste its cookies again"
@@ -108,8 +111,6 @@ impl std::fmt::Display for GeminiError {
                 f,
                 "{model} needs a paid Google plan; the configured accounts are free"
             ),
-            Self::RegionBlocked { detail } => write!(f, "{detail}"),
-            Self::RateLimited { detail } => write!(f, "{detail}"),
             Self::Upstream { detail } => write!(f, "gemini upstream: {detail}"),
         }
     }

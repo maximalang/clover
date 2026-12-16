@@ -555,7 +555,8 @@ fn assemble_gemini_cookie(psid: &str, psidts: &str, cookie: &str) -> String {
     if !psid.trim().is_empty() {
         let mut header = format!("__Secure-1PSID={}", psid.trim());
         if !psidts.trim().is_empty() {
-            header.push_str(&format!("; __Secure-1PSIDTS={}", psidts.trim()));
+            header.push_str("; __Secure-1PSIDTS=");
+            header.push_str(psidts.trim());
         }
         return header;
     }
