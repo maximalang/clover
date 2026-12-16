@@ -83,7 +83,19 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> 
                 .to_string(),
         });
     }
-    let account = &configured[pick_account(configured.len())];
+    // Kill-switch: while it is on for this leaf, only accounts that leave through an
+    // egress proxy are eligible; no proxy means no request from the host's address.
+    let kill_switch = CLEWDR_CONFIG.load().kill_switch_on("gemini");
+    let eligible: Vec<GeminiAccount> = configured
+        .into_iter()
+        .filter(|account| !kill_switch || account.egress.is_some())
+        .collect();
+    if eligible.is_empty() {
+        return Err(GeminiError::KillSwitch {
+            detail: crate::config::ClewdrConfig::kill_switch_message("gemini"),
+        });
+    }
+    let account = &eligible[pick_account(eligible.len())];
     if model.advanced && !account.advanced {
         return Err(GeminiError::PlanRequired { model: model.id.to_string() });
     }

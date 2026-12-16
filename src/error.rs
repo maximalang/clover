@@ -76,6 +76,8 @@ pub enum ClewdrError {
     InvalidHeaderValue { source: InvalidHeaderValue },
     #[snafu(display("Bad request: {}", msg))]
     BadRequest { msg: &'static str },
+    #[snafu(display("{}", detail))]
+    KillSwitch { detail: String },
     #[snafu(display("Retries exceeded"))]
     TooManyRetries,
     #[snafu(display("EventSource error: {}", source))]
@@ -192,6 +194,9 @@ impl IntoResponse for ClewdrError {
                 (source.status(), json!(source.body_text()))
             }
             ClewdrError::TooManyRetries => (StatusCode::GATEWAY_TIMEOUT, json!(self.to_string())),
+            ClewdrError::KillSwitch { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, json!(self.to_string()))
+            }
             ClewdrError::PathNotFound { .. } => (StatusCode::NOT_FOUND, json!(self.to_string())),
             ClewdrError::InvalidAuth => (StatusCode::UNAUTHORIZED, json!(self.to_string())),
             ClewdrError::ParseCookieError { .. }

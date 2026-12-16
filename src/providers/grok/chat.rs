@@ -638,6 +638,7 @@ fn account_scoped(error: &GrokError) -> bool {
         GrokError::Upstream { code, .. } => code.is_none_or(|code| (500..600).contains(&code)),
         GrokError::BadRequest { .. }
         | GrokError::NoAccount { .. }
+        | GrokError::KillSwitch { .. }
         | GrokError::Congestion { .. } => false,
     }
 }
@@ -666,7 +667,21 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
         return Ok(Arc::clone(existing));
     }
     let config = CLEWDR_CONFIG.load();
-    let accounts = config.grok_accounts.clone();
+    // Kill-switch: while it is on for this leaf, an account without an egress proxy
+    // is not put in the registry at all — the request fails here rather than going
+    // out from the host's own address.
+    let kill_switch = config.kill_switch_on("grok");
+    let accounts: Vec<_> = config
+        .grok_accounts
+        .iter()
+        .filter(|account| !kill_switch || account.egress.is_some())
+        .cloned()
+        .collect();
+    if kill_switch && accounts.is_empty() && !config.grok_accounts.is_empty() {
+        return Err(GrokError::KillSwitch {
+            detail: crate::config::ClewdrConfig::kill_switch_message("grok"),
+        });
+    }
     let max_inflight = config.grok_max_inflight.max(1);
     let min_interval = Duration::from_secs(config.grok_min_interval_secs);
     drop(config);
@@ -713,11 +728,15 @@ fn fingerprint_of(config: &crate::config::ClewdrConfig) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     config.grok_max_inflight.hash(&mut hasher);
     config.grok_min_interval_secs.hash(&mut hasher);
+    config.kill_switch.hash(&mut hasher);
     for account in &config.grok_accounts {
         account.label.hash(&mut hasher);
         account.profile.hash(&mut hasher);
         // The cookie itself is hashed, never kept: only a change matters.
         account.cookie.hash(&mut hasher);
+        // Egress decides both the client and the kill-switch eligibility, so a
+        // change of proxy must rebuild the registry like a cookie change does.
+        account.egress.hash(&mut hasher);
     }
     hasher.finish()
 }

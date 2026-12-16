@@ -52,4 +52,10 @@ pub struct ConfigApi {
     pub custom_prompt: String,
     pub claude_code_client_id: Option<String>,
     pub custom_system: Option<String>,
+    /// Providers whose leaf must never go direct: the names are `chatgpt`,
+    /// `gemini`, `grok` (and `gpt` as a spelling of `chatgpt`) plus `claude`.
+    /// An empty list means the kill-switch is off everywhere; unknown names are
+    /// dropped at load time.
+    #[serde(default)]
+    pub kill_switch: Vec<String>,
 }

@@ -242,6 +242,12 @@ pub struct ClewdrConfig {
     // ChatGPT leaf, same rules again.
     #[serde(default)]
     pub chatgpt_accounts: Vec<crate::providers::chatgpt::config::ChatgptAccount>,
+    /// Providers whose traffic must never go direct. While a provider is named
+    /// here, an account without an `egress` proxy is refused for it: no proxy,
+    /// no request. Names: `chatgpt` (`gpt` is accepted), `gemini`, `grok` and
+    /// `claude` for the legacy path. Empty means the kill-switch is off.
+    #[serde(default)]
+    pub kill_switch: Vec<String>,
     /// Requests allowed in flight per account. One by default: a browser tab does
     /// not run two prompts on one cookie at once.
     #[serde(default = "default_grok_max_inflight")]
@@ -305,6 +311,7 @@ impl Default for ClewdrConfig {
             grok_accounts: Vec::new(),
             gemini_accounts: Vec::new(),
             chatgpt_accounts: Vec::new(),
+            kill_switch: Vec::new(),
             grok_max_inflight: default_grok_max_inflight(),
             grok_min_interval_secs: default_grok_min_interval_secs(),
             grok_timeout_secs: default_grok_timeout_secs(),
@@ -407,6 +414,7 @@ impl From<&ClewdrConfig> for clewdr_types::ConfigApi {
             custom_prompt: c.custom_prompt.clone(),
             claude_code_client_id: c.claude_code_client_id.clone(),
             custom_system: c.custom_system.clone(),
+            kill_switch: c.kill_switch.clone(),
         }
     }
 }
@@ -439,6 +447,7 @@ impl From<clewdr_types::ConfigApi> for ClewdrConfig {
             custom_prompt: c.custom_prompt,
             claude_code_client_id: c.claude_code_client_id,
             custom_system: c.custom_system,
+            kill_switch: c.kill_switch,
             // The UI payload has no grok fields, so a settings save must carry
             // the accounts over: the file it is about to rewrite is the only
             // copy of those cookies.
@@ -673,6 +682,23 @@ impl ClewdrConfig {
         self.check_update = false;
         self.auto_update = false;
 
+        // Kill-switch names are matched case-insensitively; `gpt` is how people
+        // say the chatgpt leaf. An unknown name can only be a typo, so it is
+        // dropped with a warning instead of staying as a switch that does nothing.
+        let mut named: Vec<String> = Vec::new();
+        for raw in self.kill_switch.drain(..) {
+            let lower = raw.trim().to_ascii_lowercase();
+            let name = if lower == "gpt" { "chatgpt" } else { lower.as_str() };
+            if KILL_SWITCH_PROVIDERS.contains(&name) {
+                if !named.iter().any(|kept| kept == name) {
+                    named.push(name.to_string());
+                }
+            } else if !name.is_empty() {
+                warn!("Ignoring unknown kill_switch name: {raw}");
+            }
+        }
+        self.kill_switch = named;
+
         if self.password.trim().is_empty() {
             self.password = generate_password();
         }
@@ -694,7 +720,24 @@ impl ClewdrConfig {
         });
         self
     }
+
+    /// Is the kill-switch on for this provider?
+    #[must_use]
+    pub fn kill_switch_on(&self, provider: &str) -> bool {
+        self.kill_switch.iter().any(|name| name == provider)
+    }
+
+    /// The sentence a leaf gives when the kill-switch refuses to go direct.
+    #[must_use]
+    pub fn kill_switch_message(provider: &str) -> String {
+        format!(
+            "kill-switch is on for {provider}: no account has an egress proxy and the leaf will not go direct"
+        )
+    }
 }
+
+/// Provider names a kill-switch entry may name.
+pub const KILL_SWITCH_PROVIDERS: [&str; 4] = ["chatgpt", "gemini", "grok", "claude"];
 
 #[cfg(test)]
 mod tests {
@@ -710,6 +753,16 @@ mod tests {
 
     fn load(toml_text: &str, env: &[(&str, &str)]) -> ClewdrConfig {
         ClewdrConfig::from_sources(toml_text, env.iter().copied())
+    }
+
+    #[test]
+    fn kill_switch_names_are_normalised_and_typos_dropped() {
+        let config =
+            load(r#"kill_switch = ["GPT", "Gemini", "nope", "claude"]"#, &[]).validate();
+        assert_eq!(config.kill_switch, vec!["chatgpt", "gemini", "claude"]);
+        assert!(config.kill_switch_on("chatgpt"));
+        assert!(config.kill_switch_on("gemini"));
+        assert!(!config.kill_switch_on("grok"));
     }
 
     #[test]

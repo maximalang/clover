@@ -19,6 +19,11 @@ pub enum GeminiError {
         /// Why, in a sentence a client can act on.
         detail: String,
     },
+    /// The kill-switch is on for this leaf and no account has an egress proxy.
+    KillSwitch {
+        /// Why, in a sentence a client can act on.
+        detail: String,
+    },
     /// The request itself cannot be served.
     BadRequest {
         /// What is wrong with it.
@@ -63,7 +68,7 @@ impl GeminiError {
             }
             Self::Auth { .. } => StatusCode::UNAUTHORIZED,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::RegionBlocked { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RegionBlocked { .. } | Self::KillSwitch { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream { .. } => StatusCode::BAD_GATEWAY,
         }
     }
@@ -77,6 +82,7 @@ impl GeminiError {
             }
             Self::Auth { .. } => "authentication_error",
             Self::RateLimited { .. } => "rate_limit_error",
+            Self::KillSwitch { .. } => "service_unavailable",
             Self::RegionBlocked { .. } | Self::Upstream { .. } => "upstream_error",
         }
     }
@@ -90,6 +96,7 @@ impl GeminiError {
             Self::Auth { .. } => "account_auth",
             Self::PlanRequired { .. } => "plan_required",
             Self::RegionBlocked { .. } => "region_blocked",
+            Self::KillSwitch { .. } => "kill_switch_blocked",
             Self::RateLimited { .. } => "rate_limited",
             Self::Upstream { .. } => "upstream_error",
         }
@@ -101,6 +108,7 @@ impl std::fmt::Display for GeminiError {
         match self {
             Self::NoAccount { detail }
             | Self::BadRequest { detail }
+            | Self::KillSwitch { detail }
             | Self::RegionBlocked { detail }
             | Self::RateLimited { detail } => write!(f, "{detail}"),
             Self::Auth { account } => write!(

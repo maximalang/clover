@@ -33,6 +33,11 @@ pub enum GrokError {
         /// Why, briefly.
         detail: String,
     },
+    /// The kill-switch is on for this leaf and no account has an egress proxy.
+    KillSwitch {
+        /// Why, briefly.
+        detail: String,
+    },
     /// The account's cookie is dead. Terminal for that account, not for the fleet.
     Auth {
         /// Which account, by label only.
@@ -98,7 +103,9 @@ impl GrokError {
         match self {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             // No account left and site-wide load are both "try later" for the caller.
-            Self::NoAccount { .. } | Self::Congestion { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NoAccount { .. } | Self::Congestion { .. } | Self::KillSwitch { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Auth { .. } => StatusCode::UNAUTHORIZED,
             // Out of quota and rate limited answer the same way: wait, then try.
             Self::Quota { .. } | Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -114,7 +121,9 @@ impl GrokError {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::BadRequest { .. } => "invalid_request_error",
-            Self::NoAccount { .. } | Self::Congestion { .. } => "service_unavailable",
+            Self::NoAccount { .. } | Self::Congestion { .. } | Self::KillSwitch { .. } => {
+                "service_unavailable"
+            }
             Self::Auth { .. } => "authentication_error",
             Self::Quota { .. } | Self::RateLimit { .. } => "rate_limit_error",
             Self::AntiBot => "permission_error",
@@ -128,6 +137,7 @@ impl GrokError {
         match self {
             Self::BadRequest { code, .. } => code,
             Self::NoAccount { .. } => "no_account",
+            Self::KillSwitch { .. } => "kill_switch_blocked",
             Self::Auth { .. } => "upstream_auth_failed",
             Self::Quota { .. } => "upstream_quota_exhausted",
             Self::RateLimit { .. } => "upstream_rate_limited",
@@ -146,6 +156,7 @@ impl GrokError {
         match self {
             Self::BadRequest { message, .. } => message.clone(),
             Self::NoAccount { detail } => format!("no usable grok account: {detail}"),
+            Self::KillSwitch { detail } => detail.clone(),
             Self::Auth { account } => format!(
                 "grok account {account} was rejected by the site; import a fresh cookie for it"
             ),

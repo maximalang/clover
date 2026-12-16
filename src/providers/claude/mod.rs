@@ -106,6 +106,7 @@ impl LLMProvider for ClaudeWebProvider {
     type Output = ClaudeProviderResponse;
 
     async fn invoke(&self, request: Self::Request) -> Result<Self::Output, ClewdrError> {
+        claude_kill_switch()?;
         let mut state = ClaudeWebState::new(self.shared.cookie_pool.clone());
         let stream = request.context.is_stream();
         state.api_format = request.context.api_format();
@@ -162,6 +163,7 @@ impl LLMProvider for ClaudeCodeProvider {
     type Output = ClaudeProviderResponse;
 
     async fn invoke(&self, request: Self::Request) -> Result<Self::Output, ClewdrError> {
+        claude_kill_switch()?;
         let mut state = ClaudeCodeState::new(self.shared.cookie_pool.clone());
         state.api_format = request.context.api_format();
         state.stream = request.context.is_stream();
@@ -213,6 +215,20 @@ impl LLMProvider for ClaudeCodeProvider {
             }
         }
     }
+}
+
+/// The kill-switch for the legacy Claude path.
+///
+/// Its egress is the global `proxy` field. With the switch on and no proxy there
+/// is no way out but the host's own address, which is what must not happen.
+fn claude_kill_switch() -> Result<(), ClewdrError> {
+    let config = crate::config::CLEWDR_CONFIG.load();
+    if config.kill_switch_on("claude") && config.wreq_proxy.is_none() {
+        return Err(ClewdrError::KillSwitch {
+            detail: crate::config::ClewdrConfig::kill_switch_message("claude"),
+        });
+    }
+    Ok(())
 }
 
 #[must_use]

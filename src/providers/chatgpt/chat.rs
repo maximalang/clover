@@ -124,11 +124,22 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError>
                 .to_string(),
         });
     }
+    // Kill-switch: while it is on for this leaf, only accounts with an egress proxy
+    // are eligible. With no proxy nothing is sent from the host's own address —
+    // the request is refused here instead.
+    let kill_switch = CLEWDR_CONFIG.load().kill_switch_on("chatgpt");
+    if kill_switch && configured.iter().all(|account| account.egress.is_none()) {
+        return Err(ChatgptError::KillSwitch {
+            detail: crate::config::ClewdrConfig::kill_switch_message("chatgpt"),
+        });
+    }
     // A paid model is only offered by an account that is marked paid: the free ones
     // are skipped rather than asked and refused.
     let eligible: Vec<ChatgptAccount> = configured
         .into_iter()
-        .filter(|account| !model.advanced || account.advanced)
+        .filter(|account| {
+            (!model.advanced || account.advanced) && (!kill_switch || account.egress.is_some())
+        })
         .collect();
     if eligible.is_empty() {
         return Err(ChatgptError::BadRequest {

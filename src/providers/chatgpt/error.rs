@@ -20,6 +20,9 @@ pub enum ChatgptError {
     BadRequest { detail: String },
     /// No account is configured, so no round trip is worth making.
     NoAccount { detail: String },
+    /// The kill-switch is on for this leaf and no eligible account has an egress
+    /// proxy: refused here rather than sent out from the host's own address.
+    KillSwitch { detail: String },
     /// The cookie is dead or the session token is refused.
     Unauthorized { detail: String },
     /// The access token was refused on the turn itself. The wire drops the cached
@@ -58,9 +61,10 @@ impl ChatgptError {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             // A site that is busy, a challenge we cannot answer, and no account at all
             // are all "not now, and not the caller's fault".
-            Self::NoAccount { .. } | Self::Congestion { .. } | Self::Challenge { .. } => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::NoAccount { .. }
+            | Self::KillSwitch { .. }
+            | Self::Congestion { .. }
+            | Self::Challenge { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unauthorized { .. } | Self::SessionRefused { .. } => StatusCode::UNAUTHORIZED,
             Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Protocol { .. } | Self::Upstream { .. } => StatusCode::BAD_GATEWAY,
@@ -73,6 +77,7 @@ impl ChatgptError {
         match self {
             Self::BadRequest { .. } => "invalid_request",
             Self::NoAccount { .. } => "no_account",
+            Self::KillSwitch { .. } => "kill_switch_blocked",
             Self::Unauthorized { .. } => "invalid_account",
             Self::SessionRefused { .. } => "session_refused",
             Self::RateLimit { .. } => "upstream_rate_limited",
@@ -89,6 +94,7 @@ impl ChatgptError {
         match self {
             Self::BadRequest { detail }
             | Self::NoAccount { detail }
+            | Self::KillSwitch { detail }
             | Self::SessionRefused { detail } => detail.clone(),
             Self::Unauthorized { detail } => {
                 format!("chatgpt account refused: {detail}; refresh the cookie with POST /api/accounts")
