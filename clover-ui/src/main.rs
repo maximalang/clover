@@ -5,11 +5,10 @@ mod data;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, GetStockObject, RGN_OR,
-    SetWindowRgn, WINDING,
+    CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowPos, ShowWindow,
@@ -26,6 +25,8 @@ const WM_TRAY_CB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 /// Основное окно и контекст egui для обработчика трея (живёт в скрытом окне).
 static TRAY_LINK: std::sync::Mutex<(isize, Option<egui::Context>)> = std::sync::Mutex::new((0, None));
+/// Трей показал окно: нужна серия кадров, чтобы после показа не осталось белого кадра.
+static SHOW_PING: AtomicBool = AtomicBool::new(false);
 
 fn tray_log(m: &str) {
     if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("clover")) {
@@ -53,6 +54,7 @@ fn tray_show_main() {
         let _ = SetForegroundWindow(h);
         tray_log(&format!("show prev_visible={} now={}", ok.as_bool(), IsWindowVisible(h).as_bool()));
     }
+    SHOW_PING.store(true, Ordering::Relaxed);
     let ctx = TRAY_LINK.lock().unwrap().1.clone();
     if let Some(c) = ctx {
         c.request_repaint();
@@ -549,6 +551,9 @@ struct Clover {
     copied: Option<(u8, f64)>,
     filled_region: Option<(u32, bool, u32)>,
     fitted: bool,
+    /// сколько кадров подряд дорисовать после старта/показа (гасит белый первый кадр)
+    warm: u8,
+    was_visible: bool,
 }
 
 fn tw(p: &egui::Painter, text: &str, font: &FontId) -> f32 {
@@ -682,7 +687,8 @@ impl Clover {
             let h = HWND(w.hwnd.get() as *mut core::ffi::c_void);
             hwnd = Some(h);
             unsafe {
-                SetClassLongPtrW(h, GCLP_HBRBACKGROUND, GetStockObject(BLACK_BRUSH).0 as isize);
+                // без фоновой кисти: Windows не заливает окно белым до первого кадра
+                SetClassLongPtrW(h, GCLP_HBRBACKGROUND, 0);
                 // окно живёт в трее — кнопки на панели задач быть не должно
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
                 SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize));
@@ -809,6 +815,8 @@ impl Clover {
             rebase_drag: false,
             filled_region: None,
             fitted: false,
+            warm: 8,
+            was_visible: false,
         }
     }
 
@@ -1262,9 +1270,23 @@ impl eframe::App for Clover {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let Some(hwnd) = self.hwnd else { return };
         if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            self.was_visible = false;
             return; // скрыто в трей — кадры не нужны
         }
         let ctx = ui.ctx().clone();
+        // после старта и после показа из трея рисуем несколько кадров подряд:
+        // первый кадр после показа окно может отдать белым, пока не придёт раскраска
+        if !self.was_visible {
+            self.was_visible = true;
+            self.warm = 8;
+        }
+        if SHOW_PING.swap(false, Ordering::Relaxed) {
+            self.warm = 8;
+        }
+        if self.warm > 0 {
+            self.warm -= 1;
+            ctx.request_repaint();
+        }
         let t = ctx.input(|i| i.time);
         let dt = (t - self.prev_t).clamp(0.0, 0.1) as f32;
         self.prev_t = t;
@@ -1542,6 +1564,8 @@ impl eframe::App for Clover {
         if self.filled_region != Some(rkey) {
             self.filled_region = Some(rkey);
             self.apply_region(&ctx, &xf, &solid);
+            self.warm = self.warm.max(4); // регион изменился — дорисовать, чтобы не осталось белых кусков
+            ctx.request_repaint();
         }
 
         // ── ввод ─────────────────────────────────────────────
