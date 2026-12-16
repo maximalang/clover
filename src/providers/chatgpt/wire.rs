@@ -169,10 +169,7 @@ impl Session {
                 .pointer("/user/email")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            paid: body
-                .pointer("/user/plan_type")
-                .and_then(Value::as_str)
-                .is_some_and(|plan| !plan.eq_ignore_ascii_case("free")),
+            paid: plan_is_paid(&body),
         })
     }
 
@@ -306,6 +303,14 @@ impl Session {
             .map_err(|error| transport(&error))?;
 
         let status = response.status().as_u16();
+        // The site says how long to wait when it throttles; passing that on is the
+        // difference between a client backing off correctly and hammering us again.
+        let wait = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         let text = response.text().await.map_err(|error| transport(&error))?;
         if status == 401 || status == 403 {
             return Err(ChatgptError::SessionRefused {
@@ -317,10 +322,10 @@ impl Session {
             });
         }
         if status == 429 {
-            return Err(ChatgptError::RateLimit { retry_after: None });
+            return Err(ChatgptError::RateLimit { retry_after: wait });
         }
         if status >= 500 {
-            return Err(ChatgptError::Congestion { retry_after: None });
+            return Err(ChatgptError::Congestion { retry_after: wait });
         }
         if status != 200 {
             return Err(ChatgptError::Upstream {
@@ -403,6 +408,20 @@ impl Session {
         };
         Ok(Requirements { chat_token, proof, needs_turnstile })
     }
+}
+
+/// What the session answer says about the plan.
+///
+/// The site moved the plan out of `user.plan_type` (snake-case) into
+/// `account.planType` (camel-case) — a plus account was being read as free because
+/// only the old path was checked. Both are accepted, plus the `snake_case` twin.
+fn plan_is_paid(body: &Value) -> bool {
+    body.pointer("/account/planType")
+        .or_else(|| body.pointer("/account/plan_type"))
+        .or_else(|| body.pointer("/user/plan_type"))
+        .or_else(|| body.pointer("/user/planType"))
+        .and_then(Value::as_str)
+        .is_some_and(|plan| !plan.eq_ignore_ascii_case("free"))
 }
 
 /// What a session probe learned.
@@ -684,6 +703,22 @@ mod tests {
     fn a_stream_without_an_assistant_turn_says_so() {
         let error = parse_stream("data: {\"type\":\"message_stream_complete\"}\n\n").expect_err("must fail");
         assert!(error.message().contains("no assistant text"), "{}", error.message());
+    }
+
+    #[test]
+    fn the_plan_is_read_from_the_account_where_the_site_put_it() {
+        let plus: serde_json::Value =
+            serde_json::from_str(r#"{"user":{"email":"a@b"},"account":{"planType":"plus"}}"#)
+                .expect("json");
+        assert!(plan_is_paid(&plus), "account.planType is where the site says plus now");
+        let free: serde_json::Value =
+            serde_json::from_str(r#"{"account":{"planType":"free"}}"#).expect("json");
+        assert!(!plan_is_paid(&free));
+        let old: serde_json::Value =
+            serde_json::from_str(r#"{"user":{"plan_type":"plus"}}"#).expect("json");
+        assert!(plan_is_paid(&old), "the old snake_case path still counts");
+        let none: serde_json::Value = serde_json::from_str("{}").expect("json");
+        assert!(!plan_is_paid(&none));
     }
 
     #[test]

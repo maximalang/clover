@@ -74,6 +74,32 @@ A request without `tools` that legitimately answered with JSON got an empty
   to retry later` (`upstream_rate_limited`). It is a message-rate limit, not a
   ban; the leaf reports it as 429.
 
+## The plus account and the plan field
+
+A paid account signed in through BrowserOS was read as **free**: `probe()` looked at
+`user.plan_type`, while the session answer now carries the plan as
+`account.planType` (`"plus"`). `plan_is_paid()` accepts `account.planType`,
+`account.plan_type`, `user.plan_type` and `user.planType`.
+
+- Account `gpt-plus` registered through `POST /api/accounts` → status `advanced`,
+  and `/v1/models` started listing the paid models.
+- Live: `gpt-6` answered in 5.5 s, `gpt-5.6-terra` in 10.8 s.
+- `gpt-6` with tools and `tool_choice: auto` picks the right function:
+  door question → `get_secret_code {"door_id":42}`, weather → `get_weather
+  {"city":"Пермь"}`.
+- `gpt-6` ignores a forced `tool_choice` completely (0/3 `required`, 0/3 named, even
+  with the strict brief and both insist retries). Asked as plain text it answers
+  `{"error":"Функция get_secret_code недоступна."}` — the model knows it has no
+  tools on the site and will not pretend. This is a limit of the prompt bridge on
+  that model, not of the leaf; `gpt-5-auto` does follow the strict brief some of
+  the time.
+
+## `Retry-After`
+
+The turn response's `Retry-After` header is now read and passed on with
+`RateLimit` / `Congestion`, so a client backs off for the interval the site named
+instead of retrying straight away.
+
 ## Tests
 
 `cargo test --release --lib` — 306 passed. `cargo clippy --release --lib` — 0
