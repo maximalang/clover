@@ -723,6 +723,20 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
     Ok(provider)
 }
 
+/// Состояние готовности аккаунтов Grok для `/v1/models`:
+/// `None` — провайдер ещё не строился (никто не обращался), судить по конфигу;
+/// `Some(false)` — все аккаунты в кулдауне/карантине, модели отдавать нельзя.
+pub fn accounts_ready() -> Option<bool> {
+    let provider = provider().ok()?;
+    Some(provider.registry.snapshot().iter().any(|s| {
+        matches!(
+            s.availability,
+            crate::providers::grok::state::Availability::Ready
+                | crate::providers::grok::state::Availability::Busy
+        )
+    }))
+}
+
 /// Hash of everything that requires a rebuilt registry.
 fn fingerprint_of(config: &crate::config::ClewdrConfig) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

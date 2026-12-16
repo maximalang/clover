@@ -38,10 +38,27 @@ use crate::{
 static NEXT_ACCOUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Axum-facing entry: resolves, calls, and turns any failure into an OpenAI error.
+/// Последний известный результат авторизации Gemini: после `Auth` модели листа
+/// не показываются, пока запрос снова не пройдёт.
+static AUTH_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `true` — все последние обращения к Gemini падали с ошибкой авторизации.
+pub fn last_auth_failed() -> bool {
+    AUTH_DEAD.load(Ordering::Relaxed)
+}
+
 pub async fn dispatch(request: ChatCompletionRequest) -> Response {
     match serve(request).await {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
+        Ok(response) => {
+            AUTH_DEAD.store(false, Ordering::Relaxed);
+            response
+        }
+        Err(error) => {
+            if matches!(error, GeminiError::Auth { .. }) {
+                AUTH_DEAD.store(true, Ordering::Relaxed);
+            }
+            error.into_response()
+        }
     }
 }
 

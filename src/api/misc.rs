@@ -277,12 +277,13 @@ pub async fn api_get_models() -> Json<Value> {
         .map(|account| account.tier)
         .max()
         .unwrap_or_default();
+    let grok_ready = crate::providers::grok::chat::accounts_ready().unwrap_or(true);
     data.extend(
         crate::providers::grok::models::CHAT_MODELS
             .iter()
             // A model no configured account can call is not a model this engine
             // serves; listing it would only teach a client to ask for a refusal.
-            .filter(|model| model.tier <= best_plan)
+            .filter(|model| grok_ready && model.tier <= best_plan)
             .map(|model| {
                 json!({
                     "id": model.id,
@@ -317,7 +318,8 @@ pub async fn api_get_models() -> Json<Value> {
     };
     let gemini = {
         let config = crate::config::CLEWDR_CONFIG.load();
-        let configured = !config.gemini_accounts.is_empty();
+        let configured =
+            !config.gemini_accounts.is_empty() && !crate::providers::gemini::chat::last_auth_failed();
         let paid = config.gemini_accounts.iter().any(|account| account.advanced);
         configured.then(|| {
             crate::providers::gemini::models::MODELS
