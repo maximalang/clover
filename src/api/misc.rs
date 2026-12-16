@@ -248,16 +248,23 @@ pub async fn api_auth(AuthBearer(t): AuthBearer) -> StatusCode {
 /// API endpoint to get the list of available models
 /// Retrieves the list of models from the configuration
 pub async fn api_get_models() -> Json<Value> {
-    let mut data: Vec<Value> = crate::types::model::advertised_models()
-        .map(|model| {
-            json!({
-                "id": model,
-                "object": "model",
-                "created": 0,
-                "owned_by": "clewdr",
+    // Claude-модели отдаются только когда есть хотя бы один claude-аккаунт: без
+    // аккаунта каждый такой id — гарантированный отказ, а не «модель этого сервера».
+    let claude_configured = !crate::config::CLEWDR_CONFIG.load().cookies().cookies.is_empty();
+    let mut data: Vec<Value> = if claude_configured {
+        crate::types::model::advertised_models()
+            .map(|model| {
+                json!({
+                    "id": model,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "clewdr",
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     // Models served by the Grok leaf are listed from its own catalogue, so a
     // model the engine cannot actually route is never advertised.
     let best_plan = crate::config::CLEWDR_CONFIG
