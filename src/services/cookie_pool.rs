@@ -359,6 +359,8 @@ impl PoolState {
 ///
 /// Cheap to clone; every clone talks to the same [`PoolState`]. All critical
 /// sections are short and synchronous, so callers never await on the pool.
+static GLOBAL_POOL: std::sync::OnceLock<CookiePool> = std::sync::OnceLock::new();
+
 #[derive(Clone, Debug)]
 pub struct CookiePool {
     state: Arc<Mutex<PoolState>>,
@@ -374,7 +376,13 @@ impl CookiePool {
             state: Arc::new(Mutex::new(state)),
         };
         pool.spawn_reset_ticker();
+        let _ = GLOBAL_POOL.set(pool.clone());
         pool
+    }
+
+    /// Процесс-глобальный пул: нужен хендлерам, которым State не отдаёт пул напрямую.
+    pub fn global() -> Option<&'static CookiePool> {
+        GLOBAL_POOL.get()
     }
 
     /// The pool is only ever poisoned by a panic in one of the short,

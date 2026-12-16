@@ -250,7 +250,10 @@ pub async fn api_auth(AuthBearer(t): AuthBearer) -> StatusCode {
 pub async fn api_get_models() -> Json<Value> {
     // Claude-модели отдаются только когда есть хотя бы один claude-аккаунт: без
     // аккаунта каждый такой id — гарантированный отказ, а не «модель этого сервера».
-    let claude_configured = !crate::config::CLEWDR_CONFIG.load().cookies().cookies.is_empty();
+    let claude_configured = CookiePool::global().is_some_and(|pool| {
+        let status = pool.status();
+        !(status.valid.is_empty() && status.exhausted.is_empty())
+    });
     let mut data: Vec<Value> = if claude_configured {
         crate::types::model::advertised_models()
             .map(|model| {
