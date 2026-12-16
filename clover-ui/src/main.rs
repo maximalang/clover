@@ -1698,7 +1698,8 @@ impl eframe::App for Clover {
         let p1 = Pos2::new(cc.x - ws / 2.0, cc.y - row_h * 1.0);
         let p2 = Pos2::new(cc.x - wr / 2.0, cc.y + row_h * 0.12);
         p.text(p1, Align2::LEFT_TOP, set_txt, fs11.clone(), DIM2);
-        p.text(p2, Align2::LEFT_TOP, ref_txt, fs11.clone(), DIM2);
+        let ref_col = if HAS_UPDATE.load(Ordering::Relaxed) { GREEN } else { DIM2 };
+        p.text(p2, Align2::LEFT_TOP, ref_txt, fs11.clone(), ref_col);
         hits.push((Rect::from_min_size(p1, Vec2::new(ws, row_h)), Act::Cfg));
         hits.push((Rect::from_min_size(p2, Vec2::new(wr, row_h)), Act::Refresh));
 
@@ -1987,6 +1988,9 @@ impl eframe::App for Clover {
                     }
                     Act::Cfg => self.cfg_open = !self.cfg_open,
                     Act::Refresh => {
+                        if HAS_UPDATE.load(Ordering::Relaxed) {
+                            let _ = std::process::Command::new("cmd").args(["/C", "start", "", "https://github.com/maximalang/clover"]).spawn();
+                        }
                         if let Some((port, pw)) = read_clover_toml() {
                             self.api = format!("http://127.0.0.1:{port}/v1");
                             self.api_key = pw;
@@ -2348,11 +2352,31 @@ fn grab_account_from_browser(i: usize, port: u16) -> Result<(), String> {
     http_call(port, "POST", "/api/accounts", &admin, Some(&body)).map(|_| ())
 }
 
+static HAS_UPDATE: AtomicBool = AtomicBool::new(false);
+
+/// Раз в 6 часов сверяем HEAD сборки с веткой main на GitHub; кнопка обновления горит зелёным при расхождении.
+fn spawn_update_check() {
+    std::thread::spawn(|| loop {
+        let cur = env!("CLOVER_BUILD_SHA");
+        if let Ok(o) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "try { (Invoke-RestMethod -Headers @{'User-Agent'='clover'} https://api.github.com/repos/maximalang/clover/commits/main -TimeoutSec 10).sha } catch { '' }"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !s.is_empty() && s.len() >= 7 && !cur.starts_with(&s[..7]) && !cur.is_empty() {
+                HAS_UPDATE.store(true, Ordering::Relaxed);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+    });
+}
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> eframe::Result<()> {
     ensure_engine();
+    spawn_update_check();
     // DX12 + DirectComposition: прозрачность окна и быстрый вывод (Vulkan на Windows даёт ~15 fps)
     unsafe {
         std::env::set_var("WGPU_BACKEND", "dx12");
