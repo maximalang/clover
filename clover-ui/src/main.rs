@@ -571,6 +571,7 @@ enum Act {
     EditCancel,
     CopyApi,
     CopyKey,
+    Refresh,
     Cfg,
     Close,
     TopMost,
@@ -1688,20 +1689,18 @@ impl eframe::App for Clover {
         let row_h = xf.s(CARD_LH);
         let fs11 = mon(xf.s(11.5));
         let set_txt = "[set]";
-        let x_txt = "[×]";
+        let ref_txt = "[обн]";
         let ws = tw(&p, set_txt, &fs11);
-        let wx = tw(&p, x_txt, &fs11);
-        let gap = cw12 * 2.0;
-        let total = ws + gap + wx;
-        let back = Rect::from_center_size(cc, Vec2::new(total + cw12 * 2.0, row_h * 1.7));
+        let wr = tw(&p, ref_txt, &fs11);
+        let colw = ws.max(wr);
+        let back = Rect::from_center_size(cc, Vec2::new(colw + cw12 * 2.0, row_h * 2.4));
         p.rect_filled(back, xf.s(5.0), bg(0.86));
-        let ty = cc.y - row_h * 0.5;
-        let p1 = Pos2::new(cc.x - total / 2.0, ty);
-        let p2 = Pos2::new(p1.x + ws + gap, ty);
+        let p1 = Pos2::new(cc.x - ws / 2.0, cc.y - row_h * 1.0);
+        let p2 = Pos2::new(cc.x - wr / 2.0, cc.y + row_h * 0.12);
         p.text(p1, Align2::LEFT_TOP, set_txt, fs11.clone(), DIM2);
-        p.text(p2, Align2::LEFT_TOP, x_txt, fs11.clone(), DIM2);
+        p.text(p2, Align2::LEFT_TOP, ref_txt, fs11.clone(), DIM2);
         hits.push((Rect::from_min_size(p1, Vec2::new(ws, row_h)), Act::Cfg));
-        hits.push((Rect::from_min_size(p2, Vec2::new(wx, row_h)), Act::Close));
+        hits.push((Rect::from_min_size(p2, Vec2::new(wr, row_h)), Act::Refresh));
 
         // ── настройки ────────────────────────────────────────
         let mut solid = vec![back];
@@ -1987,6 +1986,14 @@ impl eframe::App for Clover {
                         }
                     }
                     Act::Cfg => self.cfg_open = !self.cfg_open,
+                    Act::Refresh => {
+                        if let Some((port, pw)) = read_clover_toml() {
+                            self.api = format!("http://127.0.0.1:{port}/v1");
+                            self.api_key = pw;
+                        }
+                        self.sys_t = 0.0;
+                        self.login_wait = None;
+                    }
                     Act::Close => {
                         self.persist(&ctx, t + 10.0);
                         self.hide();
