@@ -606,7 +606,7 @@ fn petal_poly(meta: &data::Petal, expand: f32) -> Vec<[f32; 2]> {
 
 fn make_fill(ctx: &egui::Context, meta: &data::Petal) -> Fill {
     let n = meta.path.len();
-    let poly = petal_poly(meta, 5.0);
+    let poly = petal_poly(meta, 18.0); // = тот же контур, что и у региона окна: заливка закрывает весь регион
     let (mut mx, mut my) = (0.0f32, 0.0f32);
     for p in &poly {
         mx += p[0];
@@ -1449,20 +1449,22 @@ impl eframe::App for Clover {
                         0.0
                     };
                     let h = (heat[r * data::COLS + k] + tw * (1.0 - heat[r * data::COLS + k])).min(1.0);
-                    let a = if s.on { 0.68 + 0.08 * breath + 0.28 * h } else { 0.68 };
-                    let bright = (if s.on { 0.92 + 0.10 * breath } else { 0.86 }) + 0.36 * h;
-                    let wmix = 0.45 * h;
+                    let a = if s.on { 0.68 + 0.06 * breath + 0.18 * h } else { 0.68 };
+                    let bright = (if s.on { 0.92 + 0.08 * breath } else { 0.86 }) + 0.16 * h;
+                    // волна только подсвечивает символы в цвете листа, без выбеливания:
+                    // при большом h глифы сливались в белую плашку
+                    let wmix = 0.12 * h;
                     let mut rgb = [0u8; 3];
                     for q in 0..3 {
                         let v = (meta.color[q] as f32 * bright).min(255.0);
                         rgb[q] = (v + (255.0 - v) * wmix) as u8;
                     }
                     let pos = xf.p(i, k as f32 * cell, r as f32 * lh);
-                    if h > 0.03 {
-                        // мягкое свечение вокруг ярких символов (4 смещённых копии)
-                        let g = xf.s(1.6);
-                        let ga = 0.10 + 0.24 * h;
-                        for (ox, oy) in [(g, 0.0), (-g, 0.0), (0.0, g), (0.0, -g)] {
+                    if h > 0.10 {
+                        // лёгкое свечение вокруг подсвеченных символов (две смещённые копии)
+                        let g = xf.s(1.1);
+                        let ga = 0.05 + 0.09 * h;
+                        for (ox, oy) in [(g, 0.0), (0.0, g)] {
                             p.text(Pos2::new(pos.x + ox, pos.y + oy), Align2::LEFT_TOP, ch.to_string(), cont_font.clone(), c(rgb, ga));
                         }
                     }
