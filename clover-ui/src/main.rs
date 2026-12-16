@@ -544,6 +544,7 @@ struct Site {
     vpn_srv: usize,
     vpn_on: bool,
     kill: bool,
+    login: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -557,6 +558,7 @@ enum Act {
     DelYes,
     DelNo,
     AccCheck(usize),
+    AccGrab(usize),
     ServerSel(usize, usize),
     NetMode(usize),
     NetToggle(usize),
@@ -610,6 +612,7 @@ struct Clover {
     api_key: String,
     slider_drag: Option<u8>,
     slider_used: bool,
+    login_wait: Option<(usize, f64)>,
     slider_rects: Vec<(Rect, u8)>,
     line_map: Vec<std::collections::HashMap<(u16, u16), char>>,
     copied: Option<(u8, f64)>,
@@ -909,6 +912,7 @@ impl Clover {
                     vpn_srv: 0,
                     vpn_on: false,
                     kill: false,
+                    login: false,
                 }
             })
             .collect();
@@ -943,6 +947,7 @@ impl Clover {
             api_key,
             slider_drag: None,
             slider_used: false,
+            login_wait: None,
             slider_rects: Vec::new(),
             line_map: build_line_maps(),
             copied: None,
@@ -1355,7 +1360,11 @@ fn draw_card(
                 btn(hits, left, 8, "да", RED, 0, Act::DelYes);
                 btn(hits, right, 8, "нет", DIM2, 2, Act::DelNo);
             } else {
-                btn(hits, left, 7, "+ акк", DIM2, 0, Act::EditStart(i, EditKind::AccAdd));
+                if s.login {
+                    btn(hits, left, 7, "забрать аккаунт", GREEN, 0, Act::AccGrab(i));
+                } else {
+                    btn(hits, left, 7, "+ акк", DIM2, 0, Act::AccGrab(i));
+                }
                 btn(hits, mid, 7, "имя", DIM2, 1, Act::EditStart(i, EditKind::AccRename));
                 btn(hits, right, 7, "×", RED, 2, Act::AccDel(i));
                 btn(hits, left, 8, "проверить", DIM2, 0, Act::AccCheck(i));
@@ -1448,6 +1457,18 @@ impl eframe::App for Clover {
         let t = ctx.input(|i| i.time);
         let dt = (t - self.prev_t).clamp(0.0, 0.1) as f32;
         self.prev_t = t;
+        // ждём вход в браузере: раз в ~1.2 с пробуем сами забрать аккаунт
+        if let Some((i, at)) = self.login_wait {
+            if t - at > 1.2 {
+                self.login_wait = Some((i, t));
+                let port = read_clover_toml().map(|(p, _)| p).unwrap_or(8484);
+                if grab_account_from_browser(i, port).is_ok() {
+                    self.login_wait = None;
+                    self.sites[i].login = false;
+                    self.sites[i].accs.push(Acc { name: "новый".into(), email: "…".into(), plan: "—", until: "—", checked: false });
+                }
+            }
+        }
         if t - self.sys_t > 1.5 {
             self.sys_t = t;
             self.sys_vpn = sys_vpn();
@@ -1462,6 +1483,8 @@ impl eframe::App for Clover {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else if animating {
             ctx.request_repaint_after(std::time::Duration::from_millis(50)); // 20 fps, мягкая волна
+        } else if self.login_wait.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(700)); // ждём вход в браузере
         }
 
         // первый кадр: окно влезает в экран и встаёт по центру
@@ -1916,6 +1939,23 @@ impl eframe::App for Clover {
                     }
                     Act::Anim => self.anim = (self.anim + 1) % ANIM_NAMES.len() as u8,
                     Act::Contour => self.contour = (self.contour + 1) % CONTOUR_NAMES.len() as u8,
+                    Act::AccGrab(i) => {
+                        let port = read_clover_toml().map(|(p, _)| p).unwrap_or(8484);
+                        match grab_account_from_browser(i, port) {
+                            Ok(()) => {
+                                self.sites[i].login = false;
+                                self.login_wait = None;
+                                self.sites[i].accs.push(Acc { name: "новый".into(), email: "…".into(), plan: "—", until: "—", checked: false });
+                            }
+                            Err(e) => {
+                                if e == "browser" {
+                                    open_login_browser(login_url(i));
+                                }
+                                self.sites[i].login = true;
+                                self.login_wait = Some((i, t));
+                            }
+                        }
+                    }
                     Act::EditStart(i, kind) => {
                         let buf = if kind == EditKind::AccRename {
                             self.sites[i].accs.get(self.sites[i].acc).map(|a| a.name.clone()).unwrap_or_default()
@@ -2061,6 +2101,244 @@ fn random_hex(n: usize) -> String {
         s.push(char::from_digit((x % 16) as u32, 16).unwrap());
     }
     s
+}
+
+
+// ─── движок из окна: HTTP к 127.0.0.1 и «забрать аккаунт» из браузера через CDP ───
+
+fn toml_str(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string("clover.toml").ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                let v = v.trim();
+                let v = v.strip_prefix('"').and_then(|x| x.split('"').next()).unwrap_or(v);
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn login_url(i: usize) -> &'static str {
+    match i {
+        0 => "https://claude.ai/login",
+        1 => "https://chatgpt.com/auth/login",
+        2 => "https://gemini.google.com/",
+        _ => "https://grok.com/",
+    }
+}
+
+fn provider_name(i: usize) -> &'static str {
+    match i {
+        0 => "claude",
+        1 => "chatgpt",
+        2 => "gemini",
+        _ => "grok",
+    }
+}
+
+fn cookie_domains(i: usize) -> &'static [&'static str] {
+    match i {
+        0 => &["claude.ai"],
+        1 => &["chatgpt.com", "openai.com"],
+        2 => &["google.com"],
+        _ => &["grok.com", "x.ai"],
+    }
+}
+
+/// Ключевая cookie сессии провайдера — без неё вход не состоялся.
+fn session_cookie_present(i: usize, cookies: &[(String, String)]) -> bool {
+    match i {
+        0 => cookies.iter().any(|(n, _)| n == "sessionKey"),
+        1 => cookies.iter().any(|(n, _)| n.contains("next-auth.session-token")),
+        2 => cookies.iter().any(|(n, _)| n == "SID" || n == "__Secure-1PSID"),
+        _ => cookies.iter().any(|(n, _)| n == "sso"),
+    }
+}
+
+fn http_call(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|e| e.to_string())?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(8)));
+    let body = body.unwrap_or("");
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let txt = String::from_utf8_lossy(&buf).into_owned();
+    let (h, rest) = txt.split_once("\r\n\r\n").ok_or_else(|| "no response".to_string())?;
+    let status = h.lines().next().unwrap_or("").to_string();
+    if status.contains(" 2") { Ok(rest.to_string()) } else { Err(format!("{status}: {rest}")) }
+}
+
+const CDP_PORT: u16 = 9333;
+
+fn browser_exe() -> Option<&'static str> {
+    for p in [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ] {
+        if std::path::Path::new(p).exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Открыть системный браузер на странице входа (отдельный профиль + порт CDP для чтения cookie).
+fn open_login_browser(url: &str) -> bool {
+    let Some(exe) = browser_exe() else { return false };
+    let dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let prof = format!("{dir}\\clover\\browser");
+    let _ = std::fs::create_dir_all(&prof);
+    std::process::Command::new(exe)
+        .arg(format!("--remote-debugging-port={CDP_PORT}"))
+        .arg(format!("--user-data-dir={prof}"))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg(url)
+        .spawn()
+        .is_ok()
+}
+
+fn cdp_ws_path() -> Option<String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, CDP_PORT)).ok()?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(900)));
+    s.write_all(b"GET /json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").ok()?;
+    let mut b = Vec::new();
+    let _ = s.read_to_end(&mut b);
+    let txt = String::from_utf8_lossy(&b).into_owned();
+    let (_, body) = txt.split_once("\r\n\r\n")?;
+    let list: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    for t in list.as_array()? {
+        if t.get("type").and_then(|v| v.as_str()) == Some("page") {
+            if let Some(u) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                let path = u.split("://").nth(1)?.split_once('/')?.1;
+                return Some(format!("/{path}"));
+            }
+        }
+    }
+    None
+}
+
+/// Отправить один CDP-запрос поверх WebSocket и дождаться ответа с id=1.
+fn cdp_call(path: &str, request: &str) -> Option<serde_json::Value> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, CDP_PORT)).ok()?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+    let hs = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{CDP_PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    s.write_all(hs.as_bytes()).ok()?;
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if s.read(&mut b).ok()? == 0 {
+            return None;
+        }
+        head.push(b[0]);
+    }
+    if !String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101") {
+        return None;
+    }
+    let payload = request.as_bytes();
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut f = vec![0x81u8];
+    if payload.len() < 126 {
+        f.push(0x80 | payload.len() as u8);
+    } else if payload.len() < 65536 {
+        f.push(0x80 | 126);
+        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        f.push(0x80 | 127);
+        f.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    f.extend_from_slice(&mask);
+    f.extend(payload.iter().enumerate().map(|(i, bb)| bb ^ mask[i % 4]));
+    s.write_all(&f).ok()?;
+    for _ in 0..40 {
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).ok()?;
+        let mut len = (hdr[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut l = [0u8; 2];
+            s.read_exact(&mut l).ok()?;
+            len = u16::from_be_bytes(l) as u64;
+        } else if len == 127 {
+            let mut l = [0u8; 8];
+            s.read_exact(&mut l).ok()?;
+            len = u64::from_be_bytes(l);
+        }
+        if len > 8_000_000 {
+            return None;
+        }
+        let mut body = vec![0u8; len as usize];
+        s.read_exact(&mut body).ok()?;
+        if hdr[0] & 0x0f != 1 {
+            continue; // ping/pong/close/binary
+        }
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn browser_cookies() -> Option<Vec<(String, String, String)>> {
+    let path = cdp_ws_path()?;
+    let v = cdp_call(&path, r#"{"id":1,"method":"Network.getAllCookies"}"#)?;
+    let arr = v.get("result")?.get("cookies")?.as_array()?;
+    let mut out = Vec::new();
+    for c in arr {
+        let d = c.get("domain")?.as_str()?.trim_start_matches('.').to_string();
+        let n = c.get("name")?.as_str()?.to_string();
+        let val = c.get("value")?.as_str()?.to_string();
+        out.push((d, n, val));
+    }
+    Some(out)
+}
+
+/// Забрать аккаунт из окна браузера (CDP) и отдать движку: Ok — добавлен.
+/// Err("browser") — браузер не открыт/не отвечает, Err("nologin") — входа ещё нет.
+fn grab_account_from_browser(i: usize, port: u16) -> Result<(), String> {
+    if std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], CDP_PORT)),
+        std::time::Duration::from_millis(250),
+    )
+    .is_err()
+    {
+        return Err("browser".into());
+    }
+    let all = browser_cookies().ok_or_else(|| "browser".to_string())?;
+    let doms = cookie_domains(i);
+    let mut picked: Vec<(String, String)> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for (d, n, v) in all {
+        if doms.iter().any(|x| d.ends_with(x)) && !v.is_empty() {
+            parts.push(format!("{n}={v}"));
+            picked.push((n, v));
+        }
+    }
+    if !session_cookie_present(i, &picked) {
+        return Err("nologin".into());
+    }
+    let admin = toml_str("admin_password").unwrap_or_default();
+    let body = serde_json::json!({"provider": provider_name(i), "cookie": parts.join("; ")}).to_string();
+    http_call(port, "POST", "/api/accounts", &admin, Some(&body)).map(|_| ())
 }
 
 #[global_allocator]
