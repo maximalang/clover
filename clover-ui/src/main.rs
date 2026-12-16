@@ -5,8 +5,8 @@ mod data;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
 };
@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowPos, ShowWindow,
     GCLP_HBRBACKGROUND, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE,
-    GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GetWindowLongPtrW, SetWindowLongPtrW,
+    GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GetWindowLongPtrW, SetWindowLongPtrW, GetWindowRect,
 };
 use std::os::windows::ffi::OsStrExt;
 use winit::platform::windows::WindowExtWindows as _;
@@ -23,10 +23,55 @@ use winit::platform::windows::WindowExtWindows as _;
 const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const WM_TRAY_CB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
+/// Последний режим анимации контура — «нет».
+const ANIM_NONE: u8 = 4;
+const ANIM_NAMES: [&str; 5] = ["волна", "пульс", "искры", "дождь", "нет"];
+const CONTOUR_NAMES: [&str; 6] = ["символы", "точки", "линии", "блоки", "кресты", "звёзды"];
+const GAP_MIN: f32 = 0.85;
+const GAP_MAX: f32 = 1.20;
+const ALPHA_MIN: f32 = 0.35;
+const ALPHA_MAX: f32 = 0.95;
+const SCALE_MIN: f32 = 0.55;
+const SCALE_MAX: f32 = 2.6;
+
 /// Основное окно и контекст egui для обработчика трея (живёт в скрытом окне).
 static TRAY_LINK: std::sync::Mutex<(isize, Option<egui::Context>)> = std::sync::Mutex::new((0, None));
 /// Трей показал окно: нужна серия кадров, чтобы после показа не осталось белого кадра.
 static SHOW_PING: AtomicBool = AtomicBool::new(false);
+/// HICON трея: после перезапуска explorer иконку надо добавить заново.
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+
+/// Сообщение "TaskbarCreated", которое Windows рассылает при создании/перезапуске панели задач.
+fn taskbar_created_msg() -> u32 {
+    use std::sync::OnceLock;
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("TaskbarCreated"))
+    })
+}
+
+/// Перерегистрировать иконку трея (после перезапуска explorer).
+fn tray_readd(hwnd: HWND) {
+    use windows::Win32::UI::Shell as sh;
+    use windows::Win32::UI::WindowsAndMessaging as wm;
+    let ic = TRAY_ICON.load(Ordering::Relaxed);
+    if ic == 0 {
+        return;
+    }
+    let mut nid = sh::NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: sh::NIF_ICON | sh::NIF_MESSAGE | sh::NIF_TIP,
+        uCallbackMessage: WM_TRAY_CB,
+        hIcon: wm::HICON(ic as *mut core::ffi::c_void),
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "clover".encode_utf16().collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    let ok = unsafe { sh::Shell_NotifyIconW(sh::NIM_ADD, &nid) }.as_bool();
+    tray_log(&format!("tray readd after TaskbarCreated ok={ok}"));
+}
 
 fn tray_log(m: &str) {
     if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("clover")) {
@@ -99,6 +144,10 @@ unsafe extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let _ = wm::PostMessageW(Some(hwnd), wm::WM_NULL, WPARAM(0), LPARAM(0));
                 let _ = wm::DestroyMenu(menu);
             }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        m if m == taskbar_created_msg() => {
+            tray_readd(hwnd);
             windows::Win32::Foundation::LRESULT(0)
         }
         wm::WM_COMMAND => {
@@ -188,6 +237,9 @@ impl Tray {
         let tip: Vec<u16> = "clover".encode_utf16().collect();
         nid.szTip[..tip.len()].copy_from_slice(&tip);
         let ok = unsafe { sh::Shell_NotifyIconW(sh::NIM_ADD, &nid) }.as_bool();
+        if ok {
+            TRAY_ICON.store(icon.0 as isize, Ordering::Relaxed);
+        }
         if !ok {
             unsafe {
                 let _ = wm::DestroyWindow(hwnd);
@@ -375,6 +427,7 @@ struct Persist {
     alpha: Option<f32>,
     gap: Option<f32>,
     anim: Option<u8>,
+    contour: Option<u8>,
     api: Option<String>,
 }
 
@@ -515,6 +568,7 @@ enum Act {
     Close,
     TopMost,
     ResetZoom,
+    Contour,
 }
 
 struct Clover {
@@ -546,8 +600,13 @@ struct Clover {
     alpha: f32,
     gap: f32,
     anim: u8,
+    contour: u8,
     api: String,
     api_key: String,
+    slider_drag: Option<u8>,
+    slider_used: bool,
+    slider_rects: Vec<(Rect, u8)>,
+    line_map: Vec<std::collections::HashMap<(u16, u16), char>>,
     copied: Option<(u8, f64)>,
     filled_region: Option<(u32, bool, u32)>,
     fitted: bool,
@@ -558,6 +617,71 @@ struct Clover {
 
 fn tw(p: &egui::Painter, text: &str, font: &FontId) -> f32 {
     p.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x
+}
+
+/// Символ линии контура по шагам к соседним клеткам пути (шаги нормализуются по знаку).
+fn line_glyph(a: (i32, i32), b: (i32, i32)) -> char {
+    let sg = |v: i32| v.signum();
+    let a = (sg(a.0), sg(a.1));
+    let b = (sg(b.0), sg(b.1));
+    if a == b || (a.0 == -b.0 && a.1 == -b.1) {
+        return match (a.0, a.1) {
+            (0, _) => '│',
+            (_, 0) => '─',
+            (x, y) if x == y => '\\',
+            _ => '/',
+        };
+    }
+    let mut dirs = [false; 4]; // вправо, влево, вниз, вверх
+    for (x, y) in [a, b] {
+        if x > 0 { dirs[0] = true; }
+        if x < 0 { dirs[1] = true; }
+        if y > 0 { dirs[2] = true; }
+        if y < 0 { dirs[3] = true; }
+    }
+    match dirs {
+        [true, false, true, false] => '┌',
+        [false, true, true, false] => '┐',
+        [true, false, false, true] => '└',
+        [false, true, false, true] => '┘',
+        _ => {
+            if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 { '+' } else if a.0 * a.1 > 0 || b.0 * b.1 > 0 { '\\' } else { '/' }
+        }
+    }
+}
+
+/// Карта «клетка пути → символ линии» для каждого лепестка.
+fn build_line_maps() -> Vec<std::collections::HashMap<(u16, u16), char>> {
+    data::PETALS
+        .iter()
+        .map(|meta| {
+            let n = meta.path.len();
+            let mut m = std::collections::HashMap::new();
+            for j in 0..n {
+                let cur = meta.path[j];
+                let prev = meta.path[(j + n - 1) % n];
+                let next = meta.path[(j + 1) % n];
+                let d1 = (prev.0 as i32 - cur.0 as i32, prev.1 as i32 - cur.1 as i32);
+                let d2 = (next.0 as i32 - cur.0 as i32, next.1 as i32 - cur.1 as i32);
+                m.insert((cur.1, cur.0), line_glyph(d1, d2));
+            }
+            m
+        })
+        .collect()
+}
+
+/// Точка внутри полигона (best-каст).
+fn point_in_poly(p: Pos2, poly: &[Pos2]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 /// Заливка внутри контура лепестка: полигон по клеткам пути, 2× суперсэмплинг.
@@ -606,7 +730,7 @@ fn petal_poly(meta: &data::Petal, expand: f32) -> Vec<[f32; 2]> {
 
 fn make_fill(ctx: &egui::Context, meta: &data::Petal) -> Fill {
     let n = meta.path.len();
-    let poly = petal_poly(meta, 18.0); // = тот же контур, что и у региона окна: заливка закрывает весь регион
+    let poly = petal_poly(meta, 5.0);
     let (mut mx, mut my) = (0.0f32, 0.0f32);
     for p in &poly {
         mx += p[0];
@@ -711,8 +835,9 @@ impl Clover {
         let st = load_state();
         let sc = st.scale.unwrap_or(1.0).clamp(0.55, 2.6);
         let mut alpha = st.alpha.unwrap_or(0.80).clamp(0.4, 0.95);
-        let mut gap = st.gap.unwrap_or(1.0).clamp(0.88, 1.12);
-        let mut anim = st.anim.unwrap_or(0).min(2);
+        let mut gap = st.gap.unwrap_or(1.0).clamp(GAP_MIN, GAP_MAX);
+        let mut anim = st.anim.unwrap_or(0).min(ANIM_NONE);
+        let mut contour = st.contour.unwrap_or(0).min(CONTOUR_NAMES.len() as u8 - 1);
         let mut api = st.api.clone().unwrap_or_else(|| "https://api.clover.local/v1".to_string());
         let mut api_key = String::new();
         if let Some((port, pw)) = read_clover_toml() {
@@ -729,6 +854,7 @@ impl Clover {
                         "gap" => gap = v.trim().parse().unwrap_or(gap),
                         "alpha" => alpha = v.trim().parse().unwrap_or(alpha),
                         "anim" => anim = v.trim().parse().unwrap_or(anim),
+                        "contour" => contour = v.trim().parse().unwrap_or(contour),
                         _ => {}
                     }
                 }
@@ -803,8 +929,13 @@ impl Clover {
             alpha,
             gap,
             anim,
+            contour,
             api,
             api_key,
+            slider_drag: None,
+            slider_used: false,
+            slider_rects: Vec::new(),
+            line_map: build_line_maps(),
             copied: None,
             cfg_open: cfg_open0,
             topmost: true,
@@ -817,6 +948,19 @@ impl Clover {
             fitted: false,
             warm: 8,
             was_visible: false,
+        }
+    }
+
+    /// Символ контура с учётом выбранного стиля.
+    fn contour_glyph(&self, i: usize, r: usize, k: usize, ch: char) -> char {
+        match self.contour {
+            0 => ch,
+            1 => '·',
+            2 => self.line_map.get(i).and_then(|m| m.get(&(r as u16, k as u16)).copied()).unwrap_or(ch),
+            3 => '█',
+            4 => '+',
+            5 => '*',
+            _ => ch,
         }
     }
 
@@ -879,13 +1023,20 @@ impl Clover {
         let new = new.clamp(0.55, 2.6);
         let now = stage_size(&petal_deltas(self.gap)) * new;
         self.scale = new;
-        let (Some(h), Some(outer)) = (self.hwnd, ctx.input(|i| i.viewport().outer_rect)) else { return };
+        let Some(h) = self.hwnd else { return };
         let ppp = ctx.pixels_per_point();
-        let c = outer.center();
-        let x = ((c.x - now.x / 2.0) * ppp).round() as i32;
-        let y = ((c.y - now.y / 2.0) * ppp).round() as i32;
+        // центр — из живого окна (GetWindowRect): egui outer_rect приходит на кадр позже,
+        // и при зуме окно уползало в сторону
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(h, &mut r) }.is_err() {
+            return;
+        }
+        let cxp = (r.left + r.right) as f32 * 0.5;
+        let cyp = (r.top + r.bottom) as f32 * 0.5;
         let w = (now.x * ppp).round() as i32;
         let hgt = (now.y * ppp).round() as i32;
+        let x = (cxp - w as f32 * 0.5).round() as i32;
+        let y = (cyp - hgt as f32 * 0.5).round() as i32;
         unsafe {
             let _ = SetWindowPos(
                 h, None, x, y, w, hgt,
@@ -902,7 +1053,7 @@ impl Clover {
         unsafe {
             let total = CreateRectRgn(0, 0, 0, 0);
             for (i, meta) in data::PETALS.iter().enumerate() {
-                let pts: Vec<POINT> = petal_poly(meta, 18.0)
+                let pts: Vec<POINT> = petal_poly(meta, 5.0) // рабочая область строго по фону лепестка
                     .iter()
                     .map(|p| {
                         let q = xf.p(i, p[0], p[1]);
@@ -942,6 +1093,7 @@ impl Clover {
                 alpha: Some(self.alpha),
                 gap: Some(self.gap),
                 anim: Some(self.anim),
+                contour: Some(self.contour),
                 api: Some(self.api.clone()),
             };
             let changed = self.last.x.map(|x| (x - r.left()).abs() > 1.5).unwrap_or(true)
@@ -950,6 +1102,7 @@ impl Clover {
                 || self.last.alpha != p.alpha
                 || self.last.gap != p.gap
                 || self.last.anim != p.anim
+                || self.last.contour != p.contour
                 || self.last.api != p.api;
             if changed {
                 save_state(&p);
@@ -1297,7 +1450,7 @@ impl eframe::App for Clover {
         ALPHA_F.store(self.alpha.to_bits(), Ordering::Relaxed);
         let mut zooming = (self.scale_target - self.scale).abs() > 0.0008;
         let busy_any = self.sites.iter().any(|s| s.busy_until.is_some());
-        let animating = self.anim != 2 && self.sites.iter().any(|s| s.on);
+        let animating = self.anim != ANIM_NONE && self.sites.iter().any(|s| s.on);
         // Кадры только когда они что-то меняют: ввод, зум, правка, пинг или включённая
         // анимация. Без анимации окно в простое не перерисовывается вообще — 0% CPU.
         if ctx.input(|i| i.pointer.any_down()) || zooming || self.edit.is_some() || busy_any {
@@ -1407,30 +1560,46 @@ impl eframe::App for Clover {
             let fill_rect = Rect::from_min_max(xf.p(i, f.x0, f.y0), xf.p(i, f.x1, f.y1));
             p.image(f.tex.id(), fill_rect, uv, bg(0.80));
             let n = meta.path.len() as f32;
-            if s.on && self.anim != 2 {
+            if s.on && self.anim != ANIM_NONE {
                 heat.fill(0.0);
-                if self.anim == 0 {
-                    // волна: яркая голова бежит по контуру
-                    let head = (t * 22.0 + i as f64 * 17.0).rem_euclid(n as f64) as f32;
-                    let w = n * 0.13;
-                    for (j, &(col, row)) in meta.path.iter().enumerate() {
-                        let d = (j as f32 - head).abs();
-                        let d = d.min(n - d);
-                        if d < w {
-                            let u = 1.0 - d / w;
+                match self.anim {
+                    0 => {
+                        // волна: яркая голова бежит по контуру
+                        let head = (t * 22.0 + i as f64 * 17.0).rem_euclid(n as f64) as f32;
+                        let w = n * 0.13;
+                        for (j, &(col, row)) in meta.path.iter().enumerate() {
+                            let d = (j as f32 - head).abs();
+                            let d = d.min(n - d);
+                            if d < w {
+                                let u = 1.0 - d / w;
+                                heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
+                            }
+                        }
+                    }
+                    1 => {
+                        // пульс: мягкая синусоида бежит по контуру
+                        for (j, &(col, row)) in meta.path.iter().enumerate() {
+                            let ph = std::f64::consts::TAU * (t / 1.4 + i as f64 * 0.13) - j as f64 * 0.05;
+                            let u = (0.5 + 0.5 * ph.sin()) as f32;
                             heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
                         }
                     }
-                } else {
-                    // пульс: мягкая синусоида бежит по контуру
-                    for (j, &(col, row)) in meta.path.iter().enumerate() {
-                        let ph = std::f64::consts::TAU * (t / 1.4 + i as f64 * 0.13) - j as f64 * 0.05;
-                        let u = (0.5 + 0.5 * ph.sin()) as f32;
-                        heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
+                    2 => {
+                        // искры: только мерцание отдельных символов (tw ниже)
                     }
+                    3 => {
+                        // дождь: полоса яркости идёт сверху вниз
+                        for &(col, row) in meta.path.iter() {
+                            let ph = (t * 0.85 + i as f64 * 0.19 - row as f64 * 0.045).rem_euclid(1.0) as f32;
+                            let d = ph.min(1.0 - ph);
+                            let u = 1.0 - (d / 0.16).min(1.0);
+                            heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            let breath = if s.on && self.anim != 2 {
+            let breath = if s.on && self.anim != ANIM_NONE {
                 (0.5 - 0.5 * (std::f64::consts::TAU * (t / 5.5 + i as f64 * 0.21)).cos()) as f32
             } else {
                 0.0
@@ -1443,32 +1612,34 @@ impl eframe::App for Clover {
                     if ch == ' ' {
                         continue;
                     }
-                    let tw = if self.anim == 0 {
-                        ((t as f32 * 1.7 + k as f32 * 3.7 + r as f32 * 5.3 + i as f32 * 11.0).sin().max(0.0)).powf(12.0) * 0.35
+                    let tw = if self.anim == 0 || self.anim == 2 {
+                        let (spd, pw, amp) = if self.anim == 2 { (2.1f32, 7.0f32, 0.6f32) } else { (1.7, 12.0, 0.35) };
+                        ((t as f32 * spd + k as f32 * 3.7 + r as f32 * 5.3 + i as f32 * 11.0).sin().max(0.0)).powf(pw) * amp
                     } else {
                         0.0
                     };
                     let h = (heat[r * data::COLS + k] + tw * (1.0 - heat[r * data::COLS + k])).min(1.0);
-                    let a = if s.on { 0.68 + 0.06 * breath + 0.18 * h } else { 0.68 };
-                    let bright = (if s.on { 0.92 + 0.08 * breath } else { 0.86 }) + 0.16 * h;
-                    // волна только подсвечивает символы в цвете листа, без выбеливания:
-                    // при большом h глифы сливались в белую плашку
-                    let wmix = 0.12 * h;
+                    // выключенный лист рисуется серым, без анимации
+                    let (base, a, bright) = if s.on {
+                        (meta.color, 0.68 + 0.08 * breath + 0.22 * h, 0.92 + 0.10 * breath + 0.30 * h)
+                    } else {
+                        ([112u8, 118, 128], 0.55, 0.80)
+                    };
                     let mut rgb = [0u8; 3];
                     for q in 0..3 {
-                        let v = (meta.color[q] as f32 * bright).min(255.0);
-                        rgb[q] = (v + (255.0 - v) * wmix) as u8;
+                        rgb[q] = (base[q] as f32 * bright).min(255.0) as u8;
                     }
+                    let gch = self.contour_glyph(i, r, k, ch);
                     let pos = xf.p(i, k as f32 * cell, r as f32 * lh);
                     if h > 0.10 {
-                        // лёгкое свечение вокруг подсвеченных символов (две смещённые копии)
-                        let g = xf.s(1.1);
-                        let ga = 0.05 + 0.09 * h;
+                        // лёгкое свечение вокруг подсвеченных символов (только в цвете листа)
+                        let g = xf.s(1.2);
+                        let ga = 0.04 + 0.08 * h;
                         for (ox, oy) in [(g, 0.0), (0.0, g)] {
-                            p.text(Pos2::new(pos.x + ox, pos.y + oy), Align2::LEFT_TOP, ch.to_string(), cont_font.clone(), c(rgb, ga));
+                            p.text(Pos2::new(pos.x + ox, pos.y + oy), Align2::LEFT_TOP, gch.to_string(), cont_font.clone(), c(rgb, ga));
                         }
                     }
-                    p.text(pos, Align2::LEFT_TOP, ch.to_string(), cont_font.clone(), c(rgb, a));
+                    p.text(pos, Align2::LEFT_TOP, gch.to_string(), cont_font.clone(), c(rgb, a));
                 }
             }
         }
@@ -1511,10 +1682,11 @@ impl eframe::App for Clover {
 
         // ── настройки ────────────────────────────────────────
         let mut solid = vec![back];
+        self.slider_rects.clear();
         if self.cfg_open {
             let pw = cw12 * 34.0;
             let rh = row_h * 0.95;
-            let ph = rh * 10.2;
+            let ph = rh * 11.2;
             let pan = Rect::from_min_size(Pos2::new(cc.x - pw / 2.0, cc.y + row_h * 0.95), Vec2::new(pw, ph));
             solid.push(pan);
             p.rect_filled(pan, xf.s(7.0), bg(0.92));
@@ -1524,19 +1696,20 @@ impl eframe::App for Clover {
             let xr = pan.right() - cw12 * 1.4;
             let mut phits: Vec<(Rect, Act)> = Vec::new();
             p.text(Pos2::new(pan.center().x, pan.top() + rh * 0.25), Align2::CENTER_TOP, "settings", f.clone(), DIM);
-            let anim_s = if self.anim == 0 { "волна" } else if self.anim == 1 { "пульс" } else { "нет" };
+            let anim_s = ANIM_NAMES[(self.anim as usize).min(ANIM_NAMES.len() - 1)];
             let tc = ctx.input(|i| i.time);
             if self.copied.map(|c| tc > c.1).unwrap_or(false) {
                 self.copied = None;
             }
             let cp = self.copied.map(|c| c.0);
             let editing_cfg = self.edit.as_ref().filter(|e| matches!(e.kind, EditKind::Api | EditKind::ApiKey));
-            let rows: [(&str, String, Color32, Act); 7] = [
+            let rows: [(&str, String, Color32, Act); 8] = [
                 ("always on top", if self.topmost { "[ on ]".into() } else { "[ off ]".into() }, if self.topmost { GREEN } else { DIM }, Act::TopMost),
                 ("размер окна", format!("{:.2}×", self.scale), DIM2, Act::ResetZoom),
                 ("фон · прозрачность", format!("{}%", (self.alpha * 100.0).round() as i32), DIM2, Act::Alpha),
                 ("расстояние", format!("{:.2}", self.gap), DIM2, Act::Gap),
                 ("анимация", anim_s.to_string(), DIM2, Act::Anim),
+                ("контур", CONTOUR_NAMES[(self.contour as usize).min(CONTOUR_NAMES.len() - 1)].to_string(), DIM2, Act::Contour),
                 ("api · адрес", if cp == Some(0) { "скопировано".into() } else if self.api.chars().count() > 20 { format!("{}…", self.api.chars().take(19).collect::<String>()) } else { self.api.clone() }, if cp == Some(0) { GREEN } else { DIM2 }, Act::CopyApi),
                 ("api · ключ", if cp == Some(1) { "скопировано".into() } else if self.api_key.is_empty() { "—".into() } else if self.api_key.chars().count() > 20 { format!("{}…", self.api_key.chars().take(19).collect::<String>()) } else { self.api_key.clone() }, if cp == Some(1) { GREEN } else { DIM2 }, Act::CopyKey),
             ];
@@ -1544,7 +1717,7 @@ impl eframe::App for Clover {
                 let y = pan.top() + rh * (0.95 + k as f32 * 0.95);
                 let rr = Rect::from_min_size(Pos2::new(xl, y), Vec2::new(xr - xl, rh * 0.95));
                 if let Some(ed) = editing_cfg
-                    && ((ed.kind == EditKind::Api) == (k == 5))
+                    && ((ed.kind == EditKind::Api) == (k == 6))
                 {
                     let txt = format!("{}: {}_", if ed.kind == EditKind::Api { "адрес" } else { "ключ" }, ed.buf);
                     p.text(Pos2::new(xl, y), Align2::LEFT_TOP, txt, f.clone(), Color32::from_rgb(0xe6, 0xec, 0xf6));
@@ -1552,9 +1725,24 @@ impl eframe::App for Clover {
                 }
                 p.text(Pos2::new(xl, y), Align2::LEFT_TOP, *label, f.clone(), DIM2);
                 p.text(Pos2::new(xr, y), Align2::RIGHT_TOP, val, f.clone(), *col);
+                if let Some(kind) = match *act { Act::ResetZoom => Some(0u8), Act::Alpha => Some(1), Act::Gap => Some(2), _ => None } {
+                    let (lo, hi, cur) = match kind {
+                        0 => (SCALE_MIN, SCALE_MAX, self.scale_target),
+                        1 => (ALPHA_MIN, ALPHA_MAX, self.alpha),
+                        _ => (GAP_MIN, GAP_MAX, self.gap),
+                    };
+                    let t01 = ((cur - lo) / (hi - lo)).clamp(0.0, 1.0);
+                    let by = rr.bottom() - rh * 0.10;
+                    let track = Rect::from_min_size(Pos2::new(xl, by), Vec2::new(xr - xl, xf.s(1.0)));
+                    p.rect_filled(track, 0.0, Color32::from_rgba_unmultiplied(130, 140, 156, 36));
+                    let full = Rect::from_min_size(Pos2::new(xl, by), Vec2::new((xr - xl) * t01, xf.s(1.0)));
+                    p.rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(150, 163, 184, 110));
+                    p.circle_filled(Pos2::new(xl + (xr - xl) * t01, by + xf.s(0.5)), xf.s(2.1), DIM2);
+                    self.slider_rects.push((rr, kind));
+                }
                 phits.push((rr, *act));
             }
-            p.text(Pos2::new(xl, pan.top() + rh * (0.95 + 7.1 * 0.95)), Align2::LEFT_TOP, "enter — сохранить · esc — отмена", f_s.clone(), FAINT);
+            p.text(Pos2::new(xl, pan.top() + rh * (0.95 + 8.1 * 0.95)), Align2::LEFT_TOP, "enter — сохранить · esc — отмена", f_s.clone(), FAINT);
             let cr = Rect::from_min_size(Pos2::new(xl, pan.bottom() - rh * 1.1), Vec2::new(xr - xl, rh * 0.95));
             p.text(Pos2::new(pan.center().x, cr.top()), Align2::CENTER_TOP, "[ закрыть ]", f.clone(), DIM2);
             phits.push((cr, Act::Cfg));
@@ -1576,6 +1764,33 @@ impl eframe::App for Clover {
         let pos = ctx.input(|i| i.pointer.interact_pos());
         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
         let outer = ctx.input(|i| i.viewport().outer_rect);
+
+        // слайдеры настроек: тянем по строке (обычный клик по строке по-прежнему работает)
+        let hit_slider = pos.and_then(|p| self.slider_rects.iter().find(|(r, _)| r.contains(p)).map(|(_, k)| *k));
+        if ctx.input(|i| i.pointer.any_pressed()) && let Some(kind) = hit_slider {
+            self.slider_drag = Some(kind);
+            self.slider_used = false;
+        }
+        if down && let Some(kind) = self.slider_drag {
+            let rect = self.slider_rects.iter().find(|(_, k)| *k == kind).map(|(r, _)| *r);
+            if let (Some(r), Some(pos)) = (rect, pos) {
+                let t01 = ((pos.x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0);
+                self.slider_used = true;
+                match kind {
+                    0 => self.scale_target = SCALE_MIN + t01 * (SCALE_MAX - SCALE_MIN),
+                    1 => self.alpha = ALPHA_MIN + t01 * (ALPHA_MAX - ALPHA_MIN),
+                    _ => {
+                        let g = GAP_MIN + t01 * (GAP_MAX - GAP_MIN);
+                        if (g - self.gap).abs() > 0.003 {
+                            self.gap = g;
+                            self.filled_region = None;
+                            let sc = self.scale;
+                            self.set_scale(&ctx, sc);
+                        }
+                    }
+                }
+            }
+        }
 
         // колесо — цель масштаба; сам масштаб плавно догоняет её (см. анимацию выше)
         if pos.is_some() && scroll.abs() > 0.01 {
@@ -1609,7 +1824,7 @@ impl eframe::App for Clover {
         if let Some(pos) = pos {
             let over = hits.iter().any(|(r, _)| r.contains(pos));
             ctx.set_cursor_icon(if over { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab });
-            if clicked && let Some((_, act)) = hits.iter().find(|(r, _)| r.contains(pos)) {
+            if clicked && !self.slider_used && let Some((_, act)) = hits.iter().find(|(r, _)| r.contains(pos)) {
                 if !matches!(*act, Act::EditOk | Act::EditCancel | Act::EditStart(..)) {
                     self.edit = None;
                 }
@@ -1675,14 +1890,15 @@ impl eframe::App for Clover {
                         self.alpha = P[(cur + 1) % P.len()];
                     }
                     Act::Gap => {
-                        const G: [f32; 3] = [0.93, 1.0, 1.08];
+                        const G: [f32; 3] = [GAP_MIN, 1.0, GAP_MAX];
                         let cur = G.iter().position(|x| (*x - self.gap).abs() < 0.01).unwrap_or(1);
                         self.gap = G[(cur + 1) % G.len()];
                         self.filled_region = None;
                         let sc = self.scale;
                         self.set_scale(&ctx, sc);
                     }
-                    Act::Anim => self.anim = (self.anim + 1) % 3,
+                    Act::Anim => self.anim = (self.anim + 1) % ANIM_NAMES.len() as u8,
+                    Act::Contour => self.contour = (self.contour + 1) % CONTOUR_NAMES.len() as u8,
                     Act::EditStart(i, kind) => {
                         let buf = if kind == EditKind::AccRename {
                             self.sites[i].accs.get(self.sites[i].acc).map(|a| a.name.clone()).unwrap_or_default()
@@ -1736,6 +1952,29 @@ impl eframe::App for Clover {
                     }
                 }
             }
+            if clicked && !self.slider_used && !hits.iter().any(|(r, _)| r.contains(pos)) {
+                // клик по свободному полю лепестка — этот лепесток возвращается на главный экран;
+                // клик по пустому центру — закрыть настройки и вернуть все лепестки на главный экран
+                let mut inside_petal = false;
+                for (i, meta) in data::PETALS.iter().enumerate() {
+                    let poly: Vec<Pos2> = petal_poly(meta, 5.0).iter().map(|&[x, y]| xf.p(i, x, y)).collect();
+                    if point_in_poly(pos, &poly) {
+                        self.sites[i].view = View::Main;
+                        inside_petal = true;
+                        break;
+                    }
+                }
+                if !inside_petal {
+                    self.cfg_open = false;
+                    for st in self.sites.iter_mut() {
+                        st.view = View::Main;
+                    }
+                }
+            }
+        }
+        if !down {
+            self.slider_drag = None;
+            self.slider_used = false;
         }
         self.hits = hits;
         self.persist(&ctx, t);

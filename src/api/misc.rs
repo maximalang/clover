@@ -330,6 +330,16 @@ pub async fn api_get_models() -> Json<Value> {
     if let Some(models) = gemini {
         data.extend(models);
     }
+    // Лист, выключенный в окне clover, не отдаёт моделей: клиент не должен
+    // видеть id, на которые движок ответит leaf_disabled.
+    {
+        let config = crate::config::CLEWDR_CONFIG.load();
+        data.retain(|entry| {
+            let Some(id) = entry.get("id").and_then(|v| v.as_str()) else { return true };
+            let leaf = crate::providers::leaf_for(id).map_or("claude", |spec| spec.name);
+            !config.disabled_off(leaf)
+        });
+    }
     Json(json!({
         "object": "list",
         "data": data,
