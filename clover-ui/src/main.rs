@@ -15,8 +15,256 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowPos, ShowWindow,
     GCLP_HBRBACKGROUND, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE,
+    GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GetWindowLongPtrW, SetWindowLongPtrW,
 };
+use std::os::windows::ffi::OsStrExt;
 use winit::platform::windows::WindowExtWindows as _;
+
+
+const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
+const WM_TRAY_CB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+/// Основное окно и контекст egui для обработчика трея (живёт в скрытом окне).
+static TRAY_LINK: std::sync::Mutex<(isize, Option<egui::Context>)> = std::sync::Mutex::new((0, None));
+
+fn tray_log(m: &str) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("clover")) {
+        let _ = std::fs::create_dir_all(&dir);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("tray.log")) {
+            let _ = writeln!(f, "{m}");
+        }
+    }
+}
+
+fn tray_main() -> isize {
+    TRAY_LINK.lock().unwrap().0
+}
+
+fn tray_show_main() {
+    let main = tray_main();
+    if main == 0 {
+        return;
+    }
+    let h = HWND(main as *mut core::ffi::c_void);
+    unsafe {
+        let ok = ShowWindow(h, SW_SHOW);
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetForegroundWindow(h);
+        tray_log(&format!("show prev_visible={} now={}", ok.as_bool(), IsWindowVisible(h).as_bool()));
+    }
+    let ctx = TRAY_LINK.lock().unwrap().1.clone();
+    if let Some(c) = ctx {
+        c.request_repaint();
+    }
+}
+
+fn tray_hide_main() {
+    let main = tray_main();
+    if main != 0 {
+        unsafe {
+            let _ = ShowWindow(HWND(main as *mut core::ffi::c_void), SW_HIDE);
+        }
+    }
+}
+
+unsafe extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging as wm;
+    match msg {
+        WM_TRAY_CB => {
+            let ev = (lp.0 & 0xFFFF) as u32;
+            tray_log(&format!("callback ev={ev:#x} main={}", tray_main()));
+            if ev == wm::WM_LBUTTONUP {
+                tray_show_main();
+            } else if ev == wm::WM_RBUTTONUP {
+                let mut pt = POINT::default();
+                let _ = wm::GetCursorPos(&mut pt);
+                let menu = wm::CreatePopupMenu().unwrap_or_default();
+                let _ = wm::AppendMenuW(menu, wm::MF_STRING, 1, w!("Показать clover"));
+                let _ = wm::AppendMenuW(menu, wm::MF_STRING, 2, w!("Скрыть в трей"));
+                let _ = wm::AppendMenuW(menu, wm::MF_STRING, 3, w!("Выход"));
+                let _ = SetForegroundWindow(hwnd);
+                let _ = wm::TrackPopupMenu(
+                    menu,
+                    wm::TPM_RIGHTBUTTON | wm::TPM_BOTTOMALIGN | wm::TPM_RIGHTALIGN,
+                    pt.x,
+                    pt.y,
+                    Some(0),
+                    hwnd,
+                    None,
+                );
+                let _ = wm::PostMessageW(Some(hwnd), wm::WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = wm::DestroyMenu(menu);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        wm::WM_COMMAND => {
+            match (wp.0 & 0xFFFF) as u32 {
+                1 => tray_show_main(),
+                2 => tray_hide_main(),
+                3 => {
+                    let main = tray_main();
+                    if main != 0 {
+                        let _ = PostMessageW(Some(HWND(main as *mut core::ffi::c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                _ => {}
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        _ => wm::DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+struct Tray {
+    hwnd: HWND,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+}
+
+impl Tray {
+    fn new(ctx: &egui::Context, main: HWND) -> Option<Self> {
+        use windows::core::w;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Shell as sh;
+        use windows::Win32::UI::WindowsAndMessaging as wm;
+        let hinst = unsafe { GetModuleHandleW(None) }.ok()?;
+        let hinstance = windows::Win32::Foundation::HINSTANCE(hinst.0);
+        let class = w!("clover_tray_wnd");
+        let wc = wm::WNDCLASSW {
+            lpfnWndProc: Some(tray_wndproc),
+            hInstance: hinstance,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = wm::RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            wm::CreateWindowExW(
+                wm::WINDOW_EX_STYLE(0),
+                class,
+                w!("clover tray"),
+                wm::WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .ok()?;
+        // иконка: пишем icon.ico в профиль и просим у Windows HICON
+        let icon = {
+            let mut ic = None;
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("clover")) {
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("icon.ico");
+                if std::fs::write(&path, ICON_ICO).is_ok() {
+                    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    if let Ok(h) = unsafe {
+                        wm::LoadImageW(Some(hinstance), windows::core::PCWSTR(wide.as_ptr()), wm::IMAGE_ICON, 64, 64, wm::LR_LOADFROMFILE)
+                    } {
+                        ic = Some(wm::HICON(h.0));
+                    }
+                }
+            }
+            ic.unwrap_or_else(|| unsafe { wm::LoadIconW(None, wm::IDI_APPLICATION).unwrap_or_default() })
+        };
+        let mut nid = sh::NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: sh::NIF_ICON | sh::NIF_MESSAGE | sh::NIF_TIP,
+            uCallbackMessage: WM_TRAY_CB,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "clover".encode_utf16().collect();
+        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        let ok = unsafe { sh::Shell_NotifyIconW(sh::NIM_ADD, &nid) }.as_bool();
+        if !ok {
+            unsafe {
+                let _ = wm::DestroyWindow(hwnd);
+            }
+            return None;
+        }
+        {
+            let mut g = TRAY_LINK.lock().unwrap();
+            g.0 = main.0 as isize;
+            g.1 = Some(ctx.clone());
+        }
+        Some(Self { hwnd, icon })
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Shell as sh;
+        use windows::Win32::UI::WindowsAndMessaging as wm;
+        let nid = sh::NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = sh::Shell_NotifyIconW(sh::NIM_DELETE, &nid);
+            let _ = wm::DestroyIcon(self.icon);
+            let _ = wm::DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Порт и пароль-ключ живого движка из clover.toml рядом с окном (или выше по дереву).
+fn read_clover_toml() -> Option<(u16, String)> {
+    let q = |v: &str| -> Option<String> {
+        let a = v.find('"')?;
+        let b = v[a + 1..].find('"')?;
+        Some(v[a + 1..a + 1 + b].to_string())
+    };
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(v) = std::env::var("CLOVER_TOML") {
+        cands.push(v.into());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut d = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..4 {
+            if let Some(dir) = d {
+                cands.push(dir.join("clover.toml"));
+                d = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(c) = std::env::current_dir() {
+        cands.push(c.join("clover.toml"));
+    }
+    for p in cands {
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let (mut port, mut pw) = (None, None);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k.trim() {
+                "port" => port = v.trim().parse::<u16>().ok(),
+                "password" => pw = q(v),
+                _ => {}
+            }
+        }
+        if let Some(port) = port {
+            return Some((port, pw.unwrap_or_default()));
+        }
+    }
+    None
+}
 
 const ICON64: &[u8] = include_bytes!("../assets/icon64.rgba");
 const ICON128: &[u8] = include_bytes!("../assets/icon128.rgba");
@@ -259,6 +507,8 @@ enum Act {
     EditStart(usize, EditKind),
     EditOk,
     EditCancel,
+    CopyApi,
+    CopyKey,
     Cfg,
     Close,
     TopMost,
@@ -274,7 +524,7 @@ struct Clover {
     scale: f32,
     cfg_open: bool,
     topmost: bool,
-    _tray: Option<tray_icon::TrayIcon>,
+    _tray: Option<Tray>,
     last: Persist,
     saved_at: f64,
     drag_anchor: Option<Vec2>,
@@ -296,6 +546,7 @@ struct Clover {
     anim: u8,
     api: String,
     api_key: String,
+    copied: Option<(u8, f64)>,
     filled_region: Option<(u32, bool, u32)>,
     fitted: bool,
 }
@@ -432,6 +683,9 @@ impl Clover {
             hwnd = Some(h);
             unsafe {
                 SetClassLongPtrW(h, GCLP_HBRBACKGROUND, GetStockObject(BLACK_BRUSH).0 as isize);
+                // окно живёт в трее — кнопки на панели задач быть не должно
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize));
             }
             if let Some(win) = cc.winit_window() {
                 win.set_undecorated_shadow(false);
@@ -444,58 +698,21 @@ impl Clover {
             }
         }
 
-        // Трей: действия выполняем напрямую Win32 — работают, даже когда окно скрыто и egui не рисует кадры.
-        let target = hwnd.map(|h| h.0 as isize);
-        let repaint = cc.egui_ctx.clone();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
-            let Some(raw) = target else { return };
-            let h = HWND(raw as *mut core::ffi::c_void);
-            unsafe {
-                match event.id().0.as_str() {
-                    "show" => {
-                        let _ = ShowWindow(h, SW_SHOW);
-                        let _ = SetWindowPos(
-                            h, Some(HWND_TOPMOST), 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                        let _ = SetForegroundWindow(h);
-                        repaint.request_repaint();
-                    }
-                    "hide" => {
-                        let _ = ShowWindow(h, SW_HIDE);
-                    }
-                    "quit" => {
-                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    _ => {}
-                }
-            }
-        })));
-        let tray = (|| {
-            use tray_icon::menu::{Menu, MenuItem};
-            let menu = Menu::new();
-            let show = MenuItem::with_id("show", "Показать clover", true, None);
-            let hide = MenuItem::with_id("hide", "Скрыть в трей", true, None);
-            let quit = MenuItem::with_id("quit", "Выход", true, None);
-            let _ = menu.append(&show);
-            let _ = menu.append(&hide);
-            let _ = menu.append(&quit);
-            let icon = tray_icon::Icon::from_rgba(ICON64.to_vec(), 64, 64).ok()?;
-            tray_icon::TrayIconBuilder::new()
-                .with_guid(0x434C_4F56_4552_0000_0000_0000_0000_0001)
-                .with_menu(Box::new(menu))
-                .with_tooltip("clover")
-                .with_icon(icon)
-                .build()
-                .ok()
-        })();
+        // Свой трей: Shell_NotifyIconW на скрытом окне. Левая кнопка открывает
+        // окно, правая — меню; за такую развязку tray_icon не умеет.
+        let tray = hwnd.and_then(|h| Tray::new(&cc.egui_ctx, h));
 
         let st = load_state();
         let sc = st.scale.unwrap_or(1.0).clamp(0.55, 2.6);
         let mut alpha = st.alpha.unwrap_or(0.80).clamp(0.4, 0.95);
         let mut gap = st.gap.unwrap_or(1.0).clamp(0.88, 1.12);
         let mut anim = st.anim.unwrap_or(0).min(2);
-        let api = st.api.clone().unwrap_or_else(|| "https://api.clover.local/v1".to_string());
+        let mut api = st.api.clone().unwrap_or_else(|| "https://api.clover.local/v1".to_string());
+        let mut api_key = String::new();
+        if let Some((port, pw)) = read_clover_toml() {
+            api = format!("http://127.0.0.1:{port}/v1");
+            api_key = pw;
+        }
         // отладочный запуск вида: CLOVER_UI="cfg=1,gap=1.08,alpha=0.55,anim=1"
         let mut cfg_open0 = false;
         if let Ok(e) = std::env::var("CLOVER_UI") {
@@ -581,7 +798,8 @@ impl Clover {
             gap,
             anim,
             api,
-            api_key: String::new(),
+            api_key,
+            copied: None,
             cfg_open: cfg_open0,
             topmost: true,
             _tray: tray,
@@ -1283,6 +1501,11 @@ impl eframe::App for Clover {
             let mut phits: Vec<(Rect, Act)> = Vec::new();
             p.text(Pos2::new(pan.center().x, pan.top() + rh * 0.25), Align2::CENTER_TOP, "settings", f.clone(), DIM);
             let anim_s = if self.anim == 0 { "волна" } else if self.anim == 1 { "пульс" } else { "нет" };
+            let tc = ctx.input(|i| i.time);
+            if self.copied.map(|c| tc > c.1).unwrap_or(false) {
+                self.copied = None;
+            }
+            let cp = self.copied.map(|c| c.0);
             let editing_cfg = self.edit.as_ref().filter(|e| matches!(e.kind, EditKind::Api | EditKind::ApiKey));
             let rows: [(&str, String, Color32, Act); 7] = [
                 ("always on top", if self.topmost { "[ on ]".into() } else { "[ off ]".into() }, if self.topmost { GREEN } else { DIM }, Act::TopMost),
@@ -1290,8 +1513,8 @@ impl eframe::App for Clover {
                 ("фон · прозрачность", format!("{}%", (self.alpha * 100.0).round() as i32), DIM2, Act::Alpha),
                 ("расстояние", format!("{:.2}", self.gap), DIM2, Act::Gap),
                 ("анимация", anim_s.to_string(), DIM2, Act::Anim),
-                ("api · адрес", if self.api.chars().count() > 20 { format!("{}…", self.api.chars().take(19).collect::<String>()) } else { self.api.clone() }, DIM2, Act::EditStart(0, EditKind::Api)),
-                ("api · ключ", if self.api_key.is_empty() { "—".into() } else { "•".repeat(self.api_key.chars().count().min(12)) }, DIM2, Act::EditStart(0, EditKind::ApiKey)),
+                ("api · адрес", if cp == Some(0) { "скопировано".into() } else if self.api.chars().count() > 20 { format!("{}…", self.api.chars().take(19).collect::<String>()) } else { self.api.clone() }, if cp == Some(0) { GREEN } else { DIM2 }, Act::CopyApi),
+                ("api · ключ", if cp == Some(1) { "скопировано".into() } else if self.api_key.is_empty() { "—".into() } else if self.api_key.chars().count() > 20 { format!("{}…", self.api_key.chars().take(19).collect::<String>()) } else { self.api_key.clone() }, if cp == Some(1) { GREEN } else { DIM2 }, Act::CopyKey),
             ];
             for (k, (label, val, col, act)) in rows.iter().enumerate() {
                 let y = pan.top() + rh * (0.95 + k as f32 * 0.95);
@@ -1452,6 +1675,18 @@ impl eframe::App for Clover {
                         }
                     }
                     Act::EditCancel => self.edit = None,
+                    Act::CopyApi => {
+                        ctx.copy_text(self.api.clone());
+                        self.copied = Some((0, t + 1.4));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+                    }
+                    Act::CopyKey => {
+                        if !self.api_key.is_empty() {
+                            ctx.copy_text(self.api_key.clone());
+                            self.copied = Some((1, t + 1.4));
+                            ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+                        }
+                    }
                     Act::Cfg => self.cfg_open = !self.cfg_open,
                     Act::Close => {
                         self.persist(&ctx, t + 10.0);
@@ -1483,6 +1718,19 @@ impl eframe::App for Clover {
         if !self.shown {
             self.shown = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        // окно живёт в трее: кнопки на панели задач нет (winit возвращает APPWINDOW после показа)
+        if let Some(h) = self.hwnd {
+            unsafe {
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                if (ex & WS_EX_TOOLWINDOW.0 as isize) == 0 || (ex & WS_EX_APPWINDOW.0 as isize) != 0 {
+                    SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize));
+                    let _ = SetWindowPos(
+                        h, None, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
         }
     }
 }
