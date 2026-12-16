@@ -1055,11 +1055,14 @@ dependencies = [
 name = "clover-ui"
 version = "0.1.0"
 dependencies = [
+ "clover",
  "eframe",
  "embed-resource",
+ "mimalloc",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tokio",
  "windows",
  "winit",
 ]

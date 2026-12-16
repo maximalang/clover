@@ -31,7 +31,7 @@ const GAP_MIN: f32 = 0.85;
 const GAP_MAX: f32 = 1.20;
 const ALPHA_MIN: f32 = 0.35;
 const ALPHA_MAX: f32 = 0.95;
-const SCALE_MIN: f32 = 0.55;
+const SCALE_MIN: f32 = 0.22;
 const SCALE_MAX: f32 = 2.6;
 
 /// Основное окно и контекст egui для обработчика трея (живёт в скрытом окне).
@@ -539,6 +539,11 @@ struct Site {
     view: View,
     accs: Vec<Acc>,
     acc: usize,
+    /// Сеть и kill-switch — свои у каждого лепестка.
+    net_sys: bool,
+    vpn_srv: usize,
+    vpn_on: bool,
+    kill: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -552,10 +557,10 @@ enum Act {
     DelYes,
     DelNo,
     AccCheck(usize),
-    ServerSel(usize),
-    NetMode,
-    NetToggle,
-    KillSwitch,
+    ServerSel(usize, usize),
+    NetMode(usize),
+    NetToggle(usize),
+    KillSwitch(usize),
     Alpha,
     Gap,
     Anim,
@@ -900,6 +905,10 @@ impl Clover {
                     view: View::Main,
                     accs,
                     acc: 0,
+                    net_sys: true,
+                    vpn_srv: 0,
+                    vpn_on: false,
+                    kill: false,
                 }
             })
             .collect();
@@ -1115,12 +1124,7 @@ impl Clover {
 
 struct NetView<'a> {
     servers: &'a [String],
-    server: usize,
-    vpn: bool,
-    sys: bool,
     sys_name: Option<&'a str>,
-    kill: bool,
-    vpn_on: bool,
 }
 
 fn draw_card(
@@ -1156,6 +1160,7 @@ fn draw_card(
     let f_lbl = mon(fs);
     let f_bar = mon(xf.s(11.5));
     let on = s.on;
+    let vpn_on = if s.net_sys { net.sys_name.is_some() } else { s.vpn_on };
     let a_text = if on { 1.0 } else { 0.38 };
     let acc = c(meta.color, if on { 1.0 } else { 0.35 });
     let ink = c([0xe6, 0xec, 0xf6], a_text);
@@ -1213,10 +1218,10 @@ fn draw_card(
     // r1: на главном виде — строка «акк … · впн …», в остальных разделах пунктир
     if s.view == View::Main {
         let an: String = s.accs.get(s.acc).map(|a| a.name.chars().take(10).collect()).unwrap_or_default();
-        let vpn_t = if net.sys {
+        let vpn_t = if s.net_sys {
             net.sys_name.map(|x| x.chars().take(11).collect::<String>()).unwrap_or_else(|| "—".to_string())
-        } else if net.vpn {
-            net.servers.get(net.server).map(|x| x.split(':').next().unwrap_or(x).chars().take(11).collect()).unwrap_or_default()
+        } else if s.vpn_on {
+            net.servers.get(s.vpn_srv).map(|x| x.split(':').next().unwrap_or(x).chars().take(11).collect()).unwrap_or_default()
         } else {
             "выкл".to_string()
         };
@@ -1226,7 +1231,7 @@ fn draw_card(
         let w2 = tw(p, &t2, &f_hdr);
         let x0 = mid - (w1 + w2) * 0.5;
         p.text(Pos2::new(x0, y(1)), Align2::LEFT_TOP, &t1, f_hdr.clone(), dim2);
-        p.text(Pos2::new(x0 + w1, y(1)), Align2::LEFT_TOP, &t2, f_hdr.clone(), if net.vpn_on { ink } else { dim });
+        p.text(Pos2::new(x0 + w1, y(1)), Align2::LEFT_TOP, &t2, f_hdr.clone(), if vpn_on { ink } else { dim });
     } else {
         let dots = "· ".repeat(CARD_CH as usize / 2);
         p.text(Pos2::new(mid, y(1)), Align2::CENTER_TOP, dots.trim_end(), f_hdr.clone(), faint);
@@ -1302,7 +1307,7 @@ fn draw_card(
 
             // r8: [ аккаунт ] слева, [ впн ] справа
             btn(hits, left, 8, "аккаунт", DIM2, 0, Act::View(i, View::Acc));
-            btn(hits, right, 8, "впн", if net.vpn_on { GREEN } else { DIM2 }, 2, Act::View(i, View::Net));
+            btn(hits, right, 8, "впн", if vpn_on { GREEN } else { DIM2 }, 2, Act::View(i, View::Net));
         }
         View::Acc => {
             let start = if s.acc >= 3 { s.acc - 2 } else { 0 };
@@ -1361,31 +1366,31 @@ fn draw_card(
             // r2: режим — системный впн (только определяется) или свой сервер
             strip(2, left, right);
             p.text(Pos2::new(left, y(2) + xf.s(1.0)), Align2::LEFT_TOP, "режим", f_lbl.clone(), dim);
-            btn(hits, right, 2, if net.sys { "системный" } else { "сервер" }, ink, 2, Act::NetMode);
+            btn(hits, right, 2, if s.net_sys { "системный" } else { "сервер" }, ink, 2, Act::NetMode(i));
 
             // r3: системный — состояние определяется само; свой сервер — подключение вкл/выкл
-            if net.sys {
+            if s.net_sys {
                 line(3, "системный vpn", net.sys_name.unwrap_or("не найден"), if net.sys_name.is_some() { ink } else { dim2 });
             } else {
                 strip(3, left, right);
                 p.text(Pos2::new(left, y(3) + xf.s(1.0)), Align2::LEFT_TOP, "подключение", f_lbl.clone(), dim);
-                btn(hits, right, 3, if net.vpn { "вкл" } else { "выкл" }, if net.vpn { GREEN } else { DIM2 }, 2, Act::NetToggle);
+                btn(hits, right, 3, if s.vpn_on { "вкл" } else { "выкл" }, if s.vpn_on { GREEN } else { DIM2 }, 2, Act::NetToggle(i));
             }
 
             // r4: kill-switch
             strip(4, left, right);
             p.text(Pos2::new(left, y(4) + xf.s(1.0)), Align2::LEFT_TOP, "kill-switch", f_lbl.clone(), dim);
-            btn(hits, right, 4, if net.kill { "вкл" } else { "выкл" }, if net.kill { GREEN } else { DIM2 }, 2, Act::KillSwitch);
+            btn(hits, right, 4, if s.kill { "вкл" } else { "выкл" }, if s.kill { GREEN } else { DIM2 }, 2, Act::KillSwitch(i));
 
-            if net.sys {
+            if s.net_sys {
                 p.text(Pos2::new(mid, y(6)), Align2::CENTER_TOP, "определяется автоматически", f_sm.clone(), faint);
                 btn(hits, right, 8, "назад", DIM2, 2, Act::View(i, View::Main));
             } else {
-                let cur: String = net.servers.get(net.server).map(|x| x.chars().take(18).collect()).unwrap_or_default();
-                line(5, "сервер", &cur, if net.vpn { ink } else { dim2 });
+                let cur: String = net.servers.get(s.vpn_srv).map(|x| x.chars().take(18).collect()).unwrap_or_default();
+                line(5, "сервер", &cur, if s.vpn_on { ink } else { dim2 });
                 let editing = edit.filter(|e| e.i == i && e.kind == EditKind::Server);
                 let nrows = if editing.is_some() { 1 } else { 2 };
-                let start = if net.server >= 2 { net.server - 1 } else { 0 };
+                let start = if s.vpn_srv >= 2 { s.vpn_srv - 1 } else { 0 };
                 for k in 0..nrows {
                     let idx = start + k;
                     if idx >= net.servers.len() {
@@ -1393,12 +1398,12 @@ fn draw_card(
                     }
                     let row = 6 + k;
                     strip(row, left, right);
-                    let sel = idx == net.server;
+                    let sel = idx == s.vpn_srv;
                     let (rk, rc) = if sel { ("●", acc) } else { ("○", dim2) };
                     p.text(Pos2::new(left, y(row) + xf.s(1.0)), Align2::LEFT_TOP, rk, f_lbl.clone(), rc);
                     let nm: String = net.servers[idx].chars().take(20).collect();
                     p.text(Pos2::new(left + cell, y(row) + xf.s(1.0)), Align2::LEFT_TOP, nm, f_lbl.clone(), if sel { ink } else { dim2 });
-                    hits.push((Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)), Act::ServerSel(idx)));
+                    hits.push((Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)), Act::ServerSel(i, idx)));
                 }
                 if let Some(e) = editing {
                     strip(7, left, right);
@@ -1647,12 +1652,7 @@ impl eframe::App for Clover {
         let mut hits: Vec<(Rect, Act)> = Vec::new();
         let net = NetView {
             servers: &self.servers,
-            server: self.server,
-            vpn: self.vpn,
-            sys: self.net_sys,
             sys_name: self.sys_vpn.as_deref(),
-            kill: self.kill,
-            vpn_on: if self.net_sys { self.sys_vpn.is_some() } else { self.vpn },
         };
         for (i, meta) in data::PETALS.iter().enumerate() {
             let conf = self.del_confirm.and_then(|(ci, ca)| (ci == i).then_some(ca));
@@ -1686,7 +1686,7 @@ impl eframe::App for Clover {
         if self.cfg_open {
             let pw = cw12 * 34.0;
             let rh = row_h * 0.95;
-            let ph = rh * 11.2;
+            let ph = rh * 12.2;
             let pan = Rect::from_min_size(Pos2::new(cc.x - pw / 2.0, cc.y + row_h * 0.95), Vec2::new(pw, ph));
             solid.push(pan);
             p.rect_filled(pan, xf.s(7.0), bg(0.92));
@@ -1702,8 +1702,8 @@ impl eframe::App for Clover {
                 self.copied = None;
             }
             let cp = self.copied.map(|c| c.0);
-            let editing_cfg = self.edit.as_ref().filter(|e| matches!(e.kind, EditKind::Api | EditKind::ApiKey));
-            let rows: [(&str, String, Color32, Act); 8] = [
+            let editing_cfg = self.edit.as_ref().filter(|e| matches!(e.kind, EditKind::Api | EditKind::ApiKey | EditKind::Server));
+            let rows: [(&str, String, Color32, Act); 9] = [
                 ("always on top", if self.topmost { "[ on ]".into() } else { "[ off ]".into() }, if self.topmost { GREEN } else { DIM }, Act::TopMost),
                 ("размер окна", format!("{:.2}×", self.scale), DIM2, Act::ResetZoom),
                 ("фон · прозрачность", format!("{}%", (self.alpha * 100.0).round() as i32), DIM2, Act::Alpha),
@@ -1712,14 +1712,19 @@ impl eframe::App for Clover {
                 ("контур", CONTOUR_NAMES[(self.contour as usize).min(CONTOUR_NAMES.len() - 1)].to_string(), DIM2, Act::Contour),
                 ("api · адрес", if cp == Some(0) { "скопировано".into() } else if self.api.chars().count() > 20 { format!("{}…", self.api.chars().take(19).collect::<String>()) } else { self.api.clone() }, if cp == Some(0) { GREEN } else { DIM2 }, Act::CopyApi),
                 ("api · ключ", if cp == Some(1) { "скопировано".into() } else if self.api_key.is_empty() { "—".into() } else if self.api_key.chars().count() > 20 { format!("{}…", self.api_key.chars().take(19).collect::<String>()) } else { self.api_key.clone() }, if cp == Some(1) { GREEN } else { DIM2 }, Act::CopyKey),
+                ("добавить сервер", "[ + ]".to_string(), DIM2, Act::EditStart(0, EditKind::Server)),
             ];
             for (k, (label, val, col, act)) in rows.iter().enumerate() {
                 let y = pan.top() + rh * (0.95 + k as f32 * 0.95);
                 let rr = Rect::from_min_size(Pos2::new(xl, y), Vec2::new(xr - xl, rh * 0.95));
-                if let Some(ed) = editing_cfg
-                    && ((ed.kind == EditKind::Api) == (k == 6))
-                {
-                    let txt = format!("{}: {}_", if ed.kind == EditKind::Api { "адрес" } else { "ключ" }, ed.buf);
+                let edit_here = editing_cfg.and_then(|ed| match ed.kind {
+                    EditKind::Api if k == 6 => Some(("адрес", ed)),
+                    EditKind::ApiKey if k == 7 => Some(("ключ", ed)),
+                    EditKind::Server if k == 8 => Some(("сервер", ed)),
+                    _ => None,
+                });
+                if let Some((lbl, ed)) = edit_here {
+                    let txt = format!("{}: {}_", lbl, ed.buf);
                     p.text(Pos2::new(xl, y), Align2::LEFT_TOP, txt, f.clone(), Color32::from_rgb(0xe6, 0xec, 0xf6));
                     continue;
                 }
@@ -1742,7 +1747,7 @@ impl eframe::App for Clover {
                 }
                 phits.push((rr, *act));
             }
-            p.text(Pos2::new(xl, pan.top() + rh * (0.95 + 8.1 * 0.95)), Align2::LEFT_TOP, "enter — сохранить · esc — отмена", f_s.clone(), FAINT);
+            p.text(Pos2::new(xl, pan.top() + rh * (0.95 + 9.1 * 0.95)), Align2::LEFT_TOP, "enter — сохранить · esc — отмена", f_s.clone(), FAINT);
             let cr = Rect::from_min_size(Pos2::new(xl, pan.bottom() - rh * 1.1), Vec2::new(xr - xl, rh * 0.95));
             p.text(Pos2::new(pan.center().x, cr.top()), Align2::CENTER_TOP, "[ закрыть ]", f.clone(), DIM2);
             phits.push((cr, Act::Cfg));
@@ -1875,15 +1880,27 @@ impl eframe::App for Clover {
                             }
                         }
                     }
-                    Act::ServerSel(k) => {
-                        if k < self.servers.len() {
-                            self.server = k;
-                            self.net_sys = false;
+                    Act::ServerSel(i, k) => {
+                        if i < self.sites.len() && k < self.servers.len() {
+                            self.sites[i].vpn_srv = k;
+                            self.sites[i].net_sys = false;
                         }
                     }
-                    Act::NetMode => self.net_sys = !self.net_sys,
-                    Act::NetToggle => self.vpn = !self.vpn,
-                    Act::KillSwitch => self.kill = !self.kill,
+                    Act::NetMode(i) => {
+                        if i < self.sites.len() {
+                            self.sites[i].net_sys = !self.sites[i].net_sys;
+                        }
+                    }
+                    Act::NetToggle(i) => {
+                        if i < self.sites.len() {
+                            self.sites[i].vpn_on = !self.sites[i].vpn_on;
+                        }
+                    }
+                    Act::KillSwitch(i) => {
+                        if i < self.sites.len() {
+                            self.sites[i].kill = !self.sites[i].kill;
+                        }
+                    }
                     Act::Alpha => {
                         const P: [f32; 4] = [0.55, 0.65, 0.80, 0.95];
                         let cur = P.iter().position(|x| (*x - self.alpha).abs() < 0.01).unwrap_or(2);
@@ -2000,7 +2017,57 @@ impl eframe::App for Clover {
     }
 }
 
+/// Одно приложение: само поднимает движок и само заводит конфиг при первом запуске.
+fn ensure_engine() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::env::set_current_dir(dir);
+        }
+    }
+    let cfg = std::path::PathBuf::from("clover.toml");
+    if !cfg.exists() {
+        let key = random_hex(24);
+        let adm = random_hex(20);
+        let body = format!(
+            "# clover: локальный конфиг, создан автоматически при первом запуске.\n\
+             # порт и ключ свои на каждой машине; аккаунты переносятся этим же файлом.\n\
+             port = 8484\npassword = \"{key}\"\nadmin_password = \"{adm}\"\n"
+        );
+        let _ = std::fs::write(&cfg, body);
+    }
+    let port = read_clover_toml().map(|(p, _)| p).unwrap_or(8484);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else { return };
+        let _ = rt.block_on(clover::serve());
+    });
+}
+
+fn random_hex(n: usize) -> String {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678)
+        ^ ((std::process::id() as u64) << 32)
+        | 1;
+    let mut s = String::with_capacity(n * 2);
+    for _ in 0..n * 2 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push(char::from_digit((x % 16) as u32, 16).unwrap());
+    }
+    s
+}
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> eframe::Result<()> {
+    ensure_engine();
     // DX12 + DirectComposition: прозрачность окна и быстрый вывод (Vulkan на Windows даёт ~15 fps)
     unsafe {
         std::env::set_var("WGPU_BACKEND", "dx12");

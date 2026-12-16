@@ -83,3 +83,14 @@ pub struct Args {
     /// Alternative log directory
     pub log_dir: Option<PathBuf>,
 }
+
+/// Embedded HTTP server for the single-file window: same router and port as the `clover` binary,
+/// started inside the window process.
+pub async fn serve() -> Result<(), crate::error::ClewdrError> {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::sink).try_init();
+    let addr = CLEWDR_CONFIG.load().address();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let router = crate::router::RouterBuilder::new().with_default_setup().build();
+    axum::serve(listener, router).await?;
+    Ok(())
+}
