@@ -58,4 +58,8 @@ pub struct ConfigApi {
     /// dropped at load time.
     #[serde(default)]
     pub kill_switch: Vec<String>,
+    /// Providers a person turned off from the clover window. A leaf named here
+    /// answers every request with `leaf_disabled` while its accounts stay stored.
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }

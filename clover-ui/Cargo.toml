@@ -1,0 +1,16 @@
+[package]
+name = "clover-ui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+raw-window-handle = "0.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tray-icon = "0.28.0"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+winit = { version = "0.30", default-features = false }
+
+[build-dependencies]
+embed-resource = "2"

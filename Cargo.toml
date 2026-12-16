@@ -9,11 +9,13 @@ license = "AGPL-3.0"
 publish = false
 
 [workspace]
-members = [".", "anthropic-wire", "clewdr-frontend", "clewdr-types", "xtask"]
+members = [".", "anthropic-wire", "clewdr-frontend", "clewdr-types", "clover-ui", "xtask"]
 # xtask is a build tool, not part of the product: keeping it out of the default
 # set means a bare `cargo build` still builds only what ships. `--workspace`
 # still picks it up, so it is linted and formatted along with everything else.
-default-members = [".", "anthropic-wire", "clewdr-frontend", "clewdr-types"]
+# clover-ui (the clover window) ships next to the server binary, so it is a
+# default member.
+default-members = [".", "anthropic-wire", "clewdr-frontend", "clewdr-types", "clover-ui"]
 
 # Lint policy for every member. Deliberately has no `allow` entries: where a
 # pedantic lint genuinely does not apply, the exception goes at the site with a

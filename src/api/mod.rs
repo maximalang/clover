@@ -6,8 +6,12 @@ mod dispatch;
 mod config;
 mod error;
 mod misc;
+mod state;
 /// Account management shared by every leaf
-pub use accounts::{api_delete_account, api_get_accounts, api_post_account};
+pub use accounts::{
+    accounts_value, api_delete_account, api_get_accounts, api_patch_account, api_post_account,
+};
+pub use state::{api_get_state, api_leaf_enabled, api_leaf_kill};
 pub use claude_code::{api_claude_code, api_claude_code_count_tokens};
 /// Liveness plus per-leaf readiness, public and secret-free
 pub use health::api_health;

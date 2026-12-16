@@ -10,8 +10,13 @@
 //! handed back to the original extractor as if nothing had happened. That keeps
 //! the Claude path byte-identical to what it was, which matters: a mistyped
 //! header in a re-serialized body would break every existing client.
+//!
+//! Two things happen around every branch: a leaf switched off from the clover
+//! window is refused before any account is touched, and the answer is timed and
+//! metered on the way out (`services::stats`).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     Json,
@@ -22,6 +27,7 @@ use axum::{
 };
 
 use crate::{
+    config::CLEWDR_CONFIG,
     middleware::claude::ClaudeWebPreprocess,
     providers::{
         LLMProvider,
@@ -29,6 +35,7 @@ use crate::{
         grok::chat,
         leaf_for,
     },
+    services::stats,
     types::openai::{ChatCompletionRequest, ErrorResponse},
 };
 
@@ -55,23 +62,37 @@ pub async fn api_oai_chat(
     // Which leaf claims this model? The table lives in `providers`, so a new site
     // is a new module plus one entry there, not an edit here.
     let claimed = claimed_leaf(&bytes);
+    let leaf_name = claimed.unwrap_or("claude");
+    if CLEWDR_CONFIG.load().disabled_off(leaf_name) {
+        return leaf_disabled(leaf_name);
+    }
     if claimed == Some("gemini") {
-        return match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
+        let started = Instant::now();
+        let response = match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
             Ok(request) => crate::providers::gemini::chat::dispatch(request).await,
             Err(error) => bad_request(
                 "invalid_json",
                 format!("request body is not a chat completion: {error}"),
             ),
         };
+        return stats::track("gemini", started, response);
     }
     if claimed == Some("chatgpt") {
-        return match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
-            Ok(request) => crate::providers::chatgpt::chat::dispatch(request).await,
+        // Opt-in continuation: same contract as the grok leaf below.
+        let continue_from = parts
+            .headers
+            .get(crate::providers::chatgpt::chat::CONVERSATION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let started = Instant::now();
+        let response = match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
+            Ok(request) => crate::providers::chatgpt::chat::dispatch(request, continue_from).await,
             Err(error) => bad_request(
                 "invalid_json",
                 format!("request body is not a chat completion: {error}"),
             ),
         };
+        return stats::track("chatgpt", started, response);
     }
     if claimed == Some("grok") {
         // Opt-in continuation: a client that echoes the key from a previous
@@ -81,35 +102,38 @@ pub async fn api_oai_chat(
             .get(chat::CONVERSATION_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        return match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
+        let started = Instant::now();
+        let response = match serde_json::from_slice::<ChatCompletionRequest>(&bytes) {
             Ok(request) => chat::dispatch(request, continue_from).await,
             Err(error) => bad_request(
                 "invalid_json",
                 format!("request body is not a chat completion: {error}"),
             ),
         };
+        return stats::track("grok", started, response);
     }
 
     // Not ours: rebuild the request and let the Claude path do exactly what it
     // always did, including its own body limits and validation.
+    let started = Instant::now();
     let req = Request::from_parts(parts, Body::from(bytes));
     let preprocessed = ClaudeWebPreprocess::from_request(req, &provider).await;
     let ClaudeWebPreprocess(params, context) = match preprocessed {
         Ok(value) => value,
-        Err(error) => return error.into_response(),
+        Err(error) => return stats::track("claude", started, error.into_response()),
     };
     let invoked = provider
         .invoke(ClaudeInvocation::messages(params, context.clone()))
         .await;
     let ClaudeProviderResponse { context, response } = match invoked {
         Ok(value) => value,
-        Err(error) => return error.into_response(),
+        Err(error) => return stats::track("claude", started, error.into_response()),
     };
     // `to_oai` and `add_usage_info` look for this extension; without it they pass
     // the response through untouched, which is what an unwrapped response needs.
     let mut response = response;
     response.extensions_mut().insert(context);
-    response
+    stats::track("claude", started, response)
 }
 
 /// The leaf that claims the model named in this body.
@@ -128,6 +152,20 @@ fn bad_request(code: &str, message: String) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(ErrorResponse::new("invalid_request_error", Some(code), message)),
+    )
+        .into_response()
+}
+
+/// `503` for a leaf someone turned off in the clover window: accounts stay
+/// stored, the leaf simply answers nothing until it is switched back on.
+fn leaf_disabled(leaf: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse::new(
+            "invalid_request_error",
+            Some("leaf_disabled"),
+            format!("the {leaf} leaf is switched off in the clover window"),
+        )),
     )
         .into_response()
 }

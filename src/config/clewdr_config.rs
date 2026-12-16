@@ -248,6 +248,10 @@ pub struct ClewdrConfig {
     /// `claude` for the legacy path. Empty means the kill-switch is off.
     #[serde(default)]
     pub kill_switch: Vec<String>,
+    /// Leaves switched off from the clover window: their models answer
+    /// `leaf_disabled` while the accounts stay stored.
+    #[serde(default)]
+    pub disabled: Vec<String>,
     /// Requests allowed in flight per account. One by default: a browser tab does
     /// not run two prompts on one cookie at once.
     #[serde(default = "default_grok_max_inflight")]
@@ -312,6 +316,7 @@ impl Default for ClewdrConfig {
             gemini_accounts: Vec::new(),
             chatgpt_accounts: Vec::new(),
             kill_switch: Vec::new(),
+            disabled: Vec::new(),
             grok_max_inflight: default_grok_max_inflight(),
             grok_min_interval_secs: default_grok_min_interval_secs(),
             grok_timeout_secs: default_grok_timeout_secs(),
@@ -415,6 +420,7 @@ impl From<&ClewdrConfig> for clewdr_types::ConfigApi {
             claude_code_client_id: c.claude_code_client_id.clone(),
             custom_system: c.custom_system.clone(),
             kill_switch: c.kill_switch.clone(),
+            disabled: c.disabled.clone(),
         }
     }
 }
@@ -448,6 +454,7 @@ impl From<clewdr_types::ConfigApi> for ClewdrConfig {
             claude_code_client_id: c.claude_code_client_id,
             custom_system: c.custom_system,
             kill_switch: c.kill_switch,
+            disabled: c.disabled,
             // The UI payload has no grok fields, so a settings save must carry
             // the accounts over: the file it is about to rewrite is the only
             // copy of those cookies.
@@ -699,6 +706,20 @@ impl ClewdrConfig {
         }
         self.kill_switch = named;
 
+        let mut off: Vec<String> = Vec::new();
+        for raw in self.disabled.drain(..) {
+            let lower = raw.trim().to_ascii_lowercase();
+            let name = if lower == "gpt" { "chatgpt" } else { lower.as_str() };
+            if KILL_SWITCH_PROVIDERS.contains(&name) {
+                if !off.iter().any(|kept| kept == name) {
+                    off.push(name.to_string());
+                }
+            } else if !name.is_empty() {
+                warn!("Ignoring unknown disabled name: {raw}");
+            }
+        }
+        self.disabled = off;
+
         if self.password.trim().is_empty() {
             self.password = generate_password();
         }
@@ -719,6 +740,12 @@ impl ClewdrConfig {
                 .ok()
         });
         self
+    }
+
+    /// Was this leaf switched off from the clover window?
+    #[must_use]
+    pub fn disabled_off(&self, provider: &str) -> bool {
+        self.disabled.iter().any(|name| name == provider)
     }
 
     /// Is the kill-switch on for this provider?

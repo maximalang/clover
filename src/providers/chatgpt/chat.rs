@@ -19,6 +19,7 @@ use std::{
 
 use axum::{
     Json,
+    http::{HeaderValue, header},
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -78,9 +79,103 @@ fn gate_key(account: &ChatgptAccount) -> String {
     }
 }
 
+/// The response header that carries the key a client may echo on its next request
+/// to continue this conversation instead of replaying the transcript. Same contract
+/// as the grok leaf.
+pub const CONVERSATION_HEADER: header::HeaderName =
+    header::HeaderName::from_static("x-clover-conversation");
+
+/// How long a remembered conversation stays usable, and how many are kept.
+const CONVERSATION_TTL: std::time::Duration = std::time::Duration::from_mins(30);
+const CONVERSATION_CAP: usize = 512;
+
+/// A conversation the site keeps for us: its id, the assistant message a next turn
+/// hangs off, and the account that owns it — a conversation lives on one account.
+#[derive(Clone)]
+struct Continued {
+    conversation_id: String,
+    message_id: String,
+    account: String,
+    stored: std::time::Instant,
+}
+
+static CONVERSATIONS: LazyLock<Mutex<HashMap<String, Continued>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Stores the thread a response belongs to under the key the client was handed.
+fn remember_conversation(key: &str, answer: &Answer, account: &str) {
+    let (Some(conversation_id), Some(message_id)) = (&answer.conversation_id, &answer.message_id)
+    else {
+        return;
+    };
+    let mut table = CONVERSATIONS.lock().expect("conversations lock");
+    let now = std::time::Instant::now();
+    table.retain(|_, entry| now.duration_since(entry.stored) < CONVERSATION_TTL);
+    if table.len() >= CONVERSATION_CAP
+        && let Some(oldest) = table
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored)
+            .map(|(key, _)| key.clone())
+    {
+        table.remove(&oldest);
+    }
+    table.insert(
+        key.to_string(),
+        Continued {
+            conversation_id: conversation_id.clone(),
+            message_id: message_id.clone(),
+            account: account.to_string(),
+            stored: now,
+        },
+    );
+}
+
+/// The thread a key names, while it is fresh.
+fn recall_conversation(key: &str) -> Option<Continued> {
+    let table = CONVERSATIONS.lock().expect("conversations lock");
+    table
+        .get(key)
+        .filter(|entry| entry.stored.elapsed() < CONVERSATION_TTL)
+        .cloned()
+}
+
+/// A turn that resumes a thread: which account, which conversation, which parent.
+struct Resume {
+    account: ChatgptAccount,
+    conversation_id: String,
+    message_id: String,
+}
+
+/// The thread a client asked to continue, while the account that owns it is still
+/// eligible for this request.
+fn resume_for(eligible: &[ChatgptAccount], continue_from: Option<&str>) -> Option<Resume> {
+    let stored = recall_conversation(continue_from?)?;
+    let account = eligible.iter().find(|account| gate_key(account) == stored.account)?;
+    Some(Resume {
+        account: account.clone(),
+        conversation_id: stored.conversation_id,
+        message_id: stored.message_id,
+    })
+}
+
+/// The thread a finished answer has just opened, for a retry to stay in.
+fn resume_of(eligible: &[ChatgptAccount], served_by: &str, answer: &Answer) -> Option<Resume> {
+    let (Some(conversation_id), Some(message_id)) =
+        (&answer.conversation_id, &answer.message_id)
+    else {
+        return None;
+    };
+    let account = eligible.iter().find(|account| gate_key(account) == served_by)?;
+    Some(Resume {
+        account: account.clone(),
+        conversation_id: conversation_id.clone(),
+        message_id: message_id.clone(),
+    })
+}
+
 /// Axum-facing entry: resolves, calls, and turns any failure into an OpenAI error.
-pub async fn dispatch(request: ChatCompletionRequest) -> Response {
-    match serve(request).await {
+pub async fn dispatch(request: ChatCompletionRequest, continue_from: Option<String>) -> Response {
+    match serve(request, continue_from).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -96,7 +191,10 @@ fn accounts() -> Vec<ChatgptAccount> {
     CLEWDR_CONFIG.load().chatgpt_accounts.clone()
 }
 
-async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError> {
+async fn serve(
+    request: ChatCompletionRequest,
+    continue_from: Option<String>,
+) -> Result<Response, ChatgptError> {
     let model: &'static ChatgptModel = models::resolve(&request.model).ok_or_else(|| {
         ChatgptError::BadRequest {
             detail: format!(
@@ -151,11 +249,18 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError>
         });
     }
 
+    // Opt-in continuation, the same contract as the grok leaf: echo the key from
+    // `x-clover-conversation` and send only the new turn; the site keeps the
+    // transcript. A conversation lives on the account that made it, so it continues
+    // there or not at all.
+    let mut resume = resume_for(&eligible, continue_from.as_deref());
+
     // Tools are described in the prompt because the site has no `tools` field.
     // The first-person bridge is refused by this model; it will write a request for
     // an executor, which is the same information on the wire (`inject_requests`).
     let mut prompt = config.inject_requests(&render_messages(&request.messages));
-    let mut answer = ask_with_fallback(&eligible, model, &prompt).await?;
+    let (mut answer, mut served_by) =
+        ask_with_fallback(&eligible, model, &prompt, resume.as_ref()).await?;
     let mut parsed = config.parse(&answer.text);
 
     // A forced call that did not come is worth another turn: `tool_choice: required`
@@ -166,7 +271,12 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError>
     while parsed.calls.is_empty() && config.forces_a_call() && tries < 2 {
         tries += 1;
         prompt = config.insist(&prompt);
-        answer = ask_with_fallback(&eligible, model, &prompt).await?;
+        // An insisted retry stays in the thread the last attempt opened: the parent
+        // is the message that attempt produced.
+        resume = resume_of(&eligible, &served_by, &answer);
+        let (next, by) = ask_with_fallback(&eligible, model, &prompt, resume.as_ref()).await?;
+        answer = next;
+        served_by = by;
         parsed = config.parse(&answer.text);
     }
     let text = parsed.text;
@@ -198,10 +308,20 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, ChatgptError>
         }),
     };
 
-    if request.stream.unwrap_or(false) {
-        return Ok(streamed(&body));
+    // Remember the thread under the id this response hands out: a client that
+    // echoes it as `x-clover-conversation` continues the conversation on the site.
+    remember_conversation(&body.id, &answer, &served_by);
+
+    let key = body.id.clone();
+    let mut response = if request.stream.unwrap_or(false) {
+        streamed(&body)
+    } else {
+        Json(body).into_response()
+    };
+    if let Ok(value) = HeaderValue::from_str(&key) {
+        response.headers_mut().insert(CONVERSATION_HEADER, value);
     }
-    Ok(Json(body).into_response())
+    Ok(response)
 }
 
 /// Unix seconds, for the `created` field.
@@ -249,15 +369,27 @@ async fn ask_with_fallback(
     eligible: &[ChatgptAccount],
     model: &ChatgptModel,
     prompt: &str,
-) -> Result<Answer, ChatgptError> {
+    resume: Option<&Resume>,
+) -> Result<(Answer, String), ChatgptError> {
+    // A continued turn runs on the account that owns the conversation: another
+    // account has never heard of it and would answer the new text alone.
+    if let Some(resume) = resume {
+        let key = gate_key(&resume.account);
+        let gate = gate_of(&key);
+        let _turn = gate.lock().await;
+        let answer = Session::of(&resume.account)
+            .ask(model, prompt, Some((&resume.conversation_id, &resume.message_id)))
+            .await?;
+        return Ok((answer, key));
+    }
     let start = pick_account(eligible.len());
     let mut last_error: Option<ChatgptError> = None;
     for offset in 0..eligible.len() {
         let account = &eligible[(start + offset) % eligible.len()];
         let gate = gate_of(&gate_key(account));
         let _turn = gate.lock().await;
-        match Session::of(account).ask(model, prompt).await {
-            Ok(result) => return Ok(result),
+        match Session::of(account).ask(model, prompt, None).await {
+            Ok(result) => return Ok((result, gate_key(account))),
             Err(error) if worth_another_account(&error) => last_error = Some(error),
             Err(error) => return Err(error),
         }

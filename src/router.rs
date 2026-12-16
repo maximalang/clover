@@ -11,8 +11,9 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer};
 use crate::{
     api::{
         api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web, api_delete_account,
-        api_delete_cookie, api_get_accounts, api_get_config, api_get_cookies, api_get_models,
-        api_health, api_oai_chat, api_post_account, api_post_config, api_post_cookie, api_version,
+        api_delete_cookie, api_get_accounts, api_get_config, api_get_cookies, api_get_models, api_patch_account,
+        api_get_state, api_health, api_leaf_enabled, api_leaf_kill, api_oai_chat, api_post_account,
+        api_post_config, api_post_cookie, api_version,
     },
     middleware::{
         RequireAdminAuth, RequireBearerAuth, RequireFlexibleAuth,
@@ -108,11 +109,17 @@ impl RouterBuilder {
                 "/accounts",
                 get(api_get_accounts).post(api_post_account),
             )
-            .route("/accounts/{provider}/{id}", delete(api_delete_account))
+            .route(
+                "/accounts/{provider}/{id}",
+                delete(api_delete_account).patch(api_patch_account),
+            )
             .with_state(self.cookie_pool.clone());
         let admin_router = Router::new()
             .route("/auth", get(api_auth))
             .route("/config", get(api_get_config).post(api_post_config))
+            .route("/state", get(api_get_state))
+            .route("/leaves/{provider}/enabled", post(api_leaf_enabled))
+            .route("/leaves/{provider}/kill", post(api_leaf_kill))
             .with_state(self.cookie_pool.clone());
         let router = Router::new()
             .nest(

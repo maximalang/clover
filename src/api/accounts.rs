@@ -12,6 +12,7 @@
 //! * `GET /api/accounts` — every account of every leaf, with the cookie redacted.
 //! * `POST /api/accounts` — add (or replace) one account.
 //! * `DELETE /api/accounts/{provider}/{id}` — remove one.
+//! * `PATCH /api/accounts/{provider}/{id}` — change one in place (egress proxy).
 //!
 //! Secrets never travel back out: the identifier is a redacted form, and the same
 //! redaction is what the logs use. Adding an account writes the config file and
@@ -51,6 +52,9 @@ pub struct AccountView {
     pub tier: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Egress proxy this account leaves through; absent when it goes direct.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress: Option<String>,
 }
 
 /// Request body for adding an account.
@@ -93,13 +97,12 @@ pub struct AddAccount {
     pub device_id: Option<String>,
 }
 
-/// Lists every account of both leaves.
+/// Every account of every leaf, in the shape the accounts API returns.
 ///
-/// # Errors
-/// [`ApiError::internal`] if the pool cannot be inspected.
-pub async fn api_get_accounts(
-    State(pool): State<CookiePool>,
-) -> Result<Json<Value>, ApiError> {
+/// Shared by `GET /api/accounts` and `GET /api/state`, so the two can never
+/// disagree about what an account looks like.
+#[must_use]
+pub fn accounts_value(pool: &CookiePool) -> Value {
     let snapshot = pool.snapshot();
 
     let mut claude = Vec::new();
@@ -125,6 +128,7 @@ pub async fn api_get_accounts(
             status: "configured".to_string(),
             tier: Some(account.tier.as_str()),
             profile: account.pinned_profile().map(str::to_string),
+            egress: account.egress.clone(),
         })
         .collect();
     let gemini: Vec<AccountView> = config
@@ -139,6 +143,7 @@ pub async fn api_get_accounts(
             status: if account.advanced { "advanced" } else { "free" }.to_string(),
             tier: None,
             profile: None,
+            egress: account.egress.clone(),
         })
         .collect();
     let chatgpt: Vec<AccountView> = config
@@ -153,16 +158,27 @@ pub async fn api_get_accounts(
             status: if account.advanced { "advanced" } else { "free" }.to_string(),
             tier: None,
             profile: None,
+            egress: account.egress.clone(),
         })
         .collect();
     drop(config);
 
-    Ok(Json(json!({
+    json!({
         "claude": claude,
         "grok": grok,
         "gemini": gemini,
         "chatgpt": chatgpt,
-    })))
+    })
+}
+
+/// Lists every account of both leaves.
+///
+/// # Errors
+/// [`ApiError::internal`] if the pool cannot be inspected.
+pub async fn api_get_accounts(
+    State(pool): State<CookiePool>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(accounts_value(&pool)))
 }
 
 /// Adds or replaces one account and persists the configuration.
@@ -184,6 +200,117 @@ pub async fn api_post_account(
             "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
         ))),
     }
+}
+
+/// Request body for changing one account in place.
+#[derive(Debug, Deserialize)]
+pub struct PatchAccount {
+    /// Proxy URL this account leaves through; `null` or an empty string clears it.
+    #[serde(default)]
+    pub egress: Option<String>,
+}
+
+/// Accounts that carry their own egress proxy.
+trait CarriesEgress {
+    fn account_name(&self) -> String;
+    fn egress_slot(&mut self) -> &mut Option<String>;
+}
+
+impl CarriesEgress for crate::providers::chatgpt::config::ChatgptAccount {
+    fn account_name(&self) -> String {
+        self.display_name().to_string()
+    }
+    fn egress_slot(&mut self) -> &mut Option<String> {
+        &mut self.egress
+    }
+}
+
+impl CarriesEgress for crate::providers::gemini::config::GeminiAccount {
+    fn account_name(&self) -> String {
+        self.display_name().to_string()
+    }
+    fn egress_slot(&mut self) -> &mut Option<String> {
+        &mut self.egress
+    }
+}
+
+impl CarriesEgress for GrokAccount {
+    fn account_name(&self) -> String {
+        self.display_name().to_string()
+    }
+    fn egress_slot(&mut self) -> &mut Option<String> {
+        &mut self.egress
+    }
+}
+
+fn set_egress<A: CarriesEgress>(accounts: &mut [A], id: &str, egress: &Option<String>) -> bool {
+    match accounts.iter_mut().find(|account| account.account_name() == id) {
+        Some(account) => {
+            *account.egress_slot() = egress.clone();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Changes one account in place without resending its cookie.
+///
+/// Today that is the egress proxy only: a person can attach, swap or drop a proxy
+/// for an existing account without pasting the cookie again. A `null` or empty
+/// `egress` clears it and the account goes out through the host's own network.
+///
+/// # Errors
+/// [`ApiError::bad_request`] when the provider or account name is unknown,
+/// [`ApiError::internal`] when the configuration cannot be saved.
+pub async fn api_patch_account(
+    State(pool): State<CookiePool>,
+    Path((provider, id)): Path<(String, String)>,
+    Json(body): Json<PatchAccount>,
+) -> Result<Json<Value>, ApiError> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let egress = body
+        .egress
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    let config = CLEWDR_CONFIG.load();
+    let mut next: crate::config::ClewdrConfig = (**config).clone();
+    drop(config);
+
+    let patched = match provider.as_str() {
+        "chatgpt" => set_egress(&mut next.chatgpt_accounts, &id, &egress),
+        "gemini" => set_egress(&mut next.gemini_accounts, &id, &egress),
+        "grok" => set_egress(&mut next.grok_accounts, &id, &egress),
+        "claude" => {
+            return Err(ApiError::bad_request(
+                "claude accounts have no per-account egress; use the global proxy setting"
+                    .to_string(),
+            ));
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
+            )));
+        }
+    };
+    if !patched {
+        return Err(ApiError::bad_request(format!(
+            "no {provider} account named `{id}`"
+        )));
+    }
+    let next = next.validate();
+    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    persist(&pool).await?;
+    info!(
+        "account patched: {provider} ({id}) egress_set={}",
+        egress.is_some()
+    );
+    Ok(Json(json!({
+        "provider": provider,
+        "id": id,
+        "egress": egress,
+    })))
 }
 
 /// Removes one account by its identifier.
@@ -215,6 +342,7 @@ fn view_of_claude(cookie: &CookieStatus, status: &str) -> AccountView {
         status: status.to_string(),
         tier: None,
         profile: None,
+        egress: None,
     }
 }
 
@@ -305,6 +433,7 @@ async fn add_grok(
                 status: "configured".to_string(),
                 tier: Some(candidate.tier.as_str()),
                 profile: candidate.pinned_profile().map(str::to_string),
+                egress: candidate.egress.clone(),
             }
         })),
     ))
@@ -428,6 +557,7 @@ async fn add_gemini(
                 status: if candidate.advanced { "advanced" } else { "free" }.to_string(),
                 tier: None,
                 profile: None,
+                egress: candidate.egress.clone(),
             }
         })),
     ))
@@ -526,6 +656,7 @@ async fn add_chatgpt(
                 status: if candidate.advanced { "advanced" } else { "free" }.to_string(),
                 tier: None,
                 profile: None,
+                egress: candidate.egress.clone(),
             },
             "email": probe.email,
         })),

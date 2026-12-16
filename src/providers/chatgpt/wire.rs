@@ -228,14 +228,19 @@ impl Session {
     ///
     /// # Errors
     /// See [`ChatgptError`]; a refused challenge is [`ChatgptError::Challenge`].
-    pub async fn ask(&self, model: &ChatgptModel, prompt: &str) -> Result<Answer, ChatgptError> {
-        match self.ask_once(model, prompt).await {
+    pub async fn ask(
+        &self,
+        model: &ChatgptModel,
+        prompt: &str,
+        parent: Option<(&str, &str)>,
+    ) -> Result<Answer, ChatgptError> {
+        match self.ask_once(model, prompt, parent).await {
             // A token minted seconds ago can still be refused before its TTL runs out.
             // Dropping it and repeating the handshake is the whole recovery; only the
             // second refusal means the cookie itself is dead.
             Err(ChatgptError::SessionRefused { detail }) => {
                 forget_token(&self.label);
-                match self.ask_once(model, prompt).await {
+                match self.ask_once(model, prompt, parent).await {
                     Err(ChatgptError::SessionRefused { detail: again }) => {
                         Err(ChatgptError::Unauthorized {
                             detail: format!("{detail}; a second attempt was refused too: {again}"),
@@ -249,7 +254,12 @@ impl Session {
     }
 
     /// One attempt: mint or reuse the token, run the handshake and the turn.
-    async fn ask_once(&self, model: &ChatgptModel, prompt: &str) -> Result<Answer, ChatgptError> {
+    async fn ask_once(
+        &self,
+        model: &ChatgptModel,
+        prompt: &str,
+        parent: Option<(&str, &str)>,
+    ) -> Result<Answer, ChatgptError> {
         self.validate()?;
         let client = client_for(self.egress.as_deref())?;
         let token = self.access_token(&client).await?;
@@ -297,7 +307,7 @@ impl Session {
             request = request.header(name.as_str(), value.as_str());
         }
         let response = request
-            .json(&turn_body(model, prompt))
+            .json(&turn_body(model, prompt, parent))
             .send()
             .await
             .map_err(|error| transport(&error))?;
@@ -449,11 +459,18 @@ struct Requirements {
 pub struct Answer {
     /// What the assistant said.
     pub text: String,
+    /// The site conversation the stream named: the handle a next turn resumes.
+    pub conversation_id: Option<String>,
+    /// Id of the assistant's text message — the parent a following turn quotes.
+    pub message_id: Option<String>,
 }
 
 /// The turn body the site's own page sends, trimmed to what a text turn needs.
-fn turn_body(model: &ChatgptModel, prompt: &str) -> Value {
-    json!({
+///
+/// `parent` is `(conversation_id, parent_message_id)` when the turn resumes a
+/// conversation the site already keeps; a fresh chat leaves both to the site.
+fn turn_body(model: &ChatgptModel, prompt: &str, parent: Option<(&str, &str)>) -> Value {
+    let mut body = json!({
         "action": "next",
         "messages": [{
             "id": uuid::Uuid::new_v4().to_string(),
@@ -480,7 +497,12 @@ fn turn_body(model: &ChatgptModel, prompt: &str) -> Value {
             "screen_width": 1920,
         },
         "paragen_cot_summary_display_override": "allow",
-    })
+    });
+    if let Some((conversation_id, parent_message_id)) = parent {
+        body["conversation_id"] = json!(conversation_id);
+        body["parent_message_id"] = json!(parent_message_id);
+    }
+    body
 }
 
 /// Read an SSE body to its end and return the assistant's text.
@@ -524,6 +546,10 @@ fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
 
     let mut text = String::new();
     let mut seen = false;
+    // Where the site says this turn lives: the conversation id and the id of the
+    // assistant's text message a following turn quotes as its parent.
+    let mut conversation_id: Option<String> = None;
+    let mut message_id: Option<String> = None;
 
     for line in body.lines() {
         let Some(payload) = line.strip_prefix("data: ") else { continue };
@@ -545,9 +571,25 @@ fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
             });
         }
 
+        if conversation_id.is_none() {
+            conversation_id = frame
+                .get("conversation_id")
+                .or_else(|| frame.pointer("/v/conversation_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+
         // Form 1: a message snapshot.
         if let Some(message) = frame.pointer("/v/message") {
-            if message.pointer("/author/role").and_then(Value::as_str) == Some("assistant")
+            let assistant = message.pointer("/author/role").and_then(Value::as_str) == Some("assistant");
+            // Only the assistant's text message is a parent a next turn can hang
+            // off: the system and editable-context snapshots carry ids of their own.
+            if assistant
+                && message.pointer("/content/content_type").and_then(Value::as_str) == Some("text")
+            {
+                message_id = message.get("id").and_then(Value::as_str).map(str::to_string);
+            }
+            if assistant
                 && let Some(part) = message.pointer("/content/parts/0").and_then(Value::as_str)
                 && !part.is_empty()
             {
@@ -588,7 +630,7 @@ fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
             detail: "the stream carried no assistant text".to_string(),
         });
     }
-    Ok(Answer { text })
+    Ok(Answer { text, conversation_id, message_id })
 }
 
 /// Map a transport failure.
@@ -724,10 +766,39 @@ mod tests {
     #[test]
     fn the_turn_body_carries_the_site_slug_and_the_prompt() {
         let model = crate::providers::chatgpt::models::resolve("gpt-5.6-terra").expect("model");
-        let body = turn_body(model, "привет");
+        let body = turn_body(model, "привет", None);
         assert_eq!(body["action"], "next");
         assert_eq!(body["model"], "gpt-5.6-terra-wm");
         assert_eq!(body["messages"][0]["content"]["parts"][0], "привет");
         assert_eq!(body["conversation_mode"]["kind"], "primary_assistant");
+        assert!(body.get("conversation_id").is_none(), "a fresh chat names no conversation");
+    }
+
+    #[test]
+    fn a_resumed_turn_names_the_conversation_and_its_parent() {
+        let model = crate::providers::chatgpt::models::resolve("gpt-5.6-terra").expect("model");
+        let body = turn_body(model, "ещё", Some(("c-1", "m-answer")));
+        assert_eq!(body["conversation_id"], "c-1");
+        assert_eq!(body["parent_message_id"], "m-answer");
+        assert_eq!(body["messages"][0]["content"]["parts"][0], "ещё");
+    }
+
+    #[test]
+    fn the_stream_names_the_conversation_and_the_parent_of_the_next_turn() {
+        // Frames shaped like the live stream of 2026-12-16.
+        let body = concat!(
+            "data: {\"type\":\"resume_conversation_token\",\"conversation_id\":\"c-1\"}\n\n",
+            "data: {\"v\":{\"message\":{\"id\":\"m-user\",\"author\":{\"role\":\"user\"},\"content\":{\"content_type\":\"text\",\"parts\":[\"вопрос\"]}},\"conversation_id\":\"c-1\"}}\n\n",
+            "data: {\"v\":{\"message\":{\"id\":\"m-ctx\",\"author\":{\"role\":\"assistant\"},\"content\":{\"content_type\":\"model_editable_context\"}},\"conversation_id\":\"c-1\"}}\n\n",
+            "data: {\"v\":{\"message\":{\"id\":\"m-answer\",\"author\":{\"role\":\"assistant\"},\"content\":{\"content_type\":\"text\",\"parts\":[\"ответ\"]}},\"conversation_id\":\"c-1\"}}\n\n"
+        );
+        let answer = parse_stream(body).expect("answer");
+        assert_eq!(answer.text, "ответ");
+        assert_eq!(answer.conversation_id.as_deref(), Some("c-1"));
+        assert_eq!(
+            answer.message_id.as_deref(),
+            Some("m-answer"),
+            "the text message, not the context snapshot"
+        );
     }
 }
