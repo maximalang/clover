@@ -34,6 +34,13 @@ pub enum GeminiError {
         /// What was asked for.
         model: String,
     },
+    /// The site refuses this network: the model is not offered where this host appears
+    /// to be. Nothing about the account is wrong, so a new cookie or a retry cannot fix
+    /// it, and the message says so instead of sending somebody to paste cookies again.
+    RegionBlocked {
+        /// The site's own words.
+        detail: String,
+    },
     /// The account is being throttled by the site.
     RateLimited {
         /// What the site said.
@@ -56,6 +63,7 @@ impl GeminiError {
             }
             Self::Auth { .. } => StatusCode::UNAUTHORIZED,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::RegionBlocked { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream { .. } => StatusCode::BAD_GATEWAY,
         }
     }
@@ -69,7 +77,7 @@ impl GeminiError {
             }
             Self::Auth { .. } => "authentication_error",
             Self::RateLimited { .. } => "rate_limit_error",
-            Self::Upstream { .. } => "upstream_error",
+            Self::RegionBlocked { .. } | Self::Upstream { .. } => "upstream_error",
         }
     }
 
@@ -81,6 +89,7 @@ impl GeminiError {
             Self::BadRequest { .. } => "invalid_request",
             Self::Auth { .. } => "account_auth",
             Self::PlanRequired { .. } => "plan_required",
+            Self::RegionBlocked { .. } => "region_blocked",
             Self::RateLimited { .. } => "rate_limited",
             Self::Upstream { .. } => "upstream_error",
         }
@@ -99,6 +108,7 @@ impl std::fmt::Display for GeminiError {
                 f,
                 "{model} needs a paid Google plan; the configured accounts are free"
             ),
+            Self::RegionBlocked { detail } => write!(f, "{detail}"),
             Self::RateLimited { detail } => write!(f, "{detail}"),
             Self::Upstream { detail } => write!(f, "gemini upstream: {detail}"),
         }
@@ -151,5 +161,13 @@ mod tests {
         let text = GeminiError::Auth { account: "g1".into() }.to_string();
         assert!(text.contains("g1"), "{text}");
         assert!(!text.contains("PSID="), "{text}");
+    }
+
+    #[test]
+    fn a_region_block_is_not_reported_as_a_dead_cookie() {
+        let error = GeminiError::RegionBlocked { detail: "1060".to_string() };
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code_name(), "region_blocked");
+        assert!(!error.to_string().contains("signed out"), "{}", error);
     }
 }

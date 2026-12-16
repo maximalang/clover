@@ -213,6 +213,15 @@ impl Session {
         }
     }
 
+    /// Drops the cached `bl`/`at` for a label.
+    ///
+    /// Called when an account's cookies are replaced: the previous `at` belongs to a
+    /// session that no longer exists, and with it every turn answers 401 until the
+    /// cache expires on its own.
+    pub fn forget_params(label: &str) {
+        PARAMS.write().expect("params lock").remove(label);
+    }
+
     /// Sends one prompt and returns the finished answer.
     ///
     /// # Errors
@@ -235,8 +244,10 @@ impl Session {
             }
             let code = status.as_u16();
             let body = response.text().await.unwrap_or_default();
-            // 400/405 mean "your build label is old", not "your request is wrong".
-            if attempt == 0 && (code == 400 || code == 405) {
+            // 400/405 mean "your build label is old", not "your request is wrong" — and a
+            // 401/403 is what a *stale* `at` looks like after the account's cookies were
+            // refreshed, so it is worth one fresh scrape before calling the cookie dead.
+            if attempt == 0 && (code == 400 || code == 405 || code == 401 || code == 403) {
                 params = self.params(&client, true).await?;
                 continue;
             }
@@ -343,6 +354,17 @@ fn build_body(prompt: &str, model: &GeminiModel, uuid: &str, at: &str) -> String
 /// Reads the answer out of the length-prefixed frame stream.
 fn parse_answer(raw: &str) -> Result<String, GeminiError> {
     if let Some(code) = bard_error(raw) {
+        // 1060 is the site's "Gemini isn't available in your region yet": the account
+        // is fine and the cookie is fine, the *egress* is not, so the answer names the
+        // only thing that can fix it.
+        if code == "1060" {
+            return Err(GeminiError::RegionBlocked {
+                detail: "gemini answers 1060: \"Gemini isn't available in your region yet\" — \
+                         the site refuses this host's network, so the leaf needs a different \
+                         egress (an account cookie cannot fix it)"
+                    .to_string(),
+            });
+        }
         return Err(GeminiError::Upstream {
             detail: format!("gemini refused the turn with error {code}"),
         });
@@ -437,7 +459,10 @@ fn at_pattern() -> &'static Regex {
 
 fn bard_error_pattern() -> &'static Regex {
     static RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"BardErrorInfo\s*\[(\d+)\]").expect("error pattern"));
+        LazyLock::new(||        // The live body spells it `"…BardErrorInfo",[1060,null,"…"]` — the type name is a
+        // JSON string followed by the payload, so a pattern that expects `[` right after
+        // the name finds nothing and a refused turn looks like an empty answer.
+        Regex::new(r#"BardErrorInfo"?\s*,\s*\[(\d+)"#).expect("error pattern"));
     &RE
 }
 
@@ -566,7 +591,10 @@ mod tests {
 
     #[test]
     fn a_refusal_is_reported_as_a_refusal_not_as_empty_text() {
-        let raw = ")]}\x27\n\nBardErrorInfo [1097]\n";
+        // The body spells the type name as a JSON string, then the payload; the fixture
+        // is the live shape, because the older invented `BardErrorInfo [1097]` never
+        // appears and made a real refusal look like an empty answer.
+        let raw = r#")]}'\n\n[["wrb.fr",null,null,null,null,[9,null,[["type.googleapis.com/x.BardErrorInfo",[1097,null,"refused"]]]]]]"#;
         let error = parse_answer(raw).expect_err("must fail");
         assert!(error.to_string().contains("1097"), "{error}");
     }
@@ -592,5 +620,23 @@ mod tests {
             model_ticket_header("95a4c0abcba24364", 4),
             "[1,null,null,null,\"95a4c0abcba24364\",null,null,0,[4]]"
         );
+    }
+
+    #[test]
+    fn a_region_refusal_is_read_from_the_real_body_shape() {
+        // Recorded from a live turn on 2026-12-15, trimmed to the error frame.
+        let raw = r#")]}'\n\n178\n[["wrb.fr",null,null,null,null,[9,null,[["type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",[1060,null,"Gemini isn't available in your region yet. (1060)"]]]]]]"#;
+        let error = parse_answer(raw).expect_err("must refuse");
+        assert_eq!(error.code_name(), "region_blocked", "{error}");
+        assert!(error.to_string().contains("1060"), "{error}");
+        assert!(!error.to_string().contains("signed out"), "{error}");
+    }
+
+    #[test]
+    fn a_different_site_code_is_still_an_upstream_error() {
+        let raw = r#"[["wrb.fr",null,null,null,null,[9,null,[["type.googleapis.com/x.BardErrorInfo",[1052,null,"nope"]]]]]]"#;
+        let error = parse_answer(raw).expect_err("must refuse");
+        assert_eq!(error.code_name(), "upstream_error", "{error}");
+        assert!(error.to_string().contains("1052"), "{error}");
     }
 }

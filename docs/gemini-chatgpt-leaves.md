@@ -1,5 +1,14 @@
 # Gemini and ChatGPT leaves: reuse, not rewrite
 
+Measured 2026-12-16: with fresh cookies the leaf passes authentication and the site
+answers `1060 "Gemini isn't available in your region yet"` for this host's network
+(exit 65.109.212.154, Hetzner FI). The site's own UI in the fleet browser lands on the
+marketing page instead of `/app` from that same address, so the refusal is the egress,
+not the cookie — and the leaf now says exactly that (`region_blocked`, 503) instead of
+"is signed out". `clover-live/refresh-gemini.py` pushes the browser's current cookies
+into the engine, because `__Secure-1PSIDTS` rotates on its own and a stale one answers
+401 within minutes.
+
 Status: both leaves written and wired. Gemini is held back only by egress (see the
 Gemini section); ChatGPT serves live turns, streaming and tool calls on a free
 account. Claude account remains blocked on Anthropic's

@@ -412,6 +412,9 @@ async fn add_gemini(
     next.gemini_accounts = accounts;
     let next = next.validate();
     CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    // The cached `bl`/`at` belongs to the session that just went away; keeping it would
+    // answer 401 on every turn until the cache expires on its own.
+    crate::providers::gemini::web::Session::forget_params(&label);
     persist(pool).await?;
     info!("account added: gemini ({label}) advanced={}", candidate.advanced);
 
