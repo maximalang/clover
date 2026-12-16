@@ -208,12 +208,25 @@ pub struct PatchAccount {
     /// Proxy URL this account leaves through; `null` or an empty string clears it.
     #[serde(default)]
     pub egress: Option<String>,
+    /// New human name for the account; it is how the account is addressed later,
+    /// so a rename changes its `id`. Absent leaves the name alone.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
-/// Accounts that carry their own egress proxy.
+fn rename<T: CarriesEgress>(accounts: &mut [T], id: &str, label: &str) -> bool {
+    let Some(account) = accounts.iter_mut().find(|a| a.account_name() == id) else {
+        return false;
+    };
+    *account.label_slot() = Some(label.to_string());
+    true
+}
+
+/// Accounts that carry their own egress proxy and a human name.
 trait CarriesEgress {
     fn account_name(&self) -> String;
     fn egress_slot(&mut self) -> &mut Option<String>;
+    fn label_slot(&mut self) -> &mut Option<String>;
 }
 
 impl CarriesEgress for crate::providers::chatgpt::config::ChatgptAccount {
@@ -222,6 +235,9 @@ impl CarriesEgress for crate::providers::chatgpt::config::ChatgptAccount {
     }
     fn egress_slot(&mut self) -> &mut Option<String> {
         &mut self.egress
+    }
+    fn label_slot(&mut self) -> &mut Option<String> {
+        &mut self.label
     }
 }
 
@@ -232,6 +248,9 @@ impl CarriesEgress for crate::providers::gemini::config::GeminiAccount {
     fn egress_slot(&mut self) -> &mut Option<String> {
         &mut self.egress
     }
+    fn label_slot(&mut self) -> &mut Option<String> {
+        &mut self.label
+    }
 }
 
 impl CarriesEgress for GrokAccount {
@@ -240,6 +259,9 @@ impl CarriesEgress for GrokAccount {
     }
     fn egress_slot(&mut self) -> &mut Option<String> {
         &mut self.egress
+    }
+    fn label_slot(&mut self) -> &mut Option<String> {
+        &mut self.label
     }
 }
 
@@ -268,33 +290,55 @@ pub async fn api_patch_account(
     Json(body): Json<PatchAccount>,
 ) -> Result<Json<Value>, ApiError> {
     let provider = provider.trim().to_ascii_lowercase();
+    let egress_given = body.egress.is_some();
     let egress = body
         .egress
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string);
+    if provider == "claude" {
+        return Err(ApiError::bad_request(
+            "claude accounts have no name or per-account egress to change".to_string(),
+        ));
+    }
+    if !["chatgpt", "gemini", "grok"].contains(&provider.as_str()) {
+        return Err(ApiError::bad_request(format!(
+            "unknown provider `{provider}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
+        )));
+    }
     let config = CLEWDR_CONFIG.load();
     let mut next: crate::config::ClewdrConfig = (**config).clone();
     drop(config);
 
-    let patched = match provider.as_str() {
-        "chatgpt" => set_egress(&mut next.chatgpt_accounts, &id, &egress),
-        "gemini" => set_egress(&mut next.gemini_accounts, &id, &egress),
-        "grok" => set_egress(&mut next.grok_accounts, &id, &egress),
-        "claude" => {
-            return Err(ApiError::bad_request(
-                "claude accounts have no per-account egress; use the global proxy setting"
-                    .to_string(),
-            ));
+    let patched = if egress_given {
+        match provider.as_str() {
+            "chatgpt" => set_egress(&mut next.chatgpt_accounts, &id, &egress),
+            "gemini" => set_egress(&mut next.gemini_accounts, &id, &egress),
+            _ => set_egress(&mut next.grok_accounts, &id, &egress),
         }
-        other => {
-            return Err(ApiError::bad_request(format!(
-                "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
-            )));
-        }
+    } else {
+        false
     };
-    if !patched {
+    let renamed = match body.label.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        None => false,
+        Some(name) => match provider.as_str() {
+            "chatgpt" => rename(&mut next.chatgpt_accounts, &id, name),
+            "gemini" => rename(&mut next.gemini_accounts, &id, name),
+            "grok" => rename(&mut next.grok_accounts, &id, name),
+            "claude" => {
+                return Err(ApiError::bad_request(
+                    "claude accounts have no name to change".to_string(),
+                ));
+            }
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
+                )));
+            }
+        },
+    };
+    if !patched && !renamed {
         return Err(ApiError::bad_request(format!(
             "no {provider} account named `{id}`"
         )));

@@ -1056,10 +1056,14 @@ impl eframe::App for Clover {
         }
         ALPHA_F.store(self.alpha.to_bits(), Ordering::Relaxed);
         let mut zooming = (self.scale_target - self.scale).abs() > 0.0008;
-        if ctx.input(|i| i.pointer.any_down()) || zooming {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33)); // ~30 fps, мягкая анимация
+        let busy_any = self.sites.iter().any(|s| s.busy_until.is_some());
+        let animating = self.anim != 2 && self.sites.iter().any(|s| s.on);
+        // Кадры только когда они что-то меняют: ввод, зум, правка, пинг или включённая
+        // анимация. Без анимации окно в простое не перерисовывается вообще — 0% CPU.
+        if ctx.input(|i| i.pointer.any_down()) || zooming || self.edit.is_some() || busy_any {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if animating {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50)); // 20 fps, мягкая волна
         }
 
         // первый кадр: окно влезает в экран и встаёт по центру
