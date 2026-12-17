@@ -501,6 +501,15 @@ fn decode(payload: &str, answer: &mut Answer) -> Vec<Piece> {
         return vec![Piece::Fault("invalid SSE payload")];
     };
     if frame["type"] == "error" || !frame["error"].is_null() {
+        // The site's own word for a used-up plan quota: "You've hit your limit.
+        // Please try again later." (error_code usage_limit) is a limit on this
+        // account for this model, not a broken stream — say so.
+        if frame["error_code"] == "usage_limit" {
+            return vec![Piece::Fault(
+                "the chatgpt account hit its usage limit on this model (usage_limit); \
+                 try another model or wait for the site to reset the quota",
+            )];
+        }
         return vec![Piece::Fault(
             if frame
                 .pointer("/error/message")

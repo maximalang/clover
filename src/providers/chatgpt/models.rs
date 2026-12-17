@@ -1,15 +1,20 @@
 //! Which chatgpt.com models this leaf serves.
 //!
 //! The ids here are our names; the slugs are what the site's own picker sends in the
-//! `model` field of a turn. They were read from `GET /backend-api/models` on a live
-//! free account on 2026-12-17, not remembered — the site renames them often, and a
-//! wrong slug is a `400` on every request.
+//! `model` field of a turn. They were read from `GET /backend-api/models` on live
+//! accounts on 2026-12-17, not remembered — the site renames them often, and a wrong
+//! slug is a `400` on every request.
 //!
-//! Only the models the site's picker offers on the free plan are served: Auto,
-//! Instant (`gpt-6`) and Thinking mini (`gpt-6-t-mini`). The `*-wm` work-mode slugs
-//! that also appear in the endpoint's list are not picker models and are left out, as
-//! are the paid-plan models: traffic must come from the site's free limits, never
-//! from a subscription.
+//! Two pickers were read:
+//! * free plan: Auto (`auto`), Instant 6 (`gpt-6`), Thinking mini 6 (`gpt-6-t-mini`);
+//! * plus plan: the paid subscription models — GPT-5.6 Sol / GPT-6 / GPT-6.2, each
+//!   Instant (`*-instant`) and Thinking (`*-thinking`) — plus the free-level models
+//!   the plus picker still shows: Thinking mini 5.6 Luna (`gpt-5-6-t-mini`) and
+//!   Instant 6.2 (`gpt-6-2`), which use the site's own limits, not the subscription.
+//!
+//! `advanced` means the model is served by plus (advanced) accounts only. The paid
+//! subscription models burn the subscription's limits; the two free-level plus
+//! models do not.
 
 /// One model this leaf can route to.
 #[derive(Debug, Clone, Copy)]
@@ -21,12 +26,13 @@ pub struct ChatgptModel {
     /// Does the site reason before answering? Reasoning text arrives in its own
     /// channel on the stream and is reported back as `reasoning_content`.
     pub reasoning: bool,
-    /// Needs a paid plan.
+    /// Served by plus (advanced) accounts only.
     pub advanced: bool,
 }
 
-/// Every served model — the free picker of chatgpt.com.
+/// Every served model: the free picker and the plus picker.
 pub static MODELS: &[ChatgptModel] = &[
+    // --- free plan picker (site limits) -------------------------------------------
     ChatgptModel {
         id: "gpt-5-auto",
         slug: "auto",
@@ -44,6 +50,56 @@ pub static MODELS: &[ChatgptModel] = &[
         slug: "gpt-6-t-mini",
         reasoning: true,
         advanced: false,
+    },
+    // --- plus plan: paid subscription models -------------------------------------
+    ChatgptModel {
+        id: "gpt-5-6-instant",
+        slug: "gpt-5-6-instant",
+        reasoning: false,
+        advanced: true,
+    },
+    ChatgptModel {
+        id: "gpt-5-6-thinking",
+        slug: "gpt-5-6-thinking",
+        reasoning: true,
+        advanced: true,
+    },
+    ChatgptModel {
+        id: "gpt-6-instant",
+        slug: "gpt-6-instant",
+        reasoning: false,
+        advanced: true,
+    },
+    ChatgptModel {
+        id: "gpt-6-thinking",
+        slug: "gpt-6-thinking",
+        reasoning: true,
+        advanced: true,
+    },
+    ChatgptModel {
+        id: "gpt-6-2-instant",
+        slug: "gpt-6-2-instant",
+        reasoning: false,
+        advanced: true,
+    },
+    ChatgptModel {
+        id: "gpt-6-2-thinking",
+        slug: "gpt-6-2-thinking",
+        reasoning: true,
+        advanced: true,
+    },
+    // --- plus plan: free-level models shown on the plus picker -------------------
+    ChatgptModel {
+        id: "gpt-5-6-t-mini",
+        slug: "gpt-5-6-t-mini",
+        reasoning: true,
+        advanced: true,
+    },
+    ChatgptModel {
+        id: "gpt-6-2",
+        slug: "gpt-6-2",
+        reasoning: true,
+        advanced: true,
     },
 ];
 
@@ -74,14 +130,28 @@ mod tests {
         assert_eq!(resolve("gpt-5-auto").expect("model").slug, "auto");
         assert_eq!(resolve("gpt-6").expect("model").slug, "gpt-6");
         assert_eq!(resolve("gpt-6-t-mini").expect("model").slug, "gpt-6-t-mini");
+        assert_eq!(resolve("gpt-6-2-thinking").expect("model").slug, "gpt-6-2-thinking");
         assert_eq!(resolve("GPT-6").expect("model").slug, "gpt-6");
-        assert!(resolve("gpt-5.6-terra").is_none(), "paid models are not served");
+        assert!(resolve("gpt-5.6-terra").is_none(), "the old wm slugs are gone");
     }
 
     #[test]
-    fn only_the_free_picker_models_are_served() {
-        assert_eq!(MODELS.len(), 3);
-        assert!(MODELS.iter().all(|model| !model.advanced));
+    fn free_models_are_free_and_subscription_models_are_advanced() {
+        for id in ["gpt-5-auto", "gpt-6", "gpt-6-t-mini"] {
+            assert!(!resolve(id).expect(id).advanced, "{id}");
+        }
+        for id in [
+            "gpt-5-6-instant",
+            "gpt-5-6-thinking",
+            "gpt-6-instant",
+            "gpt-6-thinking",
+            "gpt-6-2-instant",
+            "gpt-6-2-thinking",
+            "gpt-5-6-t-mini",
+            "gpt-6-2",
+        ] {
+            assert!(resolve(id).expect(id).advanced, "{id}");
+        }
     }
 
     #[test]
