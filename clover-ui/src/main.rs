@@ -17,11 +17,12 @@ use windows::Win32::{
         CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
     },
     UI::WindowsAndMessaging::{
-        GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
-        HWND_TOPMOST, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
+        HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSENDCHANGING,
+        SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_HSCROLL,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     },
 };
 use winit::platform::windows::WindowExtWindows as _;
@@ -96,6 +97,74 @@ fn tray_log(m: &str) {
             let _ = writeln!(f, "{m}");
         }
     }
+}
+
+// winit keeps WS_CAPTION on undecorated top-level windows and may restore it on show.
+// A native caption repainted on focus changes leaves clipped strips under transparent petals.
+fn tray_styles(style: u32, ex: u32) -> (u32, u32) {
+    (
+        (style & !(WS_OVERLAPPEDWINDOW.0 | WS_HSCROLL.0 | WS_VSCROLL.0)) | WS_POPUP.0,
+        (ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0,
+    )
+}
+
+// The entire shaped window is client area. Never let the default non-client
+// painter write into the transparent surface, even while winit restores styles.
+unsafe extern "system" fn borderless_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::{
+        Foundation::LRESULT,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass},
+            WindowsAndMessaging::{WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT},
+        },
+    };
+    match msg {
+        WM_NCPAINT => return LRESULT(0),
+        WM_NCACTIVATE => return unsafe { DefSubclassProc(hwnd, msg, wp, LPARAM(-1)) },
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(borderless_proc), id);
+        },
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+fn sync_tray_window(h: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let (target, target_ex) = tray_styles(style, ex);
+        if (style, ex) == (target, target_ex) {
+            return;
+        }
+        if style != target {
+            SetWindowLongPtrW(h, GWL_STYLE, target as isize);
+        }
+        if ex != target_ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, target_ex as isize);
+        }
+        let _ = SetWindowPos(
+            h,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+// Pin one integer center pixel: rounding every half step in the same direction drifts.
+fn zoom_origin(start: i32, size: i32, next: i32) -> i32 {
+    start + size / 2 - next / 2
 }
 
 fn tray_main() -> isize {
@@ -935,28 +1004,13 @@ impl Clover {
             unsafe {
                 // без фоновой кисти: Windows не заливает окно белым до первого кадра
                 SetClassLongPtrW(h, GCLP_HBRBACKGROUND, 0);
-                // окно живёт в трее — кнопки на панели задач быть не должно
-                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                SetWindowLongPtrW(
-                    h,
-                    GWL_EXSTYLE,
-                    (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize),
-                );
+                let _ =
+                    windows::Win32::UI::Shell::SetWindowSubclass(h, Some(borderless_proc), 1, 0);
             }
             if let Some(win) = cc.winit_window() {
                 win.set_undecorated_shadow(false);
-                unsafe {
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
             }
+            sync_tray_window(h);
         }
 
         // Свой трей: Shell_NotifyIconW на скрытом окне. Левая кнопка открывает
@@ -1221,12 +1275,10 @@ impl Clover {
         if unsafe { GetWindowRect(h, &mut r) }.is_err() {
             return;
         }
-        let cxp = (r.left + r.right) as f32 * 0.5;
-        let cyp = (r.top + r.bottom) as f32 * 0.5;
         let w = (now.x * ppp).round() as i32;
         let hgt = (now.y * ppp).round() as i32;
-        let x = (cxp - w as f32 * 0.5).round() as i32;
-        let y = (cyp - hgt as f32 * 0.5).round() as i32;
+        let x = zoom_origin(r.left, r.right - r.left, w);
+        let y = zoom_origin(r.top, r.bottom - r.top, hgt);
         unsafe {
             let _ = SetWindowPos(
                 h,
@@ -1235,7 +1287,7 @@ impl Clover {
                 y,
                 w,
                 hgt,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOCOPYBITS,
             );
         }
     }
@@ -2822,29 +2874,7 @@ impl eframe::App for Clover {
             self.shown = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
-        // окно живёт в трее: кнопки на панели задач нет (winit возвращает APPWINDOW после показа)
-        if let Some(h) = self.hwnd {
-            unsafe {
-                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                if (ex & WS_EX_TOOLWINDOW.0 as isize) == 0 || (ex & WS_EX_APPWINDOW.0 as isize) != 0
-                {
-                    SetWindowLongPtrW(
-                        h,
-                        GWL_EXSTYLE,
-                        (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize),
-                    );
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
-            }
-        }
+        sync_tray_window(hwnd);
     }
 }
 
@@ -3097,6 +3127,34 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn borderless_after_winit_restores_the_caption() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_SYSMENU, WS_VISIBLE,
+        };
+        let retained = WS_VISIBLE.0 | WS_CLIPSIBLINGS.0;
+        let winit = (
+            retained | WS_CAPTION.0 | WS_SYSMENU.0,
+            WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0,
+        );
+        let expected = (retained | WS_POPUP.0, WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0);
+        assert_eq!(tray_styles(winit.0, winit.1), expected);
+        assert_eq!(tray_styles(winit.0, expected.1), expected);
+        assert_eq!(tray_styles(expected.0, expected.1), expected);
+    }
+
+    #[test]
+    fn zoom_does_not_accumulate_half_pixel_steps() {
+        for origin in [-1200, 0, 307] {
+            let (mut pos, mut size) = (origin, 533);
+            for next in [534, 535, 542, 587, 861, 1128, 533] {
+                pos = zoom_origin(pos, size, next);
+                size = next;
+                assert_eq!(pos + size / 2, origin + 533 / 2);
+            }
+        }
+    }
+
     #[test]
     fn cooldown_does_not_report_lost_access_or_round_down() {
         assert!(cooldown_label(0).is_none());
