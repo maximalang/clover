@@ -41,9 +41,18 @@ pub struct LeafSpec {
 /// Grok is listed first only because its model names are a strict prefix and
 /// cannot collide with Claude's; a leaf with a broader rule belongs at the end.
 pub static LEAVES: &[LeafSpec] = &[
-    LeafSpec { name: "grok", owns: grok::models::is_grok_name },
-    LeafSpec { name: "gemini", owns: gemini::models::is_gemini_name },
-    LeafSpec { name: "chatgpt", owns: chatgpt::models::is_chatgpt_name },
+    LeafSpec {
+        name: "grok",
+        owns: grok::models::is_grok_name,
+    },
+    LeafSpec {
+        name: "gemini",
+        owns: gemini::models::is_gemini_name,
+    },
+    LeafSpec {
+        name: "chatgpt",
+        owns: chatgpt::models::is_chatgpt_name,
+    },
 ];
 
 /// The leaf that claims `model`, if any.
@@ -64,13 +73,21 @@ mod tests {
     #[test]
     fn grok_claims_its_own_models() {
         for model in ["grok-chat-fast", "grok-chat-auto", "grok-chat-heavy"] {
-            assert_eq!(leaf_for(model).map(|leaf| leaf.name), Some("grok"), "{model}");
+            assert_eq!(
+                leaf_for(model).map(|leaf| leaf.name),
+                Some("grok"),
+                "{model}"
+            );
         }
     }
 
     #[test]
     fn claude_models_stay_with_the_claude_path() {
-        for model in ["claude-sonnet-4-5", "claude-opus-5", "claude-3-5-haiku-latest"] {
+        for model in [
+            "claude-sonnet-4-5",
+            "claude-opus-5",
+            "claude-3-5-haiku-latest",
+        ] {
             assert!(leaf_for(model).is_none(), "{model} must not be claimed");
         }
     }
@@ -87,7 +104,11 @@ mod tests {
     #[test]
     fn gemini_claims_its_own_models() {
         for model in ["gemini-2.5-flash", "gemini-3.0-pro", "GEMINI-2.0-flash"] {
-            assert_eq!(leaf_for(model).map(|leaf| leaf.name), Some("gemini"), "{model}");
+            assert_eq!(
+                leaf_for(model).map(|leaf| leaf.name),
+                Some("gemini"),
+                "{model}"
+            );
         }
     }
 

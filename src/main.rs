@@ -40,7 +40,7 @@ where
 }
 
 /// Application entry point
-/// Sets up logging, checks for updates, initializes the application state,
+/// Sets up logging, initializes the application state,
 /// creates the router, and starts the server
 ///
 /// # Returns
@@ -99,12 +99,9 @@ async fn main() -> Result<(), ClewdrError> {
     println!("{}\n{}", FIG, version_info_colored());
 
     #[cfg(feature = "portable")]
-    {
-        use tracing::warn;
-        let updater = clover::services::update::ClewdrUpdater::new()?;
-        if let Err(e) = updater.check_for_updates().await {
-            warn!("Update check failed: {}", e);
-        }
+    if <clover::Args as clap::Parser>::parse().update {
+        eprintln!("Clover updates are for the Windows desktop app, not the standalone server.");
+        return Ok(());
     }
 
     // print info

@@ -213,9 +213,20 @@ pub struct NamedFunction {
     pub name: String,
 }
 
+/// Optional OpenAI usage event. Omitted unless a streaming client requests it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StreamOptions {
+    /// Append usage in a final chunk with an empty choices array.
+    #[serde(default)]
+    pub include_usage: bool,
+}
+
 /// Inbound `/v1/chat/completions` body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
+    /// Client streaming options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
     /// Model id the caller picked.
     pub model: String,
     /// Conversation so far.
@@ -249,6 +260,13 @@ pub struct ChatCompletionRequest {
 }
 
 impl ChatCompletionRequest {
+    /// Whether to send a separate usage event.
+    #[must_use]
+    pub fn include_usage(&self) -> bool {
+        self.stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage)
+    }
     /// Whether the response should be an SSE stream.
     #[must_use]
     pub fn wants_stream(&self) -> bool {
@@ -386,11 +404,7 @@ pub struct ErrorBody {
 
 impl ErrorResponse {
     /// Builds an error envelope.
-    pub fn new(
-        kind: impl Into<String>,
-        code: Option<&str>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn new(kind: impl Into<String>, code: Option<&str>, message: impl Into<String>) -> Self {
         Self {
             error: ErrorBody {
                 message: message.into(),
@@ -431,7 +445,14 @@ mod tests {
         let req: ChatCompletionRequest = serde_json::from_value(body).expect("must parse");
         assert!(req.wants_stream());
         assert_eq!(req.messages.len(), 2);
-        assert_eq!(req.messages[1].content.as_ref().and_then(super::MessageContent::as_text).as_deref(), Some("what is the weather in Perm?"));
+        assert_eq!(
+            req.messages[1]
+                .content
+                .as_ref()
+                .and_then(super::MessageContent::as_text)
+                .as_deref(),
+            Some("what is the weather in Perm?")
+        );
         let tools = req.tools.as_ref().expect("tools kept");
         assert_eq!(tools[0].function.name, "get_weather");
         assert_eq!(req.tool_choice, Some(ToolChoice::Mode("auto".into())));
@@ -475,7 +496,11 @@ mod tests {
         let req: ChatCompletionRequest = serde_json::from_value(body).expect("must parse");
         assert!(req.has_non_text_content());
         assert_eq!(
-            req.messages[0].content.as_ref().and_then(super::MessageContent::as_text).as_deref(),
+            req.messages[0]
+                .content
+                .as_ref()
+                .and_then(super::MessageContent::as_text)
+                .as_deref(),
             Some("look")
         );
     }
@@ -502,7 +527,10 @@ mod tests {
             model: "grok-chat-fast".into(),
             choices: vec![ChunkChoice {
                 index: 0,
-                delta: ChunkDelta { role: Some("assistant".into()), ..Default::default() },
+                delta: ChunkDelta {
+                    role: Some("assistant".into()),
+                    ..Default::default()
+                },
                 finish_reason: None,
             }],
             usage: None,
@@ -519,7 +547,10 @@ mod tests {
         let call = ToolCall {
             id: Some("call_1".into()),
             r#type: default_tool_type(),
-            function: FunctionCall { name: "get_weather".into(), arguments: "{\"ci".into() },
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: "{\"ci".into(),
+            },
             index: Some(0),
         };
         let json = serde_json::to_value(&call).expect("serialize");

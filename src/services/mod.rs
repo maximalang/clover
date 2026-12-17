@@ -1,4 +1,4 @@
 pub mod cookie_pool;
 pub mod stats;
-#[cfg(feature = "portable")]
+#[cfg(all(feature = "portable", windows, target_arch = "x86_64"))]
 pub mod update;

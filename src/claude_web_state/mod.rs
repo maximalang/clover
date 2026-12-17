@@ -130,8 +130,8 @@ impl ClaudeWebState {
     /// # Errors
     /// If no cookie is available, or the HTTP client cannot be rebuilt for the
     /// cookie's proxy.
-    pub fn request_cookie(&mut self) -> Result<CookieStatus, ClewdrError> {
-        let res = self.cookie_pool.request(None)?;
+    pub async fn request_cookie(&mut self) -> Result<CookieStatus, ClewdrError> {
+        let res = self.cookie_pool.request_paced(None).await?;
         self.cookie = Some(res.clone());
         // Always pull latest proxy/endpoint before building the client
         self.proxy.clone_from(&CLEWDR_CONFIG.load().wreq_proxy);
@@ -153,7 +153,7 @@ impl ClaudeWebState {
         }
     }
 
-    fn classify_model(model: &str) -> crate::config::ModelFamily {
+    pub(crate) fn classify_model(model: &str) -> crate::config::ModelFamily {
         let m = model.to_ascii_lowercase();
         if m.contains("opus") {
             crate::config::ModelFamily::Opus

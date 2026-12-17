@@ -24,7 +24,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use wreq::{
     Client,
-    ws::{WebSocket, message::{CloseCode, Message}},
+    ws::{
+        WebSocket,
+        message::{CloseCode, Message},
+    },
 };
 use wreq_util::Profile;
 
@@ -74,7 +77,11 @@ pub struct TurnRequest {
 
 impl TurnRequest {
     /// Builds a fresh-conversation request.
-    pub fn new(prompt: impl Into<String>, model_mode: impl Into<String>, timeout: Duration) -> Self {
+    pub fn new(
+        prompt: impl Into<String>,
+        model_mode: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             prompt: prompt.into(),
             model_mode: model_mode.into(),
@@ -149,17 +156,21 @@ impl Turn {
         let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, builder.send())
             .await
             .map_err(|_| GrokError::Timeout)?
-            .map_err(|error| GrokError::Transport { detail: format!("websocket handshake: {error}") })?;
+            .map_err(|error| GrokError::Transport {
+                detail: format!("websocket handshake: {error}"),
+            })?;
 
         let status = response.status();
         if !status.is_success() && status != http::StatusCode::SWITCHING_PROTOCOLS {
-            return Err(status_to_error(status));
+            return Err(status_to_error(status, response.headers()));
         }
 
         let ws = response
             .into_websocket()
             .await
-            .map_err(|error| GrokError::Transport { detail: format!("websocket upgrade: {error}") })?;
+            .map_err(|error| GrokError::Transport {
+                detail: format!("websocket upgrade: {error}"),
+            })?;
 
         let now = Instant::now();
         let mut turn = Self {
@@ -243,7 +254,9 @@ impl Turn {
                 }
                 Ok(Some(Err(error))) => {
                     self.done = true;
-                    return Some(Err(GrokError::Transport { detail: format!("socket read: {error}") }));
+                    return Some(Err(GrokError::Transport {
+                        detail: format!("socket read: {error}"),
+                    }));
                 }
                 Ok(Some(Ok(message))) => message,
             };
@@ -284,7 +297,10 @@ impl Turn {
 
             let frame = parse_frame(&text);
             match &frame {
-                Frame::SessionCreated { session_id, client_event_id } => {
+                Frame::SessionCreated {
+                    session_id,
+                    client_event_id,
+                } => {
                     // A stray session (another tab, a retry) must not hijack the
                     // prompt: only the create event we sent counts.
                     if client_event_id
@@ -322,7 +338,10 @@ impl Turn {
                         self.prompt_sent = true;
                     }
                 }
-                Frame::Done { response_id, status } => {
+                Frame::Done {
+                    response_id,
+                    status,
+                } => {
                     self.done = true;
                     self.parent_response_id.clone_from(response_id);
                     if let Some(status) = status
@@ -340,7 +359,10 @@ impl Turn {
                     self.done = true;
                     return Some(Err(error.clone()));
                 }
-                Frame::Text(_) | Frame::Reasoning(_) | Frame::Aggregate(_) | Frame::Source { .. } => {
+                Frame::Text(_)
+                | Frame::Reasoning(_)
+                | Frame::Aggregate(_)
+                | Frame::Source { .. } => {
                     return Some(Ok(frame));
                 }
                 // Nothing to report: keep reading.
@@ -369,13 +391,16 @@ impl Turn {
         let session_id = self
             .session_id
             .clone()
-            .ok_or_else(|| GrokError::Transport { detail: "no session id before the turn".to_string() })?;
+            .ok_or_else(|| GrokError::Transport {
+                detail: "no session id before the turn".to_string(),
+            })?;
         let parent = self
             .request
             .previous
             .as_ref()
             .and_then(|p| p.parent_response_id.clone());
-        let (item_event, response_event) = turn_frames(&session_id, &self.request.prompt, parent, millis());
+        let (item_event, response_event) =
+            turn_frames(&session_id, &self.request.prompt, parent, millis());
         self.send_json(&item_event).await?;
         self.send_json(&response_event).await
     }
@@ -388,12 +413,15 @@ impl Turn {
 
     /// Serialises and sends one client frame.
     async fn send_json(&mut self, frame: &Value) -> Result<(), GrokError> {
-        let text = serde_json::to_string(frame)
-            .map_err(|error| GrokError::Transport { detail: format!("frame encode: {error}") })?;
+        let text = serde_json::to_string(frame).map_err(|error| GrokError::Transport {
+            detail: format!("frame encode: {error}"),
+        })?;
         tokio::time::timeout(HANDSHAKE_TIMEOUT, self.ws.send(Message::text(text)))
             .await
             .map_err(|_| GrokError::Timeout)?
-            .map_err(|error| GrokError::Transport { detail: format!("socket write: {error}") })
+            .map_err(|error| GrokError::Transport {
+                detail: format!("socket write: {error}"),
+            })
     }
 }
 
@@ -406,7 +434,11 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 /// pinned by tests: these field names are the part of the protocol that breaks
 /// silently — a renamed key does not error, the turn simply never starts.
 #[must_use]
-pub fn session_create_frame(model_mode: &str, previous: Option<&PreviousTurn>, event_id: &str) -> Value {
+pub fn session_create_frame(
+    model_mode: &str,
+    previous: Option<&PreviousTurn>,
+    event_id: &str,
+) -> Value {
     let mut x_grok = serde_json::Map::new();
     x_grok.insert(
         "protocol_capabilities".to_string(),
@@ -436,7 +468,10 @@ pub fn session_create_frame(model_mode: &str, previous: Option<&PreviousTurn>, e
         // Continuing: reuse the conversation and let the site keep the history
         // instead of replaying the transcript, which is what makes a resumed turn
         // cheaper than a fresh one.
-        x_grok.insert("conversation_id".to_string(), json!(previous.conversation_id));
+        x_grok.insert(
+            "conversation_id".to_string(),
+            json!(previous.conversation_id),
+        );
         x_grok.insert("load_existing".to_string(), json!(true));
         x_grok.insert("needs_history".to_string(), json!(false));
     } else {
@@ -459,7 +494,12 @@ pub fn session_create_frame(model_mode: &str, previous: Option<&PreviousTurn>, e
 
 /// Builds the prompt frame and the response request that must follow it.
 #[must_use]
-pub fn turn_frames(session_id: &str, prompt: &str, parent_response_id: Option<String>, now_ms: u64) -> (Value, Value) {
+pub fn turn_frames(
+    session_id: &str,
+    prompt: &str,
+    parent_response_id: Option<String>,
+    now_ms: u64,
+) -> (Value, Value) {
     let mut item_event = json!({
         "session_id": session_id,
         "event": {
@@ -501,7 +541,11 @@ pub fn ping_frame(now_ms: u64) -> Value {
 /// Needed twice per turn (socket path and cookie), and stable per account, so it
 /// is fetched once and remembered. `/api/auth/session` is the same endpoint the
 /// site's own front end uses to decide whether it is signed in.
-pub async fn resolve_user_id(client: &Client, cookie: &str, profile: &str) -> Result<String, GrokError> {
+pub async fn resolve_user_id(
+    client: &Client,
+    cookie: &str,
+    profile: &str,
+) -> Result<String, GrokError> {
     let emulation = emulation_for(profile)?;
     let response = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -514,19 +558,25 @@ pub async fn resolve_user_id(client: &Client, cookie: &str, profile: &str) -> Re
     )
     .await
     .map_err(|_| GrokError::Timeout)?
-    .map_err(|error| GrokError::Transport { detail: format!("auth session: {error}") })?;
+    .map_err(|error| GrokError::Transport {
+        detail: format!("auth session: {error}"),
+    })?;
 
     let status = response.status();
     if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
-        return Err(GrokError::Auth { account: String::new() });
+        return Err(GrokError::Auth {
+            account: String::new(),
+        });
     }
     if !status.is_success() {
-        return Err(status_to_error(status));
+        return Err(status_to_error(status, response.headers()));
     }
     let body = response
         .text()
         .await
-        .map_err(|error| GrokError::Transport { detail: format!("auth session body: {error}") })?;
+        .map_err(|error| GrokError::Transport {
+            detail: format!("auth session body: {error}"),
+        })?;
     parse_user_id(&body)
 }
 
@@ -548,7 +598,9 @@ pub fn parse_user_id(body: &str) -> Result<String, GrokError> {
     if let Some(status) = value.get("status").and_then(Value::as_str) {
         let status = status.trim().to_ascii_lowercase();
         if status == "unauthenticated" || status == "blocked" {
-            return Err(GrokError::Auth { account: String::new() });
+            return Err(GrokError::Auth {
+                account: String::new(),
+            });
         }
     }
     let candidates = [
@@ -567,15 +619,21 @@ pub fn parse_user_id(body: &str) -> Result<String, GrokError> {
             return Ok(id.trim().to_string());
         }
     }
-    Err(GrokError::Auth { account: String::new() })
+    Err(GrokError::Auth {
+        account: String::new(),
+    })
 }
 
 /// Maps a non-upgrade HTTP status onto our taxonomy.
-fn status_to_error(status: http::StatusCode) -> GrokError {
+fn status_to_error(status: http::StatusCode, headers: &http::HeaderMap) -> GrokError {
     match status.as_u16() {
-        401 => GrokError::Auth { account: String::new() },
+        401 => GrokError::Auth {
+            account: String::new(),
+        },
         403 => GrokError::AntiBot,
-        429 => GrokError::RateLimit { retry_after: None },
+        429 => GrokError::RateLimit {
+            retry_after: crate::providers::shared::availability::retry_after(headers),
+        },
         408 | 504 => GrokError::Timeout,
         other => GrokError::Upstream {
             message: format!("grok.com answered HTTP {other}"),
@@ -661,7 +719,11 @@ mod tests {
 
     #[test]
     fn dead_session_is_an_auth_error_not_a_parse_error() {
-        for body in [r#"{"status":"unauthenticated"}"#, r#"{"status":"blocked"}"#, "{}"] {
+        for body in [
+            r#"{"status":"unauthenticated"}"#,
+            r#"{"status":"blocked"}"#,
+            "{}",
+        ] {
             match parse_user_id(body) {
                 Err(GrokError::Auth { .. }) => {}
                 other => panic!("unexpected for {body}: {other:?}"),
@@ -671,20 +733,32 @@ mod tests {
 
     #[test]
     fn non_json_body_is_an_upstream_error() {
-        assert!(matches!(parse_user_id("<html>"), Err(GrokError::Upstream { .. })));
+        assert!(matches!(
+            parse_user_id("<html>"),
+            Err(GrokError::Upstream { .. })
+        ));
     }
 
     #[test]
     fn handshake_statuses_map_to_specific_errors() {
-        assert!(matches!(status_to_error(http::StatusCode::UNAUTHORIZED), GrokError::Auth { .. }));
-        assert!(matches!(status_to_error(http::StatusCode::FORBIDDEN), GrokError::AntiBot));
         assert!(matches!(
-            status_to_error(http::StatusCode::TOO_MANY_REQUESTS),
+            status_to_error(http::StatusCode::UNAUTHORIZED, &http::HeaderMap::new()),
+            GrokError::Auth { .. }
+        ));
+        assert!(matches!(
+            status_to_error(http::StatusCode::FORBIDDEN, &http::HeaderMap::new()),
+            GrokError::AntiBot
+        ));
+        assert!(matches!(
+            status_to_error(http::StatusCode::TOO_MANY_REQUESTS, &http::HeaderMap::new()),
             GrokError::RateLimit { .. }
         ));
         assert!(matches!(
-            status_to_error(http::StatusCode::BAD_GATEWAY),
-            GrokError::Upstream { code: Some(502), .. }
+            status_to_error(http::StatusCode::BAD_GATEWAY, &http::HeaderMap::new()),
+            GrokError::Upstream {
+                code: Some(502),
+                ..
+            }
         ));
     }
 
@@ -700,7 +774,10 @@ mod tests {
     #[test]
     fn a_fresh_session_frame_carries_the_mode_and_temporary_flags() {
         let frame = session_create_frame("fast", None, "evt_init_1");
-        assert!(frame.get("session_id").is_none(), "a new session must not carry one");
+        assert!(
+            frame.get("session_id").is_none(),
+            "a new session must not carry one"
+        );
         assert_eq!(frame["event"]["type"], "session.create");
         assert_eq!(frame["event"]["event_id"], "evt_init_1");
         assert_eq!(frame["event"]["session"]["model"], "fast");
@@ -709,7 +786,10 @@ mod tests {
         // Without these the site serves a legacy turn: no reasoning phases and
         // no tool phases, which reads as an assistant that only chats.
         assert_eq!(x_grok["accept_interleaved_phases"], true);
-        assert_eq!(x_grok["client_side_toolsets"], json!(["connectors-v3", "location"]));
+        assert_eq!(
+            x_grok["client_side_toolsets"],
+            json!(["connectors-v3", "location"])
+        );
         assert_eq!(x_grok["is_temporary"], true);
         assert_eq!(x_grok["disable_memory"], true);
         assert_eq!(x_grok["load_existing"], Value::Null);
@@ -725,7 +805,10 @@ mod tests {
 
     #[test]
     fn a_continued_session_frame_reuses_the_conversation() {
-        let previous = PreviousTurn { conversation_id: "conv-1".into(), parent_response_id: Some("resp-1".into()) };
+        let previous = PreviousTurn {
+            conversation_id: "conv-1".into(),
+            parent_response_id: Some("resp-1".into()),
+        };
         let frame = session_create_frame("expert", Some(&previous), "evt_init_2");
         assert_eq!(frame["session_id"], "conv-1");
         let x_grok = &frame["event"]["session"]["x_grok"];
@@ -738,7 +821,12 @@ mod tests {
 
     #[test]
     fn the_turn_frames_carry_the_prompt_and_its_parent() {
-        let (item, response) = turn_frames("conv-1", "hi there", Some("resp-1".into()), 1_700_000_000_000);
+        let (item, response) = turn_frames(
+            "conv-1",
+            "hi there",
+            Some("resp-1".into()),
+            1_700_000_000_000,
+        );
         assert_eq!(item["session_id"], "conv-1");
         assert_eq!(item["event"]["type"], "conversation.item.create");
         assert_eq!(item["event"]["event_id"], "evt_msg_1700000000000");

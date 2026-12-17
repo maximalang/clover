@@ -83,7 +83,10 @@ impl GrokAccount {
     /// `None` means "not pinned yet" — the caller pins the default (and records
     /// it) rather than choosing per request.
     pub fn pinned_profile(&self) -> Option<&str> {
-        self.profile.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        self.profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
     }
 
     /// Name for logs and errors. Never includes the cookie.
@@ -99,7 +102,10 @@ impl GrokAccount {
     /// Returns a message naming the account when its cookie is empty.
     pub fn validate(&self) -> Result<(), String> {
         if self.cookie.trim().is_empty() {
-            return Err(format!("grok account {} has an empty cookie", self.display_name()));
+            return Err(format!(
+                "grok account {} has an empty cookie",
+                self.display_name()
+            ));
         }
         Ok(())
     }
@@ -132,7 +138,10 @@ mod tests {
 
     #[test]
     fn bare_sso_value_becomes_a_two_cookie_header() {
-        assert_eq!(account("abc123").cookie_header(), "sso=abc123; sso-rw=abc123");
+        assert_eq!(
+            account("abc123").cookie_header(),
+            "sso=abc123; sso-rw=abc123"
+        );
     }
 
     #[test]
@@ -147,7 +156,10 @@ mod tests {
     #[test]
     fn debug_never_prints_the_cookie() {
         let rendered = format!("{:?}", account("sso=super-secret"));
-        assert!(!rendered.contains("super-secret"), "cookie leaked: {rendered}");
+        assert!(
+            !rendered.contains("super-secret"),
+            "cookie leaked: {rendered}"
+        );
         assert!(rendered.contains("<redacted>"));
     }
 

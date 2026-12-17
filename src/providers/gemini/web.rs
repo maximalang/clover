@@ -28,14 +28,16 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
-use crate::providers::gemini::{error::GeminiError, models::GeminiModel};
+use crate::providers::{
+    gemini::{error::GeminiError, models::GeminiModel},
+    shared::{availability, completion::Piece},
+};
 
 /// The site root.
 const SITE: &str = "https://gemini.google.com";
 
 /// Where a turn is posted.
-const GENERATE_PATH: &str =
-    "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
+const GENERATE_PATH: &str = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 
 /// How long a scraped `bl`/`at` pair is reused. They drift with deployments, so a
 /// stale pair costs one wasted round trip; they expire faster than a request lives.
@@ -74,14 +76,22 @@ fn client_for(egress: Option<&str>) -> Result<wreq::Client, GeminiError> {
     // Google refuses a handshake that does not look like a browser; the emulation is
     // what makes the same request that works from a page work from here. The UA above
     // names the same Chrome version, so the two do not contradict each other.
-    let emulation = crate::providers::grok::client::emulation_for("chrome131").map_err(|error| {
-        GeminiError::Upstream { detail: format!("cannot pin the gemini fingerprint: {error}") }
-    })?;
-    let mut builder = wreq::Client::builder().cookie_store(false).emulation(emulation);
+    let emulation =
+        crate::providers::grok::client::emulation_for("chrome131").map_err(|error| {
+            GeminiError::Upstream {
+                detail: format!("cannot pin the gemini fingerprint: {error}"),
+            }
+        })?;
+    let mut builder = wreq::Client::builder()
+        .cookie_store(false)
+        .emulation(emulation);
     if let Some(egress) = egress {
-        builder = builder.proxy(wreq::Proxy::all(egress).map_err(|error| GeminiError::BadRequest {
-            detail: format!("gemini account egress is not a usable proxy: {error}"),
-        })?);
+        builder =
+            builder.proxy(
+                wreq::Proxy::all(egress).map_err(|error| GeminiError::BadRequest {
+                    detail: format!("gemini account egress is not a usable proxy: {error}"),
+                })?,
+            );
     }
     let client = builder.build().map_err(|error| GeminiError::Upstream {
         detail: format!("cannot build the gemini client: {error}"),
@@ -129,10 +139,7 @@ impl Session {
     pub fn validate(&self) -> Result<(), GeminiError> {
         if cookie_value(&self.cookie, "__Secure-1PSID").is_none() {
             return Err(GeminiError::BadRequest {
-                detail: format!(
-                    "gemini account {} has no __Secure-1PSID cookie",
-                    self.label
-                ),
+                detail: format!("gemini account {} has no __Secure-1PSID cookie", self.label),
             });
         }
         if self.sapisid().is_none() {
@@ -164,7 +171,10 @@ impl Session {
     /// Scrapes `bl` and `at` from the app page, reusing a fresh pair.
     async fn params(&self, client: &wreq::Client, force: bool) -> Result<Params, GeminiError> {
         if !force
-            && let Some(cached) = PARAMS.read().expect("params lock").get(&self.label)
+            && let Some(cached) = PARAMS
+                .read()
+                .expect("params lock")
+                .get(&availability::key("gemini", &self.cookie))
             && cached.read_at.elapsed() < PARAMS_TTL
         {
             return Ok(cached.clone());
@@ -182,12 +192,23 @@ impl Session {
                 detail: format!("cannot read the gemini page: {error}"),
             })?;
         let status = response.status();
-        if status.is_redirection() || status.as_u16() == 403 {
-            return Err(GeminiError::Auth { account: self.label.clone() });
+        if status.as_u16() == 429 {
+            return Err(GeminiError::RateLimited {
+                detail: "Gemini asked to wait".into(),
+                retry_after: availability::retry_after(response.headers()),
+            });
         }
-        let page = response.text().await.map_err(|error| GeminiError::Upstream {
-            detail: format!("cannot read the gemini page body: {error}"),
-        })?;
+        if status.is_redirection() || matches!(status.as_u16(), 401 | 403) {
+            return Err(GeminiError::Auth {
+                account: self.label.clone(),
+            });
+        }
+        let page = response
+            .text()
+            .await
+            .map_err(|error| GeminiError::Upstream {
+                detail: format!("cannot read the gemini page body: {error}"),
+            })?;
 
         let bl = bl_pattern()
             .find(&page)
@@ -199,16 +220,22 @@ impl Session {
 
         match (bl, at) {
             (Some(bl), Some(at)) => {
-                let params = Params { bl, at, read_at: Instant::now() };
+                let params = Params {
+                    bl,
+                    at,
+                    read_at: Instant::now(),
+                };
                 PARAMS
                     .write()
                     .expect("params lock")
-                    .insert(self.label.clone(), params.clone());
+                    .insert(availability::key("gemini", &self.cookie), params.clone());
                 Ok(params)
             }
             // A page without the token is the anonymous one: the cookie is dead,
             // not the site.
-            _ => Err(GeminiError::Auth { account: self.label.clone() }),
+            _ => Err(GeminiError::Auth {
+                account: self.label.clone(),
+            }),
         }
     }
 
@@ -231,7 +258,11 @@ impl Session {
     /// A dead cookie is [`GeminiError::Auth`]; a rejected build is retried once with
     /// a freshly scraped `bl`, because that is the single most common cause of a
     /// `400` on this endpoint.
-    pub async fn ask(&self, model: &GeminiModel, prompt: &str) -> Result<String, GeminiError> {
+    pub(crate) async fn ask(
+        &self,
+        model: &GeminiModel,
+        prompt: &str,
+    ) -> Result<wreq::Response, GeminiError> {
         self.validate()?;
         let client = client_for(self.egress.as_deref())?;
         let mut params = self.params(&client, false).await?;
@@ -239,26 +270,27 @@ impl Session {
         for attempt in 0..2 {
             let response = self.post(&client, &params, model, prompt).await?;
             let status = response.status();
+            if status.as_u16() == 429 {
+                return Err(GeminiError::RateLimited {
+                    detail: "Gemini asked to wait".into(),
+                    retry_after: availability::retry_after(response.headers()),
+                });
+            }
             if status.is_success() {
-                let raw = response.text().await.map_err(|error| GeminiError::Upstream {
-                    detail: format!("cannot read the gemini answer: {error}"),
-                })?;
-                return parse_answer(&raw);
+                return Ok(response);
             }
             let code = status.as_u16();
-            let body = response.text().await.unwrap_or_default();
-            // 400/405 mean "your build label is old", not "your request is wrong" — and a
-            // 401/403 is what a *stale* `at` looks like after the account's cookies were
-            // refreshed, so it is worth one fresh scrape before calling the cookie dead.
-            if attempt == 0 && (code == 400 || code == 405 || code == 401 || code == 403) {
+            // Refresh an obsolete build label, never a refused session.
+            if attempt == 0 && matches!(code, 400 | 405) {
                 params = self.params(&client, true).await?;
                 continue;
             }
             return Err(match code {
-                401 | 403 => GeminiError::Auth { account: self.label.clone() },
-                429 => GeminiError::RateLimited { detail: "gemini is rate limiting this account".to_string() },
+                401 | 403 => GeminiError::Auth {
+                    account: self.label.clone(),
+                },
                 other => GeminiError::Upstream {
-                    detail: format!("gemini answered {other}: {}", snippet(&body)),
+                    detail: format!("gemini answered {other}"),
                 },
             });
         }
@@ -300,7 +332,11 @@ impl Session {
             // Fresh UUID per request, as the site's own client sends.
             .header("x-goog-ext-525005358-jspb", format!("[\"{uuid}\",1]"))
             .body(body);
-        if let Some(user) = self.auth_user.as_deref().filter(|user| !user.trim().is_empty()) {
+        if let Some(user) = self
+            .auth_user
+            .as_deref()
+            .filter(|user| !user.trim().is_empty())
+        {
             request = request.header("x-goog-authuser", user.trim());
         }
         if let Some(auth) = self.authorization() {
@@ -308,7 +344,10 @@ impl Session {
         }
         if let Some(ticket) = model.ticket {
             request = request
-                .header("x-goog-ext-525001261-jspb", model_ticket_header(ticket, model.think))
+                .header(
+                    "x-goog-ext-525001261-jspb",
+                    model_ticket_header(ticket, model.think),
+                )
                 .header("x-goog-ext-73010989-jspb", "[0]")
                 .header("x-goog-ext-73010990-jspb", "[0,0,0]");
         }
@@ -354,6 +393,51 @@ fn build_body(prompt: &str, model: &GeminiModel, uuid: &str, at: &str) -> String
     form.finish()
 }
 
+/// Decode complete lines only, so network splits cannot break UTF-8 or JSON.
+pub(crate) fn pieces(
+    response: wreq::Response,
+    id: String,
+    model: &'static str,
+) -> impl futures::Stream<Item = Piece> + Send {
+    use futures::StreamExt;
+    async_stream::stream! {
+        let mut incoming=Box::pin(response.bytes_stream());
+        let mut buf=Vec::new();
+
+        while let Some(bytes)=incoming.next().await {
+            let Ok(bytes)=bytes else {yield Piece::Fault("interrupted Gemini stream");return;};
+            for segment in bytes.split_inclusive(|b|*b==b'\n') {
+                buf.extend_from_slice(segment);
+                if buf.len()>16*1024*1024 {yield Piece::Fault("Gemini frame too large");return;}
+                if !buf.ends_with(b"\n") {continue;}
+                let Ok(line)=std::str::from_utf8(&buf) else{yield Piece::Fault("invalid UTF-8");return;};
+                if let Some(code) = bard_error(line) {
+                    if code == "429" { availability::pause_site("gemini", None); }
+                    availability::invalidate(&id,model);
+                    yield Piece::Fault("Gemini refused this turn");
+                    return;
+                }
+                if line.contains("\"wrb.fr\"") {
+                    if serde_json::from_str::<serde_json::Value>(line).is_err(){yield Piece::Fault("invalid Gemini frame");return;}
+                    if let Ok(snapshot)=parse_answer(line) {yield Piece::Snapshot(snapshot);}
+                }
+                buf.clear();
+            }
+        }
+        if !buf.iter().all(u8::is_ascii_whitespace) {
+            if std::str::from_utf8(&buf).ok().and_then(bard_error).as_deref() == Some("429") {
+                availability::pause_site("gemini", None);
+                yield Piece::Fault("Gemini refused this turn");
+                return;
+            }
+            match std::str::from_utf8(&buf).ok().and_then(|line|parse_answer(line).ok()) {
+                Some(s)=>yield Piece::Snapshot(s),None=>{yield Piece::Fault("incomplete Gemini frame");return;}
+            }
+        }
+        yield Piece::End;
+    }
+}
+
 /// Reads the answer out of the length-prefixed frame stream.
 fn parse_answer(raw: &str) -> Result<String, GeminiError> {
     if let Some(code) = bard_error(raw) {
@@ -374,7 +458,7 @@ fn parse_answer(raw: &str) -> Result<String, GeminiError> {
     }
     let mut best = String::new();
     for line in raw.lines() {
-        if !line.contains("\"wrb.fr\"") || line.len() < 200 {
+        if !line.contains("\"wrb.fr\"") {
             continue;
         }
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
@@ -432,12 +516,6 @@ fn bard_error(raw: &str) -> Option<String> {
         .map(|found| found.as_str().to_string())
 }
 
-/// A short, safe excerpt of a body for an error message.
-fn snippet(body: &str) -> String {
-    let taken: String = body.chars().take(180).collect();
-    taken.replace(['\n', '\r'], " ")
-}
-
 /// A cookie value by name, from a header string.
 fn cookie_value(header: &str, name: &str) -> Option<String> {
     header.split(';').find_map(|pair| {
@@ -461,11 +539,12 @@ fn at_pattern() -> &'static Regex {
 }
 
 fn bard_error_pattern() -> &'static Regex {
-    static RE: LazyLock<Regex> =
-        LazyLock::new(||        // The live body spells it `"…BardErrorInfo",[1060,null,"…"]` — the type name is a
+    static RE: LazyLock<Regex> = LazyLock::new(
+        ||        // The live body spells it `"…BardErrorInfo",[1060,null,"…"]` — the type name is a
         // JSON string followed by the payload, so a pattern that expects `[` right after
         // the name finds nothing and a refused turn looks like an empty answer.
-        Regex::new(r#"BardErrorInfo"?\s*,\s*\[(\d+)"#).expect("error pattern"));
+        Regex::new(r#"BardErrorInfo"?\s*,\s*\[(\d+)"#).expect("error pattern"),
+    );
     &RE
 }
 
@@ -499,7 +578,15 @@ mod tests {
         // The site nests it: the outer array's first element is the frame, whose
         // third slot holds the payload string. A flat shape is not the wire.
         let line = serde_json::json!([
-            ["wrb.fr", null, inner.to_string(), null, null, null, "generic"],
+            [
+                "wrb.fr",
+                null,
+                inner.to_string(),
+                null,
+                null,
+                null,
+                "generic"
+            ],
             ["di", 21]
         ]);
         line.to_string()
@@ -517,7 +604,10 @@ mod tests {
     fn cookies_are_read_by_name_and_missing_ones_are_not_invented() {
         let header = "__Secure-1PSID=abc; SAPISID=xyz; NID=1";
         assert_eq!(cookie_value(header, "SAPISID").as_deref(), Some("xyz"));
-        assert_eq!(cookie_value(header, "__Secure-1PSID").as_deref(), Some("abc"));
+        assert_eq!(
+            cookie_value(header, "__Secure-1PSID").as_deref(),
+            Some("abc")
+        );
         assert_eq!(cookie_value(header, "SID"), None);
     }
 
@@ -546,7 +636,10 @@ mod tests {
         session.validate().expect("usable");
         let header = session.authorization().expect("signature");
         assert!(header.starts_with("SAPISIDHASH "), "{header}");
-        let (stamp, digest) = header.trim_start_matches("SAPISIDHASH ").split_once('_').expect("stamp_digest");
+        let (stamp, digest) = header
+            .trim_start_matches("SAPISIDHASH ")
+            .split_once('_')
+            .expect("stamp_digest");
         assert!(stamp.chars().all(|c| c.is_ascii_digit()), "{stamp}");
         assert_eq!(digest.len(), 40, "sha1 hex");
     }
@@ -563,7 +656,11 @@ mod tests {
         session.auth_user = Some("1".into());
         assert_eq!(session.prefix(), "/u/1");
         session.auth_user = Some("  ".into());
-        assert_eq!(session.prefix(), "", "blank is the primary login, not a path");
+        assert_eq!(
+            session.prefix(),
+            "",
+            "blank is the primary login, not a path"
+        );
     }
 
     #[test]
@@ -582,7 +679,11 @@ mod tests {
         assert_eq!(inner[17], json!([[4]]), "think");
         assert_eq!(inner[59], json!("UUID-1"));
         assert_eq!(inner[0][0], json!("привет"));
-        assert_eq!(inner[41], json!([2]), "turn must not enter the account history");
+        assert_eq!(
+            inner[41],
+            json!([2]),
+            "turn must not enter the account history"
+        );
     }
 
     #[test]

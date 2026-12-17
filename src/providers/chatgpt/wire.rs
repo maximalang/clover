@@ -11,10 +11,7 @@
 //!    the secret we keep; the token is minted and cached, never stored.
 //! 2. `POST /backend-api/sentinel/chat-requirements` with a requirements token `p`
 //!    answers the chat token plus the challenges the site wants solved.
-//! 3. The proof-of-work is solved locally (`pow`). Turnstile is asked for on this
-//!    account and *not enforced on the turn*, which is why this leaf needs no
-//!    browser; if a site ever enforces it, `Challenge` says so plainly instead of
-//!    pretending.
+//! 3. If interactive verification is requested, stop before the turn.
 //! 4. `POST /backend-api/f/conversation` streams the answer as SSE.
 
 use std::{
@@ -25,8 +22,9 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::providers::chatgpt::{
-    config::ChatgptAccount, error::ChatgptError, models::ChatgptModel, pow,
+use crate::providers::{
+    chatgpt::{config::ChatgptAccount, error::ChatgptError, models::ChatgptModel, pow},
+    shared::{availability, completion::Piece},
 };
 
 /// The site root.
@@ -63,24 +61,31 @@ fn client_for(egress: Option<&str>) -> Result<wreq::Client, ChatgptError> {
     }
     // The site refuses a handshake that does not look like a browser; the emulation
     // is what makes the same request that works from a page work from here.
-    let emulation = crate::providers::grok::client::emulation_for("chrome131").map_err(|error| {
-        ChatgptError::Upstream { detail: format!("cannot pin the chatgpt fingerprint: {error}") }
-    })?;
+    let emulation =
+        crate::providers::grok::client::emulation_for("chrome131").map_err(|error| {
+            ChatgptError::Upstream {
+                detail: format!("cannot pin the chatgpt fingerprint: {error}"),
+            }
+        })?;
     let mut builder = wreq::Client::builder()
         .cookie_store(false)
         .emulation(emulation)
         .timeout(Duration::from_secs(180));
     if let Some(egress) = egress {
-        builder = builder.proxy(wreq::Proxy::all(egress).map_err(|error| {
-            ChatgptError::BadRequest {
-                detail: format!("chatgpt account egress is not a usable proxy: {error}"),
-            }
-        })?);
+        builder =
+            builder.proxy(
+                wreq::Proxy::all(egress).map_err(|error| ChatgptError::BadRequest {
+                    detail: format!("chatgpt account egress is not a usable proxy: {error}"),
+                })?,
+            );
     }
-    let client = builder
-        .build()
-        .map_err(|error| ChatgptError::Upstream { detail: format!("cannot build the chatgpt client: {error}") })?;
-    CLIENTS.write().expect("clients lock").insert(key, client.clone());
+    let client = builder.build().map_err(|error| ChatgptError::Upstream {
+        detail: format!("cannot build the chatgpt client: {error}"),
+    })?;
+    CLIENTS
+        .write()
+        .expect("clients lock")
+        .insert(key, client.clone());
     Ok(client)
 }
 
@@ -185,6 +190,11 @@ impl Session {
             .await
             .map_err(|error| transport(&error))?;
         let status = response.status().as_u16();
+        if status == 429 {
+            return Err(ChatgptError::RateLimit {
+                retry_after: availability::retry_after(response.headers()),
+            });
+        }
         let text = response.text().await.map_err(|error| transport(&error))?;
         if status == 401 || status == 403 {
             return Err(ChatgptError::Unauthorized {
@@ -193,7 +203,7 @@ impl Session {
         }
         if status != 200 {
             return Err(ChatgptError::Upstream {
-                detail: format!("session request answered {status}: {}", clip(&text)),
+                detail: format!("session request answered {status}"),
             });
         }
         serde_json::from_str(&text).map_err(|error| ChatgptError::Protocol {
@@ -203,7 +213,10 @@ impl Session {
 
     /// The access token for this account, minted and cached.
     async fn access_token(&self, client: &wreq::Client) -> Result<String, ChatgptError> {
-        if let Some((token, minted)) = TOKENS.read().expect("tokens lock").get(&self.label)
+        if let Some((token, minted)) = TOKENS
+            .read()
+            .expect("tokens lock")
+            .get(&availability::key("chatgpt", &self.cookie))
             && minted.elapsed() < TOKEN_TTL
         {
             return Ok(token.clone());
@@ -217,49 +230,20 @@ impl Session {
                 detail: "the site answered a session without an access token".to_string(),
             })?
             .to_string();
-        TOKENS
-            .write()
-            .expect("tokens lock")
-            .insert(self.label.clone(), (token.clone(), Instant::now()));
+        TOKENS.write().expect("tokens lock").insert(
+            availability::key("chatgpt", &self.cookie),
+            (token.clone(), Instant::now()),
+        );
         Ok(token)
     }
 
-    /// Run one turn and return what the assistant said.
-    ///
-    /// # Errors
-    /// See [`ChatgptError`]; a refused challenge is [`ChatgptError::Challenge`].
-    pub async fn ask(
+    /// Opens a single upstream turn. Do not retry a refused request.
+    pub(crate) async fn ask(
         &self,
         model: &ChatgptModel,
         prompt: &str,
         parent: Option<(&str, &str)>,
-    ) -> Result<Answer, ChatgptError> {
-        match self.ask_once(model, prompt, parent).await {
-            // A token minted seconds ago can still be refused before its TTL runs out.
-            // Dropping it and repeating the handshake is the whole recovery; only the
-            // second refusal means the cookie itself is dead.
-            Err(ChatgptError::SessionRefused { detail }) => {
-                forget_token(&self.label);
-                match self.ask_once(model, prompt, parent).await {
-                    Err(ChatgptError::SessionRefused { detail: again }) => {
-                        Err(ChatgptError::Unauthorized {
-                            detail: format!("{detail}; a second attempt was refused too: {again}"),
-                        })
-                    }
-                    other => other,
-                }
-            }
-            other => other,
-        }
-    }
-
-    /// One attempt: mint or reuse the token, run the handshake and the turn.
-    async fn ask_once(
-        &self,
-        model: &ChatgptModel,
-        prompt: &str,
-        parent: Option<(&str, &str)>,
-    ) -> Result<Answer, ChatgptError> {
+    ) -> Result<wreq::Response, ChatgptError> {
         self.validate()?;
         let client = client_for(self.egress.as_deref())?;
         let token = self.access_token(&client).await?;
@@ -268,12 +252,13 @@ impl Session {
         // The fingerprint and `p` are one pair: `p` is also the key the challenge is
         // XORed with, so it must be the value this request sends.
         let config = pow::Config::fresh(USER_AGENT);
-        let requirements_token = pow::requirements_token(&config).ok_or_else(|| {
-            ChatgptError::Challenge {
+        let requirements_token =
+            pow::requirements_token(&config).ok_or_else(|| ChatgptError::Challenge {
                 detail: "could not compute the requirements token".to_string(),
-            }
-        })?;
-        let requirements = self.requirements(&client, &auth, &requirements_token).await?;
+            })?;
+        let requirements = self
+            .requirements(&client, &auth, &requirements_token)
+            .await?;
 
         let mut sentinel = vec![(
             "openai-sentinel-chat-requirements-token".to_string(),
@@ -283,13 +268,9 @@ impl Session {
             sentinel.push(("openai-sentinel-proof-token".to_string(), proof));
         }
         if requirements.needs_turnstile {
-            // Not a guess: the site asks for it in the handshake and has not enforced
-            // it on a turn for this account. If that changes, this is the branch that
-            // has to grow a solver, and it says so instead of hanging.
-            tracing::debug!(
-                "chatgpt {} was offered a turnstile challenge and is sending the turn without it",
-                self.label
-            );
+            return Err(ChatgptError::Challenge {
+                detail: "Provider verification required; no turn was submitted".into(),
+            });
         }
 
         let mut request = client
@@ -313,36 +294,21 @@ impl Session {
             .map_err(|error| transport(&error))?;
 
         let status = response.status().as_u16();
-        // The site says how long to wait when it throttles; passing that on is the
-        // difference between a client backing off correctly and hammering us again.
-        let wait = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|text| text.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
-        let text = response.text().await.map_err(|error| transport(&error))?;
-        if status == 401 || status == 403 {
-            return Err(ChatgptError::SessionRefused {
-                detail: format!(
-                    "the site refused the turn with {status}; the sentinel handshake was not \
-                     accepted: {}",
-                    clip(&text)
-                ),
-            });
+        let wait = availability::retry_after(response.headers());
+        match status {
+            200 => Ok(response),
+            401 | 403 => {
+                forget_token(&availability::key("chatgpt", &self.cookie));
+                Err(ChatgptError::Unauthorized {
+                    detail: format!("turn refused ({status}); check sign-in and access"),
+                })
+            }
+            429 => Err(ChatgptError::RateLimit { retry_after: wait }),
+            500..=599 => Err(ChatgptError::Congestion { retry_after: wait }),
+            _ => Err(ChatgptError::Upstream {
+                detail: format!("the turn answered {status}"),
+            }),
         }
-        if status == 429 {
-            return Err(ChatgptError::RateLimit { retry_after: wait });
-        }
-        if status >= 500 {
-            return Err(ChatgptError::Congestion { retry_after: wait });
-        }
-        if status != 200 {
-            return Err(ChatgptError::Upstream {
-                detail: format!("the turn answered {status}: {}", clip(&text)),
-            });
-        }
-        parse_stream(&text)
     }
 
     /// The sentinel handshake: chat token plus whichever challenges come with it.
@@ -366,6 +332,11 @@ impl Session {
             .await
             .map_err(|error| transport(&error))?;
         let status = response.status().as_u16();
+        if status == 429 {
+            return Err(ChatgptError::RateLimit {
+                retry_after: availability::retry_after(response.headers()),
+            });
+        }
         let text = response.text().await.map_err(|error| transport(&error))?;
         if status == 401 || status == 403 {
             return Err(ChatgptError::Unauthorized {
@@ -374,7 +345,7 @@ impl Session {
         }
         if status != 200 {
             return Err(ChatgptError::Upstream {
-                detail: format!("sentinel answered {status}: {}", clip(&text)),
+                detail: format!("sentinel answered {status}"),
             });
         }
         let body: Value = serde_json::from_str(&text).map_err(|error| ChatgptError::Protocol {
@@ -416,7 +387,11 @@ impl Session {
                 None
             }
         };
-        Ok(Requirements { chat_token, proof, needs_turnstile })
+        Ok(Requirements {
+            chat_token,
+            proof,
+            needs_turnstile,
+        })
     }
 }
 
@@ -458,6 +433,7 @@ struct Requirements {
 #[derive(Debug, Clone, Default)]
 pub struct Answer {
     /// What the assistant said.
+    #[cfg(test)]
     pub text: String,
     /// The site conversation the stream named: the handle a next turn resumes.
     pub conversation_id: Option<String>,
@@ -505,143 +481,128 @@ fn turn_body(model: &ChatgptModel, prompt: &str, parent: Option<(&str, &str)>) -
     body
 }
 
-/// Read an SSE body to its end and return the assistant's text.
-///
-/// The stream is a sequence of snapshots and patch operations over one message:
-///
-/// - `{"v":{"message":{…"parts":["од"]…}}}` — a snapshot, replace what we have;
-/// - `{"o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"ин два"}]}`
-///   — a list of operations, and `parts/0` is the only one that carries text;
-/// - `{"p":"/message/content/parts/0","o":"replace","v":"…"}` — a single operation.
-///
-/// Treating an append as a snapshot is what makes a client answer `кл` where the
-/// model said `клевер`, so both forms are handled and both are pinned by tests.
-///
-/// # Errors
-/// [`ChatgptError::Protocol`] when the stream itself reports an error frame or
-/// carries no assistant text at all.
-fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
-    /// The one path that carries the answer's text.
-    const PARTS: &str = "/message/content/parts/0";
-
-    fn apply(text: &mut String, path: Option<&str>, op: Option<&str>, value: Option<&Value>) {
-        if path != Some(PARTS) {
-            return;
-        }
-        let Some(value) = value else { return };
-        match op {
-            Some("append") => {
-                if let Some(chunk) = value.as_str() {
-                    text.push_str(chunk);
-                }
-            }
-            // A replace is what a snapshot is called when it arrives as an operation.
-            _ => {
-                if let Some(full) = value.as_str() {
-                    *text = full.to_string();
-                }
-            }
-        }
+/// Decode either a complete snapshot or an ordered operation batch. Metadata
+/// never enters the emitted text. A truncated socket is not a successful End.
+fn decode(payload: &str, answer: &mut Answer) -> Vec<Piece> {
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return vec![Piece::End];
     }
-
-    let mut text = String::new();
-    let mut seen = false;
-    // Where the site says this turn lives: the conversation id and the id of the
-    // assistant's text message a following turn quotes as its parent.
-    let mut conversation_id: Option<String> = None;
-    let mut message_id: Option<String> = None;
-
-    for line in body.lines() {
-        let Some(payload) = line.strip_prefix("data: ") else { continue };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Value>(payload) else { continue };
-
-        if frame.get("type").and_then(Value::as_str) == Some("error") {
-            return Err(ChatgptError::Protocol {
-                detail: format!(
-                    "the stream reported an error: {}",
-                    frame
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("no message")
-                ),
-            });
-        }
-
-        if conversation_id.is_none() {
-            conversation_id = frame
-                .get("conversation_id")
-                .or_else(|| frame.pointer("/v/conversation_id"))
+    if payload.is_empty() {
+        return vec![];
+    }
+    let Ok(frame) = serde_json::from_str::<Value>(payload) else {
+        return vec![Piece::Fault("invalid SSE payload")];
+    };
+    if frame["type"] == "error" || !frame["error"].is_null() {
+        return vec![Piece::Fault(
+            if frame
+                .pointer("/error/message")
                 .and_then(Value::as_str)
-                .map(str::to_string);
-        }
-
-        // Form 1: a message snapshot.
-        if let Some(message) = frame.pointer("/v/message") {
-            let assistant = message.pointer("/author/role").and_then(Value::as_str) == Some("assistant");
-            // Only the assistant's text message is a parent a next turn can hang
-            // off: the system and editable-context snapshots carry ids of their own.
-            if assistant
-                && message.pointer("/content/content_type").and_then(Value::as_str) == Some("text")
+                .is_some_and(|s| s.to_ascii_lowercase().contains("too many requests"))
+                || frame["error"]["code"] == 429
+                || frame["error"]["type"] == "rate_limit_error"
             {
-                message_id = message.get("id").and_then(Value::as_str).map(str::to_string);
-            }
-            if assistant
-                && let Some(part) = message.pointer("/content/parts/0").and_then(Value::as_str)
-                && !part.is_empty()
-            {
-                text = part.to_string();
-                seen = true;
-            }
-            continue;
+                "too many requests"
+            } else {
+                "upstream stream error"
+            },
+        )];
+    }
+    if frame["type"] == "message_stream_complete" {
+        return vec![Piece::End];
+    }
+    if answer.conversation_id.is_none() {
+        answer.conversation_id = frame
+            .get("conversation_id")
+            .or_else(|| frame.pointer("/v/conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    if let Some(message) = frame.pointer("/v/message") {
+        if message["author"]["role"] != "assistant"
+            || message["content"]["content_type"]
+                .as_str()
+                .is_some_and(|kind| kind != "text")
+        {
+            return vec![];
         }
-
-        // Form 2: a batch of operations under `v`.
-        if let Some(operations) = frame.get("v").and_then(Value::as_array) {
-            for operation in operations {
-                apply(
-                    &mut text,
-                    operation.get("p").and_then(Value::as_str),
-                    operation.get("o").and_then(Value::as_str),
-                    operation.get("v"),
-                );
-                seen = true;
-            }
-            continue;
+        if let Some(id) = message["id"].as_str() {
+            answer.message_id = Some(id.to_owned());
         }
+        if let Some(text) = message["content"]["parts"][0]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            return vec![Piece::Snapshot(text.to_owned())];
+        }
+        return vec![];
+    }
+    let ops = frame["v"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(&frame), Vec::as_slice);
+    ops.iter()
+        .filter_map(|op| {
+            if op["p"] != "/message/content/parts/0" {
+                return None;
+            }
+            let text = op["v"].as_str()?.to_owned();
+            Some(if op["o"] == "append" {
+                Piece::Append(text)
+            } else {
+                Piece::Snapshot(text)
+            })
+        })
+        .collect()
+}
 
-        // Form 3: one operation at the top level.
-        if frame.get("p").is_some() {
-            apply(
-                &mut text,
-                frame.get("p").and_then(Value::as_str),
-                frame.get("o").and_then(Value::as_str),
-                frame.get("v"),
-            );
-            seen = true;
+pub(crate) fn pieces(
+    response: wreq::Response,
+    meta: std::sync::Arc<std::sync::Mutex<Answer>>,
+) -> impl futures::Stream<Item = Piece> + Send {
+    use eventsource_stream::Eventsource;
+    use futures::StreamExt;
+    async_stream::stream! {
+        let mut events=Box::pin(response.bytes_stream().eventsource());
+        while let Some(event)=events.next().await {
+            let Ok(event)=event else {yield Piece::Fault("interrupted event stream");break;};
+            let parts=decode(&event.data,&mut meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            for part in parts {
+                if matches!(part, Piece::Fault("too many requests")) {
+                    availability::pause_site("chatgpt", None);
+                }
+                yield part;
+            }
         }
     }
+}
 
-    if !seen || text.trim().is_empty() {
+#[cfg(test)]
+fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
+    let mut answer = Answer::default();
+    for payload in body.lines().filter_map(|s| s.strip_prefix("data:")) {
+        for part in decode(payload, &mut answer) {
+            match part {
+                Piece::Append(s) => answer.text.push_str(&s),
+                Piece::Snapshot(s) => answer.text = s,
+                Piece::End => {}
+                Piece::Fault(e) => return Err(ChatgptError::Protocol { detail: e.into() }),
+            }
+        }
+    }
+    if answer.text.is_empty() {
         return Err(ChatgptError::Protocol {
-            detail: "the stream carried no assistant text".to_string(),
+            detail: "no assistant text".into(),
         });
     }
-    Ok(Answer { text, conversation_id, message_id })
+    Ok(answer)
 }
 
 /// Map a transport failure.
 fn transport(error: &wreq::Error) -> ChatgptError {
-    ChatgptError::Upstream { detail: format!("transport: {error}") }
-}
-
-/// The first few characters of an upstream body, for a message.
-fn clip(text: &str) -> String {
-    let flat = text.replace(['\n', '\r'], " ");
-    flat.chars().take(180).collect()
+    ChatgptError::Upstream {
+        detail: format!("transport: {error}"),
+    }
 }
 
 #[cfg(test)]
@@ -657,7 +618,11 @@ mod tests {
             egress: None,
         };
         let error = session.validate().expect_err("must refuse");
-        assert!(error.message().contains("__Secure-next-auth.session-token"), "{}", error.message());
+        assert!(
+            error.message().contains("__Secure-next-auth.session-token"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -684,7 +649,10 @@ mod tests {
             "data: {\"o\":\"patch\",\"v\":[{\"p\":\"/message/content/parts/0\",\"o\":\"append\",\"v\":\"ин два три четыре пять\"},{\"p\":\"/message/metadata/x\",\"o\":\"replace\",\"v\":null}]}\n\n",
             "data: {\"type\":\"message_stream_complete\"}\n\n"
         );
-        assert_eq!(parse_stream(body).expect("answer").text, "один два три четыре пять");
+        assert_eq!(
+            parse_stream(body).expect("answer").text,
+            "один два три четыре пять"
+        );
     }
 
     #[test]
@@ -738,13 +706,22 @@ mod tests {
     fn an_error_frame_is_an_error_and_not_an_empty_answer() {
         let body = "data: {\"type\":\"error\",\"error\":{\"message\":\"too many requests\"}}\n\n";
         let error = parse_stream(body).expect_err("must fail");
-        assert!(error.message().contains("too many requests"), "{}", error.message());
+        assert!(
+            error.message().contains("too many requests"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
     fn a_stream_without_an_assistant_turn_says_so() {
-        let error = parse_stream("data: {\"type\":\"message_stream_complete\"}\n\n").expect_err("must fail");
-        assert!(error.message().contains("no assistant text"), "{}", error.message());
+        let error = parse_stream("data: {\"type\":\"message_stream_complete\"}\n\n")
+            .expect_err("must fail");
+        assert!(
+            error.message().contains("no assistant text"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -752,7 +729,10 @@ mod tests {
         let plus: serde_json::Value =
             serde_json::from_str(r#"{"user":{"email":"a@b"},"account":{"planType":"plus"}}"#)
                 .expect("json");
-        assert!(plan_is_paid(&plus), "account.planType is where the site says plus now");
+        assert!(
+            plan_is_paid(&plus),
+            "account.planType is where the site says plus now"
+        );
         let free: serde_json::Value =
             serde_json::from_str(r#"{"account":{"planType":"free"}}"#).expect("json");
         assert!(!plan_is_paid(&free));
@@ -771,7 +751,10 @@ mod tests {
         assert_eq!(body["model"], "gpt-5.6-terra-wm");
         assert_eq!(body["messages"][0]["content"]["parts"][0], "привет");
         assert_eq!(body["conversation_mode"]["kind"], "primary_assistant");
-        assert!(body.get("conversation_id").is_none(), "a fresh chat names no conversation");
+        assert!(
+            body.get("conversation_id").is_none(),
+            "a fresh chat names no conversation"
+        );
     }
 
     #[test]

@@ -17,7 +17,6 @@ use crate::{
     claude_code_state::ClaudeCodeState,
     claude_web_state::ClaudeWebState,
     error::{CheckClaudeErr, ClewdrError},
-    utils::print_out_text,
 };
 
 /// Merges server-sent events (SSE) from a stream into a single string
@@ -39,14 +38,17 @@ pub async fn merge_sse(
     struct Data {
         completion: String,
     }
-    Ok(stream
-        .try_filter_map(async |event| {
-            Ok(serde_json::from_str::<Data>(&event.data)
-                .map(|data| data.completion)
-                .ok())
-        })
-        .try_collect()
-        .await?)
+    futures::pin_mut!(stream);
+    let mut text = String::new();
+    while let Some(event) = stream.try_next().await? {
+        if let Some(error) = crate::error::claude_stream_limit(&event.data) {
+            return Err(error);
+        }
+        if let Ok(data) = serde_json::from_str::<Data>(&event.data) {
+            text.push_str(&data.completion);
+        }
+    }
+    Ok(text)
 }
 
 impl ClaudeWebState {
@@ -70,111 +72,86 @@ impl ClaudeWebState {
         wreq_res: wreq::Response,
     ) -> Result<axum::response::Response, ClewdrError> {
         if self.stream {
-            return self.transform_stream_response(wreq_res).await;
+            if crate::config::CLEWDR_CONFIG.load().enable_web_count_tokens
+                && let Some(tokens) = self.try_code_count_tokens().await
+            {
+                self.usage.input_tokens = tokens;
+            }
+            return Ok(self.transform_stream_response(wreq_res));
         }
         self.transform_buffered_response(wreq_res).await
     }
 
     /// Stream the upstream SSE through to the client, accumulating usage as it
     /// goes and persisting it once the stream ends.
-    async fn transform_stream_response(
-        &mut self,
-        wreq_res: wreq::Response,
-    ) -> Result<axum::response::Response, ClewdrError> {
+    fn transform_stream_response(&mut self, wreq_res: wreq::Response) -> axum::response::Response {
         // Stream through while accumulating completion text; persist usage at end
-        let mut input_tokens = u64::from(self.usage.input_tokens);
+        let input_tokens = u64::from(self.usage.input_tokens);
         let handle = self.cookie_pool.clone();
         let cookie = self.cookie.clone();
         let enable_precise = crate::config::CLEWDR_CONFIG.load().enable_web_count_tokens;
-        let last_params = self.last_params.clone();
+        let model = self.last_params.take().map(|params| params.model);
         let endpoint = self.endpoint.clone();
         let proxy = self.proxy.clone();
         let client = self.client.clone();
-        // try to get precise input tokens via Claude Code count_tokens if enabled
-        if crate::config::CLEWDR_CONFIG.load().enable_web_count_tokens
-            && let Some(tokens) = self.try_code_count_tokens().await
-        {
-            input_tokens = u64::from(tokens);
-        }
-
         let stream = wreq_res
             .bytes_stream()
             .eventsource()
             .map_err(axum::Error::new);
         let stream = try_stream! {
             let mut acc = String::new();
-            #[derive(serde::Deserialize)]
-            struct Data { completion: String }
             futures::pin_mut!(stream);
-            while let Some(event) = stream.try_next().await? {
-                if let Ok(d) = serde_json::from_str::<Data>(&event.data) {
-                    acc.push_str(&d.completion);
+            // Some consumers drop the body as soon as they see the final event.
+            // Retain only that frame while accounting; preceding text stays live.
+            let terminal = loop {
+                let Some(event) = stream.try_next().await? else { break None };
+                if crate::error::claude_stream_limit(&event.data).is_some() {
+                    yield SseEvent::default().event("error").data(crate::error::CLAUDE_LIMIT_FRAME);
+                    return;
                 }
-                let e = SseEvent::default().event(event.event).id(event.id);
-                let e = if let Some(retry) = event.retry { e.retry(retry) } else { e };
-                yield e.data(event.data);
-            }
-            // on end of stream, compute output tokens and persist totals
-            if !acc.is_empty() {
-                // Prefer official count_tokens if enabled and possible; else estimate locally
-                let mut out = None;
-                if enable_precise
-                    && let Some(model) = last_params.as_ref().map(|p| p.model.clone())
+                let mut finished = event.event == "message_stop";
+                if let Ok(frame) = serde_json::from_str::<serde_json::Value>(&event.data) {
+                    if let Some(text) = frame["completion"].as_str().or_else(|| frame.pointer("/delta/text").and_then(serde_json::Value::as_str)) {
+                        acc.push_str(text);
+                    }
+                    finished |= frame["type"] == "message_stop" || frame["stop_reason"].is_string();
+                }
+                let mut e = SseEvent::default().event(event.event).id(event.id);
+                if let Some(retry) = event.retry { e = e.retry(retry); }
+                let e = e.data(event.data);
+                if finished { break Some(e); }
+                yield e;
+            };
+            if let Some(c) = cookie {
+                let precise = if enable_precise && !acc.is_empty()
+                    && let Some(name) = model.as_ref()
+                    && crate::providers::shared::availability::wait_for("claude").is_none()
                 {
-                    out = count_code_output_tokens_for_text(
-                        cookie.clone(), endpoint.clone(), proxy.clone(), client.clone(),
-                        model, acc.clone(), handle.clone()
-                    ).await.map(u64::from);
-                }
-                let out = out.unwrap_or_else(|| {
+                    count_code_output_tokens_for_text(
+                        Some(c.clone()), endpoint, proxy, client, name.clone(), acc.clone(), handle.clone()
+                    ).await
+                } else { None };
+                let out = precise.unwrap_or_else(|| {
+                    if acc.is_empty() { return 0; }
                     let usage = anthropic_wire::Usage {
                         input_tokens: u32::try_from(input_tokens).unwrap_or(u32::MAX),
                         output_tokens: 0,
                     };
-                    let resp = anthropic_wire::CreateMessageResponse::text(acc.clone(), String::default(), usage);
-                    u64::from(resp.count_tokens())
+                    anthropic_wire::CreateMessageResponse::text(acc, String::default(), usage).count_tokens()
                 });
-                if let Some(mut c) = cookie.clone() {
-                    let family = last_params
-                        .as_ref()
-                        .map(|p| p.model.as_str())
-                        .map_or(crate::config::ModelFamily::Other, |m| {
-                            let m = m.to_ascii_lowercase();
-                            if m.contains("opus") {
-                                crate::config::ModelFamily::Opus
-                            } else if m.contains("sonnet") {
-                                crate::config::ModelFamily::Sonnet
-                            } else {
-                                crate::config::ModelFamily::Other
-                            }
-                        });
-                    c.add_and_bucket_usage(input_tokens, out, family);
-                    handle.return_cookie(c, None);
+                let family = model.as_deref().map_or(crate::config::ModelFamily::Other, Self::classify_model);
+                handle.record_usage(&c, input_tokens, u64::from(out), family);
+                if terminal.is_some() && let Some(name) = model.as_deref() {
+                    crate::providers::shared::availability::confirm_claude("claude", &c, name);
                 }
-            } else if let Some(mut c) = cookie.clone() {
-                // still persist input tokens to maintain parity
-                let family = last_params
-                    .as_ref()
-                    .map(|p| p.model.as_str())
-                    .map_or(crate::config::ModelFamily::Other, |m| {
-                        let m = m.to_ascii_lowercase();
-                        if m.contains("opus") {
-                            crate::config::ModelFamily::Opus
-                        } else if m.contains("sonnet") {
-                            crate::config::ModelFamily::Sonnet
-                        } else {
-                            crate::config::ModelFamily::Other
-                        }
-                    });
-                c.add_and_bucket_usage(input_tokens, 0, family);
-                handle.return_cookie(c, None);
             }
+            if let Some(event) = terminal { yield event; }
         };
         // normalize error type for axum SSE
         let stream = stream.map_err(|e: axum::Error| -> BoxError { e.into() });
-        Ok(Sse::new(stream)
+        Sse::new(stream)
             .keep_alive(axum::response::sse::KeepAlive::default())
-            .into_response())
+            .into_response()
     }
 
     /// Collect the whole upstream response and return it as a single JSON body.
@@ -189,9 +166,19 @@ impl ClaudeWebState {
         let stream = wreq_res.bytes_stream();
         let stream = stream.eventsource();
         let text = merge_sse(stream).await?;
-        print_out_text(text.clone(), "claude_web_non_stream.txt");
-        let mut response =
-            CreateMessageResponse::text(text.clone(), String::default(), self.usage.clone());
+        if text.is_empty() {
+            return Err(ClewdrError::UnexpectedNone {
+                msg: "empty Claude response",
+            });
+        }
+        let mut response = CreateMessageResponse::text(
+            text.clone(),
+            self.last_params
+                .as_ref()
+                .map(|p| p.model.clone())
+                .unwrap_or_default(),
+            self.usage.clone(),
+        );
 
         // Prefer official counting if enabled
         let enable_precise = crate::config::CLEWDR_CONFIG.load().enable_web_count_tokens;

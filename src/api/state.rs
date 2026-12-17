@@ -29,7 +29,11 @@ use crate::{
 /// `chatgpt` is how the engine names the leaf; `gpt` is how people type it.
 fn canonical(raw: &str) -> Result<String, ApiError> {
     let lower = raw.trim().to_ascii_lowercase();
-    let name = if lower == "gpt" { "chatgpt" } else { lower.as_str() };
+    let name = if lower == "gpt" {
+        "chatgpt"
+    } else {
+        lower.as_str()
+    };
     if KILL_SWITCH_PROVIDERS.contains(&name) {
         Ok(name.to_string())
     } else {
@@ -101,7 +105,7 @@ pub async fn api_get_state(State(pool): State<CookiePool>) -> Result<Json<Value>
         .map(|account| account.display_name().to_string())
         .collect();
 
-    let leaves = json!({
+    let mut leaves = json!({
         "claude": leaf_state(
             "claude", "claude", snapshot.cookies.len(), &claude_labels,
             !config.disabled_off("claude"), config.kill_switch_on("claude"),
@@ -120,6 +124,19 @@ pub async fn api_get_state(State(pool): State<CookiePool>) -> Result<Json<Value>
         ),
     });
 
+    let readiness = super::health::api_health(State(pool.clone())).await.0;
+    for key in ["claude", "grok", "gemini", "chatgpt"] {
+        let leaf = &mut leaves[key];
+        leaf["ready"] = readiness["leaves"][key]["ready"].clone();
+        if leaf["enabled"] == true && leaf["ready"] == false {
+            if let Some(wait) = readiness["leaves"][key]["retry_after"].as_u64() {
+                leaf["status"] = json!("cooldown");
+                leaf["retry_after"] = json!(wait);
+            } else {
+                leaf["status"] = json!("unavailable");
+            }
+        }
+    }
     let accounts = accounts_value(&pool);
     let port = config.port();
     let api_key = config.password().to_string();
@@ -155,14 +172,16 @@ pub struct KillBody {
     pub on: bool,
 }
 
-async fn store_and_save(pool: &CookiePool, next: crate::config::ClewdrConfig) -> Result<(), ApiError> {
+pub(super) async fn store_and_save(
+    pool: &CookiePool,
+    next: crate::config::ClewdrConfig,
+) -> Result<(), ApiError> {
     let next = next.validate();
-    CLEWDR_CONFIG.store(Arc::new(next));
-    CLEWDR_CONFIG
-        .load()
-        .save(&pool.snapshot())
+    next.save(&pool.snapshot())
         .await
-        .map_err(|error| ApiError::internal(format!("could not save the config: {error}")))
+        .map_err(|error| ApiError::internal(format!("could not save the config: {error}")))?;
+    CLEWDR_CONFIG.store(Arc::new(next));
+    Ok(())
 }
 
 /// Turns one leaf on or off without touching its accounts.
@@ -184,7 +203,9 @@ pub async fn api_leaf_enabled(
         next.disabled.push(name.clone());
     }
     store_and_save(&pool, next).await?;
-    Ok(Json(json!({ "ok": true, "provider": name, "enabled": body.enabled })))
+    Ok(Json(
+        json!({ "ok": true, "provider": name, "enabled": body.enabled }),
+    ))
 }
 
 /// Flips the kill-switch for one leaf (no direct requests while it is on).
@@ -206,5 +227,7 @@ pub async fn api_leaf_kill(
         next.kill_switch.push(name.clone());
     }
     store_and_save(&pool, next).await?;
-    Ok(Json(json!({ "ok": true, "provider": name, "kill": body.on })))
+    Ok(Json(
+        json!({ "ok": true, "provider": name, "kill": body.on }),
+    ))
 }

@@ -4,10 +4,8 @@
 //! does: the message list is flattened into one prompt, the tool instructions are
 //! appended to it, and calls are read back out of the answer by the shared bridge.
 //!
-//! Streaming is honest about its limits: the wire reads the frame stream to its end
-//! and returns the finished answer, so a streaming client receives one frame plus
-//! `[DONE]`. Slicing the text to fake chunks would put words in a different order
-//! than the model said them.
+//! Emit upstream text incrementally. Tool syntax is parsed after the full
+//! answer, before any potentially executable content is returned.
 
 use std::{
     collections::HashMap,
@@ -18,12 +16,8 @@ use std::{
 };
 
 use axum::{
-    Json,
-    http::{HeaderValue, header},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    http::header,
+    response::{IntoResponse, Response},
 };
 
 use crate::{
@@ -33,50 +27,23 @@ use crate::{
             config::ChatgptAccount,
             error::ChatgptError,
             models::{self, ChatgptModel},
-            wire::{Answer, Session},
+            wire::{self, Answer, Session},
         },
-        shared::toolbridge::{ToolConfig, render_messages},
+        shared::{
+            availability as health,
+            completion::Turn,
+            toolbridge::{ToolConfig, render_messages},
+        },
     },
-    types::openai::{
-        ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, MessageContent,
-        Usage,
-    },
+    types::openai::ChatCompletionRequest,
 };
 
 /// Which account serves the next request, so a pool is used rather than the first
 /// entry being hammered while the rest sit idle.
 static NEXT_ACCOUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// One turn at a time per account.
-///
-/// The site profiles an account by its cookie and device id; two turns in flight on
-/// one cookie at once is exactly the traffic shape a bot check looks for, and it also
-/// races the token handshake with itself. A request for a busy account waits its
-/// turn instead of fanning out.
-static GATES: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The gate of one account, created on first use.
-fn gate_of(key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut gates = GATES.lock().expect("gates lock");
-    Arc::clone(gates.entry(key.to_string()).or_default())
-}
-
-/// The key an account's gate is kept under.
-///
-/// The label when there is one. Two accounts may both be unnamed, and then the
-/// cookie is what tells them apart — a hash of it is enough for a key and never
-/// puts the value anywhere it could be read.
-fn gate_key(account: &ChatgptAccount) -> String {
-    match account.label.as_deref() {
-        Some(label) if !label.is_empty() => label.to_string(),
-        _ => {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            account.cookie.hash(&mut hasher);
-            format!("anon:{:x}", hasher.finish())
-        }
-    }
+pub(crate) fn gate_key(account: &ChatgptAccount) -> String {
+    health::key("chatgpt", &account.cookie)
 }
 
 /// The response header that carries the key a client may echo on its next request
@@ -150,7 +117,9 @@ struct Resume {
 /// eligible for this request.
 fn resume_for(eligible: &[ChatgptAccount], continue_from: Option<&str>) -> Option<Resume> {
     let stored = recall_conversation(continue_from?)?;
-    let account = eligible.iter().find(|account| gate_key(account) == stored.account)?;
+    let account = eligible
+        .iter()
+        .find(|account| gate_key(account) == stored.account)?;
     Some(Resume {
         account: account.clone(),
         conversation_id: stored.conversation_id,
@@ -158,19 +127,18 @@ fn resume_for(eligible: &[ChatgptAccount], continue_from: Option<&str>) -> Optio
     })
 }
 
-/// The thread a finished answer has just opened, for a retry to stay in.
-fn resume_of(eligible: &[ChatgptAccount], served_by: &str, answer: &Answer) -> Option<Resume> {
-    let (Some(conversation_id), Some(message_id)) =
-        (&answer.conversation_id, &answer.message_id)
-    else {
-        return None;
-    };
-    let account = eligible.iter().find(|account| gate_key(account) == served_by)?;
-    Some(Resume {
-        account: account.clone(),
-        conversation_id: conversation_id.clone(),
-        message_id: message_id.clone(),
-    })
+fn record_failure(key: &str, model: &str, error: &ChatgptError) {
+    match error {
+        ChatgptError::RateLimit { retry_after } => health::pause_site("chatgpt", *retry_after),
+        ChatgptError::Congestion {
+            retry_after: Some(delay),
+        } => health::pause_site("chatgpt", Some(*delay)),
+        ChatgptError::Unauthorized { .. }
+        | ChatgptError::SessionRefused { .. }
+        | ChatgptError::Challenge { .. } => health::pause(key, None),
+        ChatgptError::Upstream { .. } => health::invalidate(key, model),
+        _ => {}
+    }
 }
 
 /// Axum-facing entry: resolves, calls, and turns any failure into an OpenAI error.
@@ -195,8 +163,8 @@ async fn serve(
     request: ChatCompletionRequest,
     continue_from: Option<String>,
 ) -> Result<Response, ChatgptError> {
-    let model: &'static ChatgptModel = models::resolve(&request.model).ok_or_else(|| {
-        ChatgptError::BadRequest {
+    let model: &'static ChatgptModel =
+        models::resolve(&request.model).ok_or_else(|| ChatgptError::BadRequest {
             detail: format!(
                 "{} is not a ChatGPT model; served ids are: {}",
                 request.model,
@@ -206,20 +174,20 @@ async fn serve(
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-        }
-    })?;
+        })?;
     let config = ToolConfig::from_request(
         request.tools.as_ref(),
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
     )
-    .map_err(|error| ChatgptError::BadRequest { detail: error.to_string() })?;
+    .map_err(|error| ChatgptError::BadRequest {
+        detail: error.to_string(),
+    })?;
 
     let configured = accounts();
     if configured.is_empty() {
         return Err(ChatgptError::NoAccount {
-            detail: "no chatgpt account is configured; add one with POST /api/accounts"
-                .to_string(),
+            detail: "no chatgpt account is configured; add one with POST /api/accounts".to_string(),
         });
     }
     // Kill-switch: while it is on for this leaf, only accounts with an egress proxy
@@ -249,164 +217,52 @@ async fn serve(
         });
     }
 
-    // Opt-in continuation, the same contract as the grok leaf: echo the key from
-    // `x-clover-conversation` and send only the new turn; the site keeps the
-    // transcript. A conversation lives on the account that made it, so it continues
-    // there or not at all.
-    let mut resume = resume_for(&eligible, continue_from.as_deref());
-
-    // Tools are described in the prompt because the site has no `tools` field.
-    // The first-person bridge is refused by this model; it will write a request for
-    // an executor, which is the same information on the wire (`inject_requests`).
-    let mut prompt = config.inject_requests(&render_messages(&request.messages));
-    let (mut answer, mut served_by) =
-        ask_with_fallback(&eligible, model, &prompt, resume.as_ref()).await?;
-    let mut parsed = config.parse(&answer.text);
-
-    // A forced call that did not come is worth another turn: `tool_choice: required`
-    // is followed only some of the time and the model answers the greeting in prose
-    // instead. Two repeats, then the answer is returned as it is — never a made-up
-    // call.
-    let mut tries = 0;
-    while parsed.calls.is_empty() && config.forces_a_call() && tries < 2 {
-        tries += 1;
-        prompt = config.insist(&prompt);
-        // An insisted retry stays in the thread the last attempt opened: the parent
-        // is the message that attempt produced.
-        resume = resume_of(&eligible, &served_by, &answer);
-        let (next, by) = ask_with_fallback(&eligible, model, &prompt, resume.as_ref()).await?;
-        answer = next;
-        served_by = by;
-        parsed = config.parse(&answer.text);
+    if request.has_non_text_content() {
+        return Err(ChatgptError::BadRequest {
+            detail: "this endpoint only supports text".into(),
+        });
     }
-    let text = parsed.text;
-    let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
-    let message = ChatMessage {
-        role: "assistant".to_string(),
-        content,
-        name: None,
-        tool_calls: (!parsed.calls.is_empty()).then_some(parsed.calls),
-        tool_call_id: None,
-    };
-    let finish = if message.tool_calls.is_some() { "tool_calls" } else { "stop" };
-    let prompt_tokens = crate::providers::grok::stream::estimate_tokens(&prompt);
-    let completion_tokens = crate::providers::grok::stream::estimate_tokens(&text);
-    let body = ChatCompletionResponse {
-        id: format!("chatcmpl-chatgpt-{}", uuid::Uuid::new_v4().simple()),
-        object: "chat.completion".to_string(),
-        created: now_seconds(),
-        model: model.id.to_string(),
-        choices: vec![ChatChoice {
-            index: 0,
-            message: message.clone(),
-            finish_reason: Some(finish.to_string()),
-        }],
-        usage: Some(Usage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-        }),
-    };
-
-    // Remember the thread under the id this response hands out: a client that
-    // echoes it as `x-clover-conversation` continues the conversation on the site.
-    remember_conversation(&body.id, &answer, &served_by);
-
-    let key = body.id.clone();
-    let mut response = if request.stream.unwrap_or(false) {
-        streamed(&body)
-    } else {
-        Json(body).into_response()
-    };
-    if let Ok(value) = HeaderValue::from_str(&key) {
-        response.headers_mut().insert(CONVERSATION_HEADER, value);
+    let resume = resume_for(&eligible, continue_from.as_deref());
+    if continue_from.is_some() && resume.is_none() {
+        return Err(ChatgptError::BadRequest{detail:"Conversation expired or unavailable; resend full history without the continuation header".into()});
     }
-    Ok(response)
-}
-
-/// Unix seconds, for the `created` field.
-fn now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default()
-}
-
-/// Emits the finished answer as a single SSE frame plus `[DONE]`.
-fn streamed(body: &ChatCompletionResponse) -> Response {
-    let Some(choice) = body.choices.first() else {
-        return ChatgptError::Protocol { detail: "no choices in the answer".to_string() }
-            .into_response();
-    };
-    let chunk = serde_json::json!({
-        "id": body.id,
-        "object": "chat.completion.chunk",
-        "created": body.created,
-        "model": body.model,
-        "choices": [{ "index": 0, "delta": choice.message, "finish_reason": choice.finish_reason }],
-    });
-    let done = serde_json::json!({
-        "id": body.id,
-        "object": "chat.completion.chunk",
-        "created": body.created,
-        "model": body.model,
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": choice.finish_reason }],
-    });
-    let frames: Vec<Result<Event, std::convert::Infallible>> = vec![
-        Ok(Event::default().data(chunk.to_string())),
-        Ok(Event::default().data(done.to_string())),
-        Ok(Event::default().data("[DONE]")),
-    ];
-    Sse::new(futures::stream::iter(frames)).into_response()
-}
-
-/// Sends the turn to the accounts that can serve this model, moving on to the next
-/// one when this one refuses.
-///
-/// A dead cookie, a spent quota or a challenge is about one account, not about the
-/// request. One turn at a time per account is kept by [`gate_of`].
-async fn ask_with_fallback(
-    eligible: &[ChatgptAccount],
-    model: &ChatgptModel,
-    prompt: &str,
-    resume: Option<&Resume>,
-) -> Result<(Answer, String), ChatgptError> {
-    // A continued turn runs on the account that owns the conversation: another
-    // account has never heard of it and would answer the new text alone.
-    if let Some(resume) = resume {
-        let key = gate_key(&resume.account);
-        let gate = gate_of(&key);
-        let _turn = gate.lock().await;
-        let answer = Session::of(&resume.account)
-            .ask(model, prompt, Some((&resume.conversation_id, &resume.message_id)))
-            .await?;
-        return Ok((answer, key));
-    }
-    let start = pick_account(eligible.len());
-    let mut last_error: Option<ChatgptError> = None;
-    for offset in 0..eligible.len() {
-        let account = &eligible[(start + offset) % eligible.len()];
-        let gate = gate_of(&gate_key(account));
-        let _turn = gate.lock().await;
-        match Session::of(account).ask(model, prompt, None).await {
-            Ok(result) => return Ok((result, gate_key(account))),
-            Err(error) if worth_another_account(&error) => last_error = Some(error),
-            Err(error) => return Err(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| ChatgptError::NoAccount {
-        detail: "no chatgpt account could serve the turn".to_string(),
-    }))
-}
-
-/// Whether another account in the pool might answer where this one did not.
-///
-/// A bad request belongs to the caller and would fail on every account; so would
-/// "no account configured". Everything else this leaf can raise — a refused
-/// session, a rate limit, a challenge, a protocol surprise — is about one account's
-/// cookie or its luck on this turn, and the next account is tried.
-fn worth_another_account(error: &ChatgptError) -> bool {
-    !matches!(error, ChatgptError::BadRequest { .. } | ChatgptError::NoAccount { .. })
+    let prompt = config.inject_requests(&render_messages(&request.messages));
+    let pinned = resume.as_ref().map(|r| gate_key(&r.account));
+    let (index, key, guard) = health::select(
+        "chatgpt",
+        &eligible,
+        pick_account(eligible.len()),
+        pinned.as_deref(),
+        gate_key,
+    )
+    .map_err(|wait| match wait {
+        Some(wait) => ChatgptError::Capacity { wait },
+        None => ChatgptError::NoAccount {
+            detail: "No eligible active account; check sign-in".into(),
+        },
+    })?;
+    let account = &eligible[index];
+    let parent = resume
+        .as_ref()
+        .map(|r| (r.conversation_id.as_str(), r.message_id.as_str()));
+    let response = Session::of(account)
+        .ask(model, &prompt, parent)
+        .await
+        .inspect_err(|e| record_failure(&key, model.id, e))?;
+    let mut turn = Turn::new(model.id, config, &prompt, &request);
+    turn.continue_header = true;
+    let meta = Arc::new(Mutex::new(Answer::default()));
+    let parts = wire::pieces(response, Arc::clone(&meta));
+    Ok(turn
+        .reply(parts, move |id| {
+            health::confirm(&key, model.id);
+            let answer = meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            remember_conversation(id, &answer, &key);
+            drop(guard);
+        })
+        .await)
 }
 
 #[cfg(test)]
@@ -414,11 +270,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_dead_cookie_moves_the_request_to_the_next_account() {
-        assert!(worth_another_account(&ChatgptError::Unauthorized { detail: "dead".into() }));
-        assert!(worth_another_account(&ChatgptError::RateLimit { retry_after: None }));
-        assert!(!worth_another_account(&ChatgptError::BadRequest { detail: "bad".into() }));
-        assert!(!worth_another_account(&ChatgptError::NoAccount { detail: "none".into() }));
+    fn a_replaced_credential_is_not_the_previous_conversation_owner() {
+        let a = ChatgptAccount {
+            cookie: "first".into(),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.cookie = "replacement".into();
+        assert_ne!(gate_key(&a), gate_key(&b));
     }
 
     #[test]
@@ -426,7 +285,10 @@ mod tests {
         assert_eq!(pick_account(1), 0);
         let first = pick_account(3);
         let second = pick_account(3);
-        assert_ne!(first, second, "a pool of three must not always pick the same one");
+        assert_ne!(
+            first, second,
+            "a pool of three must not always pick the same one"
+        );
     }
 
     #[test]

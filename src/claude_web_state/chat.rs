@@ -1,9 +1,7 @@
 use anthropic_wire::CreateMessageParams;
-use colored::Colorize;
-use futures::TryFutureExt;
 use serde_json::json;
 use snafu::ResultExt;
-use tracing::{Instrument, debug, error, info, info_span};
+use tracing::{Instrument, debug, info_span};
 use wreq::{Method, Response, header::ACCEPT};
 
 use super::ClaudeWebState;
@@ -14,65 +12,39 @@ use crate::{
 };
 
 impl ClaudeWebState {
-    /// Attempts to send a chat message to Claude API with retry mechanism
-    ///
-    /// This method handles the complete chat flow including:
-    /// - Request preparation and logging
-    /// - Cookie management for authentication
-    /// - Executing the chat request with automatic retries on failure
-    /// - Response transformation according to the specified API format
-    /// - Error handling and cleanup
-    ///
-    /// The method implements a sophisticated retry mechanism to handle transient failures,
-    /// and manages conversation cleanup to prevent resource leaks. It also includes
-    /// performance tracking to measure response times.
-    ///
-    /// # Arguments
-    /// * `p` - The client request body containing messages and configuration
-    ///
-    /// # Returns
-    /// * `Result<axum::response::Response, ClewdrError>` - Formatted response or error
-    ///
+    /// Submit, switching account only for an account-scoped refusal that
+    /// happened before anything was sent to the consumer. A site-wide wait,
+    /// a partial stream or an exhausted pool ends the attempt without replay.
     /// # Errors
-    /// [`ClewdrError::TooManyRetries`] once `max_retries` attempts have all
-    /// failed, or any non-retryable error from the attempt itself.
+    /// Returns the upstream error once no eligible account may be tried.
     pub async fn try_chat(
         &mut self,
         p: CreateMessageParams,
     ) -> Result<axum::response::Response, ClewdrError> {
-        for i in 0..=CLEWDR_CONFIG.load().max_retries {
-            if i > 0 {
-                info!("[RETRY] attempt: {}", i.to_string().green());
-            }
+        let model = p.model.clone();
+        for _ in 0..=CLEWDR_CONFIG.load().max_retries {
             let mut state = self.to_owned();
-            let p = p.clone();
-
-            let cookie = state.request_cookie()?;
-            // check if request is successful
-            let web_res = async {
+            let cookie = state.request_cookie().await?;
+            let res = async {
                 state.bootstrap().await?;
-                state.send_chat(p).await
-            };
-            let transform_res = web_res
-                .and_then(async |r| self.transform_response(r).await)
-                .instrument(info_span!("claude_web", "cookie" = cookie.cookie.mask()));
-
-            match transform_res.await {
-                Ok(b) => {
-                    return Ok(b);
-                }
-                Err(e) => {
-                    error!("{e}");
-                    // 429 error
-                    if let ClewdrError::InvalidCookie { reason } = e {
-                        state.return_cookie(Some(reason.clone()));
-                        continue;
-                    }
-                    return Err(e);
-                }
+                let r = state.send_chat(p.clone()).await?;
+                state.transform_response(r).await
+            }
+            .instrument(info_span!("claude_web"))
+            .await;
+            let retry = crate::providers::shared::availability::observe_claude(
+                "claude",
+                &cookie,
+                &model,
+                &res,
+                &state.cookie_pool,
+            );
+            match res {
+                Ok(response) => return Ok(response),
+                Err(_) if retry => {}
+                Err(error) => return Err(error),
             }
         }
-        error!("Max retries exceeded");
         Err(ClewdrError::TooManyRetries)
     }
 

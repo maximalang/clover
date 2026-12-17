@@ -14,6 +14,10 @@ target/
 /config.toml
 /clewdr*.toml
 /clover*.toml
+/clover-availability.json
+/clover-availability.*.tmp
+/grok-breakers.json
+/grok-breakers.*.tmp
 /*.txt
 /cline_docs
 /log/

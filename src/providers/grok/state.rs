@@ -39,7 +39,9 @@ use crate::providers::grok::{
 /// request, so a panic elsewhere must not turn the whole account pool into a
 /// permanently unusable one.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How long an account is parked after the first failures, then doubling.
@@ -54,7 +56,7 @@ const FAILURES_TO_QUARANTINE: u32 = 6;
 /// cooldown sent every other request into an account that could only fail, which
 /// reads as a flaky engine. Six hours is long enough to stop wasting turns and
 /// short enough that a daily user sees the account return on its own.
-const QUOTA_PARK: Duration = Duration::from_hours(6);
+pub(super) const QUOTA_PARK: Duration = Duration::from_hours(6);
 /// Default spacing between requests on the same account.
 pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -104,7 +106,10 @@ impl AccountSlot {
     /// Returns the validation message when the account has no usable cookie.
     pub fn new(account: GrokAccount) -> Result<Self, String> {
         account.validate()?;
-        let profile = account.pinned_profile().unwrap_or(DEFAULT_PROFILE).to_string();
+        let profile = account
+            .pinned_profile()
+            .unwrap_or(DEFAULT_PROFILE)
+            .to_string();
         Ok(Self {
             account,
             profile,
@@ -120,11 +125,17 @@ impl AccountSlot {
         self.account.display_name()
     }
 
+    pub(crate) fn identity(&self) -> String {
+        crate::providers::shared::availability::key("grok", &self.account.cookie)
+    }
+
     /// Current availability, without changing anything.
     pub fn availability(&self, max_inflight: usize) -> Availability {
         let breaker = lock(&self.breaker);
         if let Some(reason) = &breaker.quarantined {
-            return Availability::Quarantined { reason: reason.clone() };
+            return Availability::Quarantined {
+                reason: reason.clone(),
+            };
         }
         if let Some(until) = breaker.until
             && Instant::now() < until
@@ -164,20 +175,21 @@ impl AccountSlot {
             let now = now_millis();
             let target = self.next_allowed_ms.load(Ordering::Acquire);
             let spacing = Duration::from_millis(target.saturating_sub(now));
-            wait = Some(wait.map_or(spacing, |current| current.min(spacing)));
+            wait = Some(wait.map_or(spacing, |current| current.max(spacing)));
         }
         wait
     }
 
     /// Claims one in-flight slot and schedules the next allowed start.
-    fn take(&self, min_interval: Duration) -> bool {
-        let previous = self.inflight.fetch_add(1, Ordering::AcqRel);
-        // A counter at the maximum means the slot was never released: refuse
-        // rather than wrap to zero and hide the leak.
-        if previous == usize::MAX {
-            self.inflight.fetch_sub(1, Ordering::AcqRel);
+    fn take(&self, min_interval: Duration, max: usize) -> bool {
+        let Ok(_) = self
+            .inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then(|| n + 1)
+            })
+        else {
             return false;
-        }
+        };
         if min_interval.is_zero() {
             // No spacing configured: no gate to schedule, so a caller is never
             // told to wait for a delay that does not exist.
@@ -200,7 +212,7 @@ impl AccountSlot {
             quarantined: breaker.quarantined.clone(),
             until_ms: breaker.until.map_or(0, |until| {
                 let remaining = until.saturating_duration_since(Instant::now());
-                now + u64::try_from(remaining.as_millis()).unwrap_or(0)
+                now.saturating_add(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX))
             }),
             cooldown_ms: u64::try_from(breaker.cooldown.as_millis()).unwrap_or(0),
             consecutive: breaker.consecutive,
@@ -225,7 +237,10 @@ impl AccountSlot {
         }
         let remaining = stored.until_ms.saturating_sub(now_ms());
         if remaining > 0 {
-            breaker.until = Some(Instant::now() + Duration::from_millis(remaining));
+            breaker.until = Instant::now().checked_add(Duration::from_millis(remaining));
+            if breaker.until.is_none() {
+                breaker.quarantined = Some("invalid retry deadline".into());
+            }
         }
     }
 
@@ -237,10 +252,14 @@ impl AccountSlot {
     /// Records a success: the breaker resets.
     pub fn report_success(&self) {
         let mut breaker = lock(&self.breaker);
+        breaker.successes += 1;
+        // A success started before a parallel 429 cannot cancel that deadline.
+        if breaker.until.is_some_and(|u| u > Instant::now()) || breaker.quarantined.is_some() {
+            return;
+        }
         breaker.consecutive = 0;
         breaker.cooldown = Duration::ZERO;
         breaker.until = None;
-        breaker.successes += 1;
         breaker.last_error = None;
     }
 
@@ -262,17 +281,33 @@ impl AccountSlot {
             GrokError::Quota { .. } => {
                 // Out of quota is a state for the rest of the day, not a hiccup.
                 let wait = retry_after.unwrap_or(QUOTA_PARK);
-                breaker.until = Some(Instant::now() + wait);
+                breaker.until = Instant::now()
+                    .checked_add(wait)
+                    .map(|t| breaker.until.map_or(t, |u| u.max(t)));
+                if breaker.until.is_none() {
+                    breaker.quarantined = Some("invalid retry deadline".into());
+                }
                 breaker.cooldown = wait;
                 return;
             }
             GrokError::RateLimit { .. } => {
                 let wait = retry_after.unwrap_or_else(|| {
-                    if breaker.cooldown.is_zero() { BASE_COOLDOWN } else { breaker.cooldown * 2 }
+                    if breaker.cooldown.is_zero() {
+                        BASE_COOLDOWN
+                    } else {
+                        breaker.cooldown.saturating_mul(2)
+                    }
                 });
-                let wait = wait.min(MAX_COOLDOWN);
+                let wait = retry_after
+                    .unwrap_or_else(|| wait.min(MAX_COOLDOWN))
+                    .max(Duration::from_secs(1));
                 breaker.cooldown = wait;
-                breaker.until = Some(Instant::now() + wait);
+                breaker.until = Instant::now()
+                    .checked_add(wait)
+                    .map(|t| breaker.until.map_or(t, |u| u.max(t)));
+                if breaker.until.is_none() {
+                    breaker.quarantined = Some("invalid retry deadline".into());
+                }
                 return;
             }
             _ => {}
@@ -289,9 +324,10 @@ impl AccountSlot {
         breaker.cooldown = if breaker.cooldown.is_zero() {
             BASE_COOLDOWN
         } else {
-            (breaker.cooldown * 2).min(MAX_COOLDOWN)
+            (breaker.cooldown.saturating_mul(2)).min(MAX_COOLDOWN)
         };
-        breaker.until = Some(Instant::now() + breaker.cooldown);
+        let deadline = Instant::now() + breaker.cooldown;
+        breaker.until = Some(breaker.until.map_or(deadline, |u| u.max(deadline)));
     }
 
     /// Lifts a manual quarantine, e.g. after importing a fresh cookie.
@@ -397,7 +433,11 @@ impl Registry {
     ///
     /// # Errors
     /// Returns the validation message of the first account that cannot be used.
-    pub fn new(accounts: Vec<GrokAccount>, max_inflight: usize, min_interval: Duration) -> Result<Self, String> {
+    pub fn new(
+        accounts: Vec<GrokAccount>,
+        max_inflight: usize,
+        min_interval: Duration,
+    ) -> Result<Self, String> {
         let mut slots = Vec::with_capacity(accounts.len());
         for account in accounts {
             slots.push(Arc::new(AccountSlot::new(account)?));
@@ -425,7 +465,10 @@ impl Registry {
             return;
         };
         for slot in &self.slots {
-            if let Some(state) = stored.get(slot.label()) {
+            if let Some(state) = stored
+                .get(&slot.identity())
+                .or_else(|| stored.get(slot.label()))
+            {
                 slot.restore_breaker(state.clone());
             }
         }
@@ -437,6 +480,8 @@ impl Registry {
     /// on every failure and a crash mid-write must not leave a pool that believes
     /// every account is healthy.
     pub fn persist_breakers(&self, path: &Path) {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _writer = lock(&WRITE);
         let mut map = HashMap::with_capacity(self.slots.len());
         for slot in &self.slots {
             let stored = slot.stored_breaker();
@@ -445,7 +490,7 @@ impl Registry {
                 && stored.consecutive == 0
                 && stored.cooldown_ms == 0;
             if !quiet {
-                map.insert(slot.label().to_string(), stored);
+                map.insert(slot.identity(), stored);
             }
         }
         let Ok(json) = serde_json::to_vec_pretty(&map) else {
@@ -488,9 +533,31 @@ impl Registry {
     /// [`GrokError::NoAccount`] when none can serve and the reason is permanent,
     /// [`GrokError::RateLimit`] with the shortest wait when they are all busy.
     pub fn acquire(&self) -> Result<Lease, GrokError> {
+        self.acquire_for(super::models::GrokTier::Basic, None)
+    }
+
+    pub(crate) fn ready_plan(&self) -> Option<super::models::GrokTier> {
+        self.slots
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.availability(self.max_inflight),
+                    Availability::Ready | Availability::Busy
+                )
+            })
+            .map(|s| s.account.tier)
+            .max()
+    }
+
+    pub(crate) fn acquire_for(
+        &self,
+        minimum: super::models::GrokTier,
+        pinned: Option<&str>,
+    ) -> Result<Lease, GrokError> {
         if self.slots.is_empty() {
             return Err(GrokError::NoAccount {
-                detail: "no grok account is configured; add [[grok_accounts]] to clover.toml".to_string(),
+                detail: "no grok account is configured; add [[grok_accounts]] to clover.toml"
+                    .to_string(),
             });
         }
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
@@ -499,6 +566,9 @@ impl Registry {
         let mut reasons: Vec<String> = Vec::new();
         for offset in 0..self.slots.len() {
             let slot = &self.slots[(start + offset) % self.slots.len()];
+            if slot.account.tier < minimum || pinned.is_some_and(|id| id != slot.identity()) {
+                continue;
+            }
             match slot.availability(self.max_inflight) {
                 Availability::Ready => {
                     if !slot.interval_elapsed() {
@@ -509,8 +579,10 @@ impl Registry {
                         }
                         continue;
                     }
-                    if slot.take(self.min_interval) {
-                        return Ok(Lease { slot: Arc::clone(slot) });
+                    if slot.take(self.min_interval, self.max_inflight) {
+                        return Ok(Lease {
+                            slot: Arc::clone(slot),
+                        });
                     }
                     seen_busy = true;
                 }
@@ -521,7 +593,8 @@ impl Registry {
                     } else {
                         // Cooling with no interval left still has to report the
                         // cooldown, so the caller waits the right amount.
-                        earliest = Some(earliest.map_or(BASE_COOLDOWN, |best| best.min(BASE_COOLDOWN)));
+                        earliest =
+                            Some(earliest.map_or(BASE_COOLDOWN, |best| best.min(BASE_COOLDOWN)));
                     }
                 }
                 Availability::Quarantined { reason } => {
@@ -529,13 +602,19 @@ impl Registry {
                 }
             }
         }
-        if seen_busy {
-            return Err(GrokError::RateLimit { retry_after: earliest });
+        if seen_busy || earliest.is_some() {
+            return Err(GrokError::RateLimit {
+                retry_after: earliest,
+            });
         }
         if !reasons.is_empty() {
-            return Err(GrokError::NoAccount { detail: reasons.join("; ") });
+            return Err(GrokError::NoAccount {
+                detail: reasons.join("; "),
+            });
         }
-        Err(GrokError::RateLimit { retry_after: earliest })
+        Err(GrokError::NoAccount {
+            detail: "no eligible account for this plan or conversation".into(),
+        })
     }
 
     /// Snapshot for logs and the config page.
@@ -591,6 +670,41 @@ mod tests {
     }
 
     #[test]
+    fn explicit_limit_is_not_shortened_and_paid_selection_never_uses_basic() {
+        use crate::providers::grok::models::GrokTier;
+        let free = account("free");
+        let mut premium = account("paid");
+        premium.tier = GrokTier::Super;
+        let registry = Registry::new(vec![free, premium], 1, Duration::ZERO).unwrap();
+        let lease = registry.acquire_for(GrokTier::Super, None).unwrap();
+        assert_eq!(lease.slot().label(), "paid");
+        let wait = Duration::from_secs(21576);
+        lease.slot().report_failure(
+            &GrokError::RateLimit {
+                retry_after: Some(wait),
+            },
+            Some(wait),
+        );
+        lease.slot().report_failure(
+            &GrokError::RateLimit {
+                retry_after: Some(Duration::from_secs(5)),
+            },
+            Some(Duration::from_secs(5)),
+        );
+        lease.slot().report_success();
+        assert!(lease.slot().ready_in().unwrap().as_secs() >= 21574);
+        let pinned = lease.slot().identity();
+        assert!(
+            registry
+                .acquire_for(GrokTier::Basic, Some(&pinned))
+                .is_err()
+        );
+        drop(lease);
+        assert!(registry.acquire_for(GrokTier::Super, None).is_err());
+        assert_eq!(registry.acquire().unwrap().slot().label(), "free");
+    }
+
+    #[test]
     fn empty_registry_reports_a_configuration_problem() {
         let registry = Registry::new(Vec::new(), 1, Duration::ZERO).expect("valid");
         assert!(registry.is_empty());
@@ -615,9 +729,15 @@ mod tests {
     fn in_flight_cap_is_enforced_per_account() {
         let registry = registry(1);
         let first = registry.acquire().expect("first lease");
-        assert!(matches!(registry.acquire(), Err(GrokError::RateLimit { .. })));
+        assert!(matches!(
+            registry.acquire(),
+            Err(GrokError::RateLimit { .. })
+        ));
         drop(first);
-        assert!(registry.acquire().is_ok(), "slot must be reusable after release");
+        assert!(
+            registry.acquire().is_ok(),
+            "slot must be reusable after release"
+        );
     }
 
     #[test]
@@ -627,16 +747,27 @@ mod tests {
         let label1 = first.slot().label().to_string();
         let second = registry.acquire().expect("second");
         let label2 = second.slot().label().to_string();
-        assert_ne!(label1, label2, "two accounts must not both hit the first slot");
+        assert_ne!(
+            label1, label2,
+            "two accounts must not both hit the first slot"
+        );
     }
 
     #[test]
     fn auth_failure_quarantines_the_account_immediately() {
         let registry = registry(1);
         let lease = registry.acquire().expect("lease");
-        lease.slot().report_failure(&GrokError::Auth { account: "acc0".into() }, None);
+        lease.slot().report_failure(
+            &GrokError::Auth {
+                account: "acc0".into(),
+            },
+            None,
+        );
         let snapshot = registry.snapshot();
-        assert!(matches!(snapshot[0].availability, Availability::Quarantined { .. }));
+        assert!(matches!(
+            snapshot[0].availability,
+            Availability::Quarantined { .. }
+        ));
         match registry.acquire() {
             Err(GrokError::NoAccount { detail }) => assert!(detail.contains("acc0")),
             other => panic!("unexpected: {other:?}"),
@@ -648,7 +779,10 @@ mod tests {
         let slot = AccountSlot::new(account("a")).expect("slot");
         slot.report_failure(&GrokError::AntiBot, None);
         slot.report_success();
-        assert!(matches!(slot.availability(1), Availability::Quarantined { .. }));
+        assert!(matches!(
+            slot.availability(1),
+            Availability::Quarantined { .. }
+        ));
         slot.clear_quarantine();
         assert_eq!(slot.availability(1), Availability::Ready);
     }
@@ -656,11 +790,19 @@ mod tests {
     #[test]
     fn rate_limit_cools_down_with_the_requested_delay() {
         let slot = AccountSlot::new(account("a")).expect("slot");
-        slot.report_failure(&GrokError::RateLimit { retry_after: Some(Duration::from_secs(30)) }, Some(Duration::from_secs(30)));
+        slot.report_failure(
+            &GrokError::RateLimit {
+                retry_after: Some(Duration::from_secs(30)),
+            },
+            Some(Duration::from_secs(30)),
+        );
         match slot.availability(1) {
             Availability::Cooling { until } => {
                 let wait = until.saturating_duration_since(Instant::now());
-                assert!(wait > Duration::from_secs(20), "cooldown too short: {wait:?}");
+                assert!(
+                    wait > Duration::from_secs(20),
+                    "cooldown too short: {wait:?}"
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -672,8 +814,15 @@ mod tests {
         // minutes, but the caller was told "retry in 1s" because only the spacing
         // gate was consulted.
         let slot = AccountSlot::new(account("a")).expect("slot");
-        slot.report_failure(&GrokError::Quota { account: "a".into() }, None);
-        let wait = slot.ready_in().expect("a parked account must report a wait");
+        slot.report_failure(
+            &GrokError::Quota {
+                account: "a".into(),
+            },
+            None,
+        );
+        let wait = slot
+            .ready_in()
+            .expect("a parked account must report a wait");
         assert!(
             wait > Duration::from_secs(60),
             "cooldown reported as {wait:?}, which is the spacing gate"
@@ -683,7 +832,12 @@ mod tests {
     #[test]
     fn a_quota_exhausted_account_is_parked_for_hours_not_minutes() {
         let slot = AccountSlot::new(account("a")).expect("slot");
-        slot.report_failure(&GrokError::Quota { account: "a".into() }, None);
+        slot.report_failure(
+            &GrokError::Quota {
+                account: "a".into(),
+            },
+            None,
+        );
         let wait = slot.ready_in().expect("parked accounts report a wait");
         assert!(
             wait > Duration::from_hours(3),
@@ -700,7 +854,10 @@ mod tests {
     #[test]
     fn repeated_failures_escalate_then_quarantine() {
         let slot = AccountSlot::new(account("a")).expect("slot");
-        let error = GrokError::Upstream { message: "boom".into(), code: Some(503) };
+        let error = GrokError::Upstream {
+            message: "boom".into(),
+            code: Some(503),
+        };
         let mut cooldowns = Vec::new();
         for _ in 0..(FAILURES_TO_QUARANTINE - 1) {
             slot.report_failure(&error, None);
@@ -709,9 +866,15 @@ mod tests {
             }
         }
         assert!(cooldowns.len() >= 2);
-        assert!(cooldowns.last() > cooldowns.first(), "cooldown must grow: {cooldowns:?}");
+        assert!(
+            cooldowns.last() > cooldowns.first(),
+            "cooldown must grow: {cooldowns:?}"
+        );
         slot.report_failure(&error, None);
-        assert!(matches!(slot.availability(1), Availability::Quarantined { .. }));
+        assert!(matches!(
+            slot.availability(1),
+            Availability::Quarantined { .. }
+        ));
     }
 
     #[test]
@@ -763,17 +926,25 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let before = registry(1);
         before.slots()[0].report_failure(
-            &GrokError::RateLimit { retry_after: Some(Duration::from_secs(120)) },
+            &GrokError::RateLimit {
+                retry_after: Some(Duration::from_secs(120)),
+            },
             Some(Duration::from_secs(120)),
         );
         before.persist_breakers(&path);
 
         // A new process, same config: it must not treat the account as healthy.
         let after = registry(1);
-        assert!(after.slots()[0].ready_in().is_none(), "fresh registry starts ready");
+        assert!(
+            after.slots()[0].ready_in().is_none(),
+            "fresh registry starts ready"
+        );
         after.restore_breakers(&path);
         let wait = after.slots()[0].ready_in().expect("cooling after restore");
-        assert!(wait > Duration::from_secs(60), "cooldown came back as {wait:?}");
+        assert!(
+            wait > Duration::from_secs(60),
+            "cooldown came back as {wait:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -782,7 +953,12 @@ mod tests {
         let path = temp_path("quarantine");
         let _ = std::fs::remove_file(&path);
         let before = registry(1);
-        before.slots()[0].report_failure(&GrokError::Auth { account: "acc0".into() }, None);
+        before.slots()[0].report_failure(
+            &GrokError::Auth {
+                account: "acc0".into(),
+            },
+            None,
+        );
         before.persist_breakers(&path);
 
         let after = registry(1);
@@ -791,7 +967,10 @@ mod tests {
             after.slots()[0].availability(1),
             Availability::Quarantined { .. }
         ));
-        assert!(after.acquire().is_err(), "a parked account must not be leased");
+        assert!(
+            after.acquire().is_err(),
+            "a parked account must not be leased"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

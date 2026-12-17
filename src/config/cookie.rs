@@ -198,7 +198,7 @@ impl CookieStatus {
     #[must_use]
     pub fn reset(self) -> Self {
         if let Some(t) = self.reset_time
-            && t < chrono::Utc::now().timestamp()
+            && t <= chrono::Utc::now().timestamp()
         {
             info!("Cookie reset time expired");
             return Self {
@@ -365,21 +365,27 @@ mod tests {
 
     #[test]
     fn debug_output_never_contains_the_session_key() {
-            // The engine used to log `Cookie accepted: sessionKey=...`, putting a live
-            // session into clover.log. `Display` stays the wire format; anything
-            // diagnostic has to be redacted.
-            let secret = marked_session_key();
-            let cookie: ClewdrCookie = format!("sessionKey={secret}").parse().expect("cookie");
-            let debug = format!("{cookie:?}");
-            assert!(!debug.contains("SECRETMARKER"), "debug leaked: {debug}");
-            assert!(debug.contains("sessionKey="), "debug lost all context: {debug}");
-            assert!(debug.contains("chars)"), "debug lost the length hint: {debug}");
-            assert_eq!(
-                cookie.to_string(),
-                format!("sessionKey={secret}"),
-                "Display must stay the exact wire format"
-            );
-        }
+        // The engine used to log `Cookie accepted: sessionKey=...`, putting a live
+        // session into clover.log. `Display` stays the wire format; anything
+        // diagnostic has to be redacted.
+        let secret = marked_session_key();
+        let cookie: ClewdrCookie = format!("sessionKey={secret}").parse().expect("cookie");
+        let debug = format!("{cookie:?}");
+        assert!(!debug.contains("SECRETMARKER"), "debug leaked: {debug}");
+        assert!(
+            debug.contains("sessionKey="),
+            "debug lost all context: {debug}"
+        );
+        assert!(
+            debug.contains("chars)"),
+            "debug lost the length hint: {debug}"
+        );
+        assert_eq!(
+            cookie.to_string(),
+            format!("sessionKey={secret}"),
+            "Display must stay the exact wire format"
+        );
+    }
 
     #[test]
     fn redacted_keeps_a_usable_prefix_and_the_length() {

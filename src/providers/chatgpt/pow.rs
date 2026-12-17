@@ -17,7 +17,7 @@
 //!   10 and 12 carry a `−` (U+2212), not an ASCII hyphen.
 //! - the difficulty is compared as **bytes**, not as text: `bytes.fromhex(difficulty)`.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha3::{Digest, Sha3_512};
 
 /// Prefix on the requirements token.
@@ -220,7 +220,10 @@ mod tests {
         assert!(payload.ends_with(",8,1797358738]"), "{payload}");
         // counter in slot 3, half of it in slot 9, compact separators only.
         assert!(payload.contains(",null,7,"), "{payload}");
-        assert!(payload.contains(",3,\"registerProtocolHandler"), "{payload}");
+        assert!(
+            payload.contains(",3,\"registerProtocolHandler"),
+            "{payload}"
+        );
         assert!(!payload.contains(", "), "no space after commas: {payload}");
         // The navigator probe keeps U+2212 as UTF-8, not as an escape sequence.
         assert!(payload.contains('\u{2212}'), "{payload}");
@@ -244,7 +247,9 @@ mod tests {
         assert_eq!(REQUIREMENTS_DIFFICULTY.len(), 6);
         let token = requirements_token(&c).expect("a token");
         assert!(token.starts_with(REQUIREMENTS_PREFIX), "{token}");
-        let raw = STANDARD.decode(&token[REQUIREMENTS_PREFIX.len()..]).expect("base64");
+        let raw = STANDARD
+            .decode(&token[REQUIREMENTS_PREFIX.len()..])
+            .expect("base64");
         let text = String::from_utf8(raw).expect("utf-8");
         assert!(text.starts_with("[6016,\""), "{text}");
     }
@@ -259,7 +264,10 @@ mod tests {
         hash.update(seed.as_bytes());
         hash.update(base.as_bytes());
         let digest = hash.finalize();
-        assert!(digest[..3] <= hex::decode("07a120").unwrap()[..], "hash above threshold");
+        assert!(
+            digest[..3] <= hex::decode("07a120").unwrap()[..],
+            "hash above threshold"
+        );
     }
 
     #[test]

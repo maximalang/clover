@@ -27,21 +27,26 @@ use axum::{
         sse::{Event, Sse},
     },
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use wreq::Client;
 
-use crate::config::CLEWDR_CONFIG;
-use crate::providers::grok::{
-    client::{PreviousTurn, Turn, TurnRequest, resolve_user_id},
-    error::GrokError,
-    models,
-    state::{Lease, Registry},
-    stream::{Assembler, Emission, chunk, estimate_tokens},
-    tools::ToolConfig,
-};
-use crate::types::openai::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatChoice, ChatMessage,
-    ChunkChoice, ChunkDelta, MessageContent, Usage,
+use crate::{
+    config::CLEWDR_CONFIG,
+    providers::{
+        grok::{
+            client::{PreviousTurn, Turn, TurnRequest, resolve_user_id},
+            error::GrokError,
+            models,
+            state::{Lease, Registry},
+            stream::{Assembler, Emission, chunk, estimate_tokens},
+            tools::ToolConfig,
+        },
+        shared::availability,
+    },
+    types::openai::{
+        ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse,
+        ChatMessage, ChunkChoice, ChunkDelta, MessageContent, Usage,
+    },
 };
 
 /// Provider state, rebuilt when the configured accounts change.
@@ -61,12 +66,15 @@ struct Provider {
 
 impl Provider {
     /// The client an account must use, honouring its egress.
-    fn client_for(&self, slot: &AccountSlot) -> &Client {
-        slot.account
-            .egress
-            .as_deref()
-            .and_then(|_| self.egress_clients.get(slot.label()))
-            .unwrap_or(&self.client)
+    fn client_for(&self, slot: &AccountSlot) -> Result<&Client, GrokError> {
+        if slot.account.egress.is_none() {
+            return Ok(&self.client);
+        }
+        self.egress_clients
+            .get(&slot.identity())
+            .ok_or_else(|| GrokError::Transport {
+                detail: "selected route is unavailable".into(),
+            })
     }
 }
 
@@ -115,7 +123,10 @@ pub async fn dispatch(request: ChatCompletionRequest, continue_from: Option<Stri
 }
 
 /// Handles one chat completion.
-async fn handle(request: ChatCompletionRequest, continue_from: Option<String>) -> Result<Response, GrokError> {
+async fn handle(
+    request: ChatCompletionRequest,
+    continue_from: Option<String>,
+) -> Result<Response, GrokError> {
     let model = models::resolve(&request.model).ok_or_else(|| {
         let available: Vec<&str> = models::all_ids().collect();
         GrokError::bad_request(
@@ -128,7 +139,10 @@ async fn handle(request: ChatCompletionRequest, continue_from: Option<String>) -
         )
     })?;
     if request.messages.is_empty() {
-        return Err(GrokError::bad_request("messages must not be empty", "empty_messages"));
+        return Err(GrokError::bad_request(
+            "messages must not be empty",
+            "empty_messages",
+        ));
     }
     if request.has_non_text_content() {
         return Err(GrokError::bad_request(
@@ -161,23 +175,27 @@ async fn handle(request: ChatCompletionRequest, continue_from: Option<String>) -
 
     let state = provider()?;
     let timeout = Duration::from_secs(CLEWDR_CONFIG.load().grok_timeout_secs.max(10));
-    let mut prompt = build_prompt(&request, &tools);
-
-    // `tool_choice: required` is followed only some of the time: the model answers a
-    // greeting in prose instead of writing the request. Repeating the same prompt gets
-    // the same prose, so a missed forced call is retried with a louder instruction —
-    // twice, and then the answer goes back as it is rather than a call invented for it.
-    let mut forced_try = 0;
-    loop {
-        match run_once(&state, model, &tools, &prompt, &request, continue_from.as_deref(), timeout).await? {
-            Attempt::Stream(response) => return Ok(response),
-            Attempt::Complete { response, called } => {
-                if called || !tools.forces_a_call() || forced_try >= 2 {
-                    return Ok(response);
-                }
-                forced_try += 1;
-                prompt = tools.insist(&prompt);
+    let prompt = build_prompt(&request, &tools);
+    match run_once(
+        &state,
+        model,
+        &tools,
+        &prompt,
+        &request,
+        continue_from.as_deref(),
+        timeout,
+    )
+    .await?
+    {
+        Attempt::Stream(response) => Ok(response),
+        Attempt::Complete { response, called } => {
+            if tools.forces_a_call() && !called {
+                return Err(GrokError::Upstream {
+                    code: None,
+                    message: "required tool call missing".into(),
+                });
             }
+            Ok(response)
         }
     }
 }
@@ -190,8 +208,7 @@ enum Attempt {
     Complete { response: Response, called: bool },
 }
 
-/// One pass over the account pool: takes the next slot, opens the turn, runs it, and
-/// moves to another account when this one failed in a way that is about the account.
+/// One eligible account per new turn. Never replay a rejected or partial turn.
 #[allow(clippy::too_many_arguments)] // the turn's inputs, passed through untouched
 async fn run_once(
     state: &Provider,
@@ -202,77 +219,73 @@ async fn run_once(
     continue_from: Option<&str>,
     timeout: Duration,
 ) -> Result<Attempt, GrokError> {
-    // One account failing — a dead cookie, an exhausted quota, a socket that went
-    // nowhere — must not fail the request while another account in the pool could
-    // still serve it. Each pass takes the next slot from the registry, so this loop
-    // walks the pool; the breaker the failure charged keeps us from coming back to
-    // the same slot.
-    let attempts = state.registry.len().max(1);
-    let mut last_error: Option<GrokError> = None;
-
-    for _ in 0..attempts {
-        let lease = match state.registry.acquire() {
-            Ok(lease) => lease,
-            // Nothing left to try: the previous account's error is the useful one.
-            Err(error) => return Err(last_error.unwrap_or(error)),
-        };
-        let slot = lease.slot();
-        let user_id = if let Some(id) = slot.user_id() {
-            id
-        } else {
-            match resolve_user_id(state.client_for(slot), &slot.account.cookie_header(), &slot.profile)
-                .await
-            {
-                Ok(id) => {
-                    slot.set_user_id(id.clone());
-                    id
-                }
-                Err(error) => {
-                    let named = name_account(error, slot.label());
-                    charge_failure(slot, &named);
-                    if !account_scoped(&named) {
-                        return Err(named);
-                    }
-                    last_error = Some(named);
-                    continue;
-                }
-            }
-        };
-
-        let mut turn_request = TurnRequest::new(prompt.to_string(), model.mode, timeout);
-        if let Some(key) = continue_from
-            && let Some((previous, account)) = recall_conversation(key)
-            && account == slot.label()
+    // Choose before submitting. Never replay a turn after an upstream refusal.
+    let previous = continue_from
+        .map(|key| {
+            recall_conversation(key).ok_or_else(|| {
+                GrokError::bad_request(
+                    "Conversation expired; submit full history without the continuation header",
+                    "invalid_conversation",
+                )
+            })
+        })
+        .transpose()?;
+    let lease = state
+        .registry
+        .acquire_for(model.tier, previous.as_ref().map(|(_, id)| id.as_str()))?;
+    if let Some(delay) = availability::wait_for("grok") {
+        return Err(GrokError::RateLimit {
+            retry_after: Some(delay),
+        });
+    }
+    let slot = lease.slot();
+    let user_id = if let Some(id) = slot.user_id() {
+        id
+    } else {
+        match resolve_user_id(
+            state.client_for(slot)?,
+            &slot.account.cookie_header(),
+            &slot.profile,
+        )
+        .await
         {
-            turn_request = turn_request.continuing(previous);
-        }
-        let turn = match Turn::open(state.client_for(slot), slot, &user_id, turn_request).await {
-            Ok(turn) => turn,
+            Ok(id) => {
+                slot.set_user_id(id.clone());
+                id
+            }
             Err(error) => {
                 let named = name_account(error, slot.label());
                 charge_failure(slot, &named);
-                if !account_scoped(&named) {
-                    return Err(named);
-                }
-                last_error = Some(named);
-                continue;
+                return Err(named);
             }
-        };
+        }
+    };
 
-        if request.wants_stream() {
-            return Ok(Attempt::Stream(stream_response(model.id, tools, prompt, turn, lease)));
-        }
-        match collect(model.id, tools, prompt.to_string(), turn, lease).await {
-            Ok((response, called)) => return Ok(Attempt::Complete { response, called }),
-            // `collect` has already charged the breaker and persisted it.
-            Err(error) if account_scoped(&error) => last_error = Some(error),
-            Err(error) => return Err(error),
-        }
+    let mut turn_request = TurnRequest::new(prompt.to_string(), model.mode, timeout);
+    if let Some((parent, _)) = previous {
+        turn_request = turn_request.continuing(parent);
     }
+    let turn = match Turn::open(state.client_for(slot)?, slot, &user_id, turn_request).await {
+        Ok(turn) => turn,
+        Err(error) => {
+            let named = name_account(error, slot.label());
+            charge_failure(slot, &named);
+            return Err(named);
+        }
+    };
 
-    Err(last_error.unwrap_or_else(|| GrokError::NoAccount {
-        detail: "no grok account could serve the turn".to_string(),
-    }))
+    if request.wants_stream() {
+        return Ok(Attempt::Stream(stream_response(
+            model.id,
+            tools,
+            prompt,
+            turn,
+            lease,
+            request.include_usage(),
+        )));
+    }
+    let (response, called) = collect(model.id, tools, prompt.to_string(), turn, lease).await?;
+    Ok(Attempt::Complete { response, called })
 }
 
 /// Runs the turn to completion and answers with one JSON body.
@@ -317,11 +330,7 @@ async fn collect(
     turn.close().await;
 
     if let Some(error) = failure {
-        let retry_after = retry_after_of(&error);
-        lease
-            .slot()
-            .report_failure(&name_account(error.clone(), lease.slot().label()), retry_after);
-        persist_breakers();
+        charge_failure(lease.slot(), &error);
         return Err(name_account(error, lease.slot().label()));
     }
     lease.slot().report_success();
@@ -329,6 +338,13 @@ async fn collect(
 
     let text = assembler.text().to_string();
     let called = !calls.is_empty();
+    if !called && (text.is_empty() || tools.forces_a_call()) {
+        return Err(GrokError::Upstream {
+            code: None,
+            message: "incomplete response".into(),
+        });
+    }
+    availability::confirm(&lease.slot().identity(), model);
     let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
     let message = ChatMessage {
         role: "assistant".to_string(),
@@ -344,7 +360,11 @@ async fn collect(
         object: "chat.completion".to_string(),
         created: assembler.created(),
         model: model.to_string(),
-        choices: vec![ChatChoice { index: 0, message, finish_reason: Some(finish.to_string()) }],
+        choices: vec![ChatChoice {
+            index: 0,
+            message,
+            finish_reason: Some(finish.to_string()),
+        }],
         usage: Some(Usage {
             prompt_tokens,
             completion_tokens,
@@ -354,7 +374,12 @@ async fn collect(
     let mut response = axum::Json(body).into_response();
     if let Some((conversation_id, response_id)) = conversation {
         let key = assembler.id().to_string();
-        remember_conversation(&key, &conversation_id, response_id.as_deref(), lease.slot().label());
+        remember_conversation(
+            &key,
+            &conversation_id,
+            response_id.as_deref(),
+            &lease.slot().identity(),
+        );
         if let Ok(value) = HeaderValue::from_str(&key) {
             response.headers_mut().insert(CONVERSATION_HEADER, value);
         }
@@ -370,7 +395,9 @@ fn stream_response(
     prompt: &str,
     turn: Turn,
     lease: Lease,
+    include_usage: bool,
 ) -> Response {
+    let required = tools.forces_a_call();
     let mut assembler = Assembler::new(model, tools);
     let prompt_tokens = estimate_tokens(prompt);
     let stream = async_stream::stream! {
@@ -416,15 +443,11 @@ fn stream_response(
                 }
             }
         }
+        if failure.is_none() && finish!="tool_calls" && (required||assembler.text().is_empty()) {
+            failure=Some(GrokError::Upstream{code:None,message:"incomplete upstream response".into()});
+        }
         if let Some(error) = failure {
-            // Site-wide congestion says nothing about this account's cookie, so
-            // charging it to the breaker would empty the pool for a reason that
-            // has nothing to do with the account.
-            if !matches!(error, GrokError::Congestion { .. }) {
-                let retry_after = retry_after_of(&error);
-                lease.slot().report_failure(&name_account(error.clone(), lease.slot().label()), retry_after);
-                persist_breakers();
-            }
+            charge_failure(lease.slot(), &error);
             // Headers are long gone by now, so the error goes out as an SSE
             // frame: a client that only reads `data:` lines still sees it.
             let payload = json!({"error": {
@@ -444,11 +467,12 @@ fn stream_response(
                     assembler.id(),
                     &conversation_id,
                     response_id.as_deref(),
-                    lease.slot().label(),
+                    &lease.slot().identity(),
                 );
             }
+            if !assembler.text().is_empty() || finish=="tool_calls" {availability::confirm(&lease.slot().identity(),assembler.model());}
             let completion_tokens = estimate_tokens(assembler.text());
-            let final_chunk = ChatCompletionChunk {
+            let mut final_chunk = ChatCompletionChunk {
                 id: assembler.id().to_string(),
                 object: "chat.completion.chunk".to_string(),
                 created: assembler.created(),
@@ -458,14 +482,13 @@ fn stream_response(
                     delta: ChunkDelta::default(),
                     finish_reason: Some(finish.to_string()),
                 }],
-                usage: Some(Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens + completion_tokens,
-                }),
+                usage: None,
             };
-            if let Ok(data) = serde_json::to_string(&final_chunk) {
-                yield Ok(Event::default().data(data));
+            if let Ok(data) = serde_json::to_string(&final_chunk) {yield Ok(Event::default().data(data));}
+            if include_usage {
+                final_chunk.choices.clear();
+                final_chunk.usage=Some(Usage {prompt_tokens,completion_tokens,total_tokens:prompt_tokens+completion_tokens});
+                if let Ok(data) = serde_json::to_string(&final_chunk) {yield Ok(Event::default().data(data));}
             }
         }
         turn.close().await;
@@ -479,10 +502,46 @@ fn stream_response(
 /// Maps one emission to an SSE event.
 fn event_for(model: &str, id: &str, created: u64, emission: Emission) -> Option<Event> {
     let chunk = match emission {
-        Emission::Role => chunk(id, model, created, ChunkDelta { role: Some("assistant".into()), ..Default::default() }, None),
-        Emission::Text(text) => chunk(id, model, created, ChunkDelta { content: Some(text), ..Default::default() }, None),
-        Emission::Reasoning(text) => chunk(id, model, created, ChunkDelta { reasoning_content: Some(text), ..Default::default() }, None),
-        Emission::Calls(calls) => chunk(id, model, created, ChunkDelta { tool_calls: Some(calls), ..Default::default() }, None),
+        Emission::Role => chunk(
+            id,
+            model,
+            created,
+            ChunkDelta {
+                role: Some("assistant".into()),
+                ..Default::default()
+            },
+            None,
+        ),
+        Emission::Text(text) => chunk(
+            id,
+            model,
+            created,
+            ChunkDelta {
+                content: Some(text),
+                ..Default::default()
+            },
+            None,
+        ),
+        Emission::Reasoning(text) => chunk(
+            id,
+            model,
+            created,
+            ChunkDelta {
+                reasoning_content: Some(text),
+                ..Default::default()
+            },
+            None,
+        ),
+        Emission::Calls(calls) => chunk(
+            id,
+            model,
+            created,
+            ChunkDelta {
+                tool_calls: Some(calls),
+                ..Default::default()
+            },
+            None,
+        ),
         Emission::Finish(reason) => chunk(id, model, created, ChunkDelta::default(), Some(reason)),
     };
     serde_json::to_string(&chunk)
@@ -524,7 +583,10 @@ pub fn build_prompt(request: &ChatCompletionRequest, tools: &ToolConfig) -> Stri
 /// names the point in it. Either one alone resumes nothing.
 fn conversation_key(turn: &Turn, _lease: &Lease) -> Option<(String, Option<String>)> {
     let conversation = turn.conversation_id()?;
-    Some((conversation.to_string(), turn.parent_response_id().map(str::to_string)))
+    Some((
+        conversation.to_string(),
+        turn.parent_response_id().map(str::to_string),
+    ))
 }
 
 /// One resumable conversation, kept only in memory.
@@ -550,7 +612,12 @@ static CONVERSATIONS: LazyLock<Mutex<HashMap<String, Conversation>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Stores a conversation under the response id we handed to the client.
-fn remember_conversation(key: &str, conversation_id: &str, response_id: Option<&str>, account: &str) {
+fn remember_conversation(
+    key: &str,
+    conversation_id: &str,
+    response_id: Option<&str>,
+    account: &str,
+) {
     let Ok(mut map) = CONVERSATIONS.lock() else {
         return;
     };
@@ -599,55 +666,33 @@ fn recall_conversation(key: &str) -> Option<(PreviousTurn, String)> {
     ))
 }
 
-/// Extracts the retry hint from a rate-limit error.
-fn retry_after_of(error: &GrokError) -> Option<Duration> {
-    match error {
-        GrokError::RateLimit { retry_after } => *retry_after,
-        _ => None,
-    }
-}
-
-/// Charges a failure to the account that produced it, except site-wide congestion.
-///
-/// Congestion says nothing about this account's cookie, so charging it to the
-/// breaker would empty the pool for a reason that has nothing to do with the
-/// account (the same rule the streaming path follows).
+/// Unscoped limits and congestion pause the site, not a single account.
 fn charge_failure(slot: &AccountSlot, error: &GrokError) {
-    if matches!(error, GrokError::Congestion { .. }) {
-        return;
+    match error {
+        GrokError::Congestion { retry_after } | GrokError::RateLimit { retry_after } => {
+            availability::pause_site("grok", *retry_after);
+            return;
+        }
+        GrokError::Quota { .. } => {
+            availability::pause_site("grok", Some(super::state::QUOTA_PARK));
+            return;
+        }
+        _ => {}
     }
     let named = name_account(error.clone(), slot.label());
-    slot.report_failure(&named, retry_after_of(error));
+    slot.report_failure(&named, None);
     persist_breakers();
-}
-
-/// Whether a failure belongs to one account rather than to the request or the site.
-///
-/// Only these are worth handing to another account in the pool: a dead cookie,
-/// exhausted quota, a rate limit, a bot challenge, or a socket/timeout that went
-/// through this account's egress. A bad request and site-wide congestion would be
-/// the same on every account, and burning the whole pool on them helps nobody.
-fn account_scoped(error: &GrokError) -> bool {
-    match error {
-        GrokError::Auth { .. }
-        | GrokError::Quota { .. }
-        | GrokError::RateLimit { .. }
-        | GrokError::AntiBot
-        | GrokError::Timeout
-        | GrokError::Transport { .. } => true,
-        GrokError::Upstream { code, .. } => code.is_none_or(|code| (500..600).contains(&code)),
-        GrokError::BadRequest { .. }
-        | GrokError::NoAccount { .. }
-        | GrokError::KillSwitch { .. }
-        | GrokError::Congestion { .. } => false,
-    }
 }
 
 /// Fills in the account label on errors that leave it blank.
 fn name_account(error: GrokError, label: &str) -> GrokError {
     match error {
-        GrokError::Auth { account } if account.is_empty() => GrokError::Auth { account: label.to_string() },
-        GrokError::Quota { account } if account.is_empty() => GrokError::Quota { account: label.to_string() },
+        GrokError::Auth { account } if account.is_empty() => GrokError::Auth {
+            account: label.to_string(),
+        },
+        GrokError::Quota { account } if account.is_empty() => GrokError::Quota {
+            account: label.to_string(),
+        },
         other => other,
     }
 }
@@ -685,17 +730,19 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
     let max_inflight = config.grok_max_inflight.max(1);
     let min_interval = Duration::from_secs(config.grok_min_interval_secs);
     drop(config);
-    let registry = Registry::new(accounts, max_inflight, min_interval).map_err(|detail| {
-        GrokError::NoAccount { detail }
-    })?;
+    let registry = Registry::new(accounts, max_inflight, min_interval)
+        .map_err(|detail| GrokError::NoAccount { detail })?;
     // Health carries over: a cooldown for the rest of the day must not be forgiven
     // by a restart, and adding an account must not reset the others.
     registry.restore_breakers(&crate::providers::grok::state::default_state_path());
     // No cookie store: the account cookie is sent explicitly per request, and a
     // shared store would let one account's `cf_clearance` ride along with another.
-    let client = Client::builder().cookie_store(false).build().map_err(|error| {
-        GrokError::Transport { detail: format!("tls client: {error}") }
-    })?;
+    let client = Client::builder()
+        .cookie_store(false)
+        .build()
+        .map_err(|error| GrokError::Transport {
+            detail: format!("tls client: {error}"),
+        })?;
     let mut egress_clients = HashMap::new();
     for slot in registry.slots() {
         let Some(egress) = slot.account.egress.as_deref() else {
@@ -711,7 +758,7 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
             .map_err(|error| GrokError::Transport {
                 detail: format!("account {}: tls client: {error}", slot.label()),
             })?;
-        egress_clients.insert(slot.label().to_string(), client);
+        egress_clients.insert(slot.identity(), client);
     }
     let provider = Arc::new(Provider {
         fingerprint,
@@ -723,18 +770,39 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
     Ok(provider)
 }
 
-/// Состояние готовности аккаунтов Grok для `/v1/models`:
-/// `None` — провайдер ещё не строился (никто не обращался), судить по конфигу;
-/// `Some(false)` — все аккаунты в кулдауне/карантине, модели отдавать нельзя.
-pub fn accounts_ready() -> Option<bool> {
-    let provider = provider().ok()?;
-    Some(provider.registry.snapshot().iter().any(|s| {
-        matches!(
-            s.availability,
-            crate::providers::grok::state::Availability::Ready
-                | crate::providers::grok::state::Availability::Busy
-        )
-    }))
+pub(crate) fn account_status(credential: &str) -> &'static str {
+    use super::state::Availability;
+    let Ok(state) = provider() else {
+        return "unavailable";
+    };
+    match state
+        .registry
+        .slots()
+        .iter()
+        .find(|s| s.account.cookie == credential)
+        .map(|s| s.availability(usize::MAX))
+    {
+        Some(Availability::Ready | Availability::Busy) => "configured",
+        Some(Availability::Cooling { .. }) => "exhausted",
+        Some(Availability::Quarantined { .. }) => "invalid",
+        None => "unavailable",
+    }
+}
+/// Ready, routable tier, never inferred from an empty or failed registry.
+pub(crate) fn ready_plan() -> Option<models::GrokTier> {
+    provider().ok()?.registry.ready_plan()
+}
+pub(crate) fn verified(model: &models::GrokModel) -> bool {
+    provider().is_ok_and(|state| {
+        state.registry.slots().iter().any(|slot| {
+            slot.account.tier >= model.tier
+                && matches!(
+                    slot.availability(usize::MAX),
+                    super::state::Availability::Ready
+                )
+                && availability::confirmed(&slot.identity(), model.id)
+        })
+    })
 }
 
 /// Hash of everything that requires a rebuilt registry.
@@ -746,6 +814,7 @@ fn fingerprint_of(config: &crate::config::ClewdrConfig) -> u64 {
     for account in &config.grok_accounts {
         account.label.hash(&mut hasher);
         account.profile.hash(&mut hasher);
+        account.tier.as_str().hash(&mut hasher);
         // The cookie itself is hashed, never kept: only a change matters.
         account.cookie.hash(&mut hasher);
         // Egress decides both the client and the kill-switch eligibility, so a
@@ -795,7 +864,10 @@ mod tests {
             tool_calls: None,
             tool_call_id: Some("call_1".into()),
         };
-        assert_eq!(flatten(&[message]), "[tool]\nTool result (call_1): {\"temp\":-12}");
+        assert_eq!(
+            flatten(&[message]),
+            "[tool]\nTool result (call_1): {\"temp\":-12}"
+        );
     }
 
     #[test]
@@ -826,6 +898,7 @@ mod tests {
             model: "grok-chat-fast".into(),
             messages: vec![user("weather?")],
             stream: None,
+            stream_options: None,
             tools: Some(vec![crate::types::openai::Tool {
                 r#type: Some("function".into()),
                 function: crate::types::openai::FunctionDefinition {
@@ -896,7 +969,12 @@ mod tests {
 
     #[test]
     fn error_labels_are_filled_from_the_account() {
-        let named = name_account(GrokError::Auth { account: String::new() }, "acc-1");
+        let named = name_account(
+            GrokError::Auth {
+                account: String::new(),
+            },
+            "acc-1",
+        );
         assert!(named.message().contains("acc-1"));
         let untouched = name_account(GrokError::AntiBot, "acc-1");
         assert!(matches!(untouched, GrokError::AntiBot));

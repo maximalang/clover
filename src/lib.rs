@@ -71,7 +71,7 @@ pub const FIG: &str = r"
 pub struct Args {
     #[cfg(feature = "portable")]
     #[arg(short, long)]
-    /// Force update of the application
+    /// Show where to update the Windows desktop app
     pub update: bool,
     #[arg(short, long)]
     /// load cookie from file
@@ -86,11 +86,18 @@ pub struct Args {
 
 /// Embedded HTTP server for the single-file window: same router and port as the `clover` binary,
 /// started inside the window process.
+///
+/// # Errors
+/// Returns an error when binding or serving the configured socket fails.
 pub async fn serve() -> Result<(), crate::error::ClewdrError> {
-    let _ = tracing_subscriber::fmt().with_writer(std::io::sink).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .try_init();
     let addr = CLEWDR_CONFIG.load().address();
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let router = crate::router::RouterBuilder::new().with_default_setup().build();
+    let builder = crate::router::RouterBuilder::new();
+    api::desktop::start(builder.cookie_pool.clone());
+    let router = builder.with_default_setup().build();
     axum::serve(listener, router).await?;
     Ok(())
 }

@@ -15,8 +15,7 @@
 //! window is refused before any account is touched, and the answer is timed and
 //! metered on the way out (`services::stats`).
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     Json,
@@ -25,6 +24,9 @@ use axum::{
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
 };
+/// Same ceiling the router applies to every request body.
+use eventsource_stream::Eventsource;
+use futures::StreamExt;
 
 use crate::{
     config::CLEWDR_CONFIG,
@@ -38,9 +40,31 @@ use crate::{
     services::stats,
     types::openai::{ChatCompletionRequest, ErrorResponse},
 };
+#[derive(serde::Deserialize)]
+struct StreamMeta {
+    model: String,
+    stream_options: Option<crate::types::openai::StreamOptions>,
+}
 
-/// Same ceiling the router applies to every request body.
 const MAX_BODY: usize = 32 * 1024 * 1024;
+
+/// Never replay work or select another account during a site-wide wait.
+fn provider_cooldown(leaf: &str) -> Option<Response> {
+    let delay = crate::providers::shared::availability::wait_for(leaf)?.as_secs();
+    let error = ErrorResponse::new(
+        "rate_limit_error",
+        Some("provider_cooldown"),
+        format!("{leaf} is on cooldown; retry after {delay} seconds"),
+    );
+    Some(
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(http::header::RETRY_AFTER, delay.to_string())],
+            Json(error),
+        )
+            .into_response(),
+    )
+}
 
 /// Axum handler for `/v1/chat/completions`.
 ///
@@ -55,7 +79,10 @@ pub async fn api_oai_chat(
     let bytes = match to_bytes(body, MAX_BODY).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            return bad_request("invalid_request", format!("could not read the request body: {error}"));
+            return bad_request(
+                "invalid_request",
+                format!("could not read the request body: {error}"),
+            );
         }
     };
 
@@ -65,6 +92,9 @@ pub async fn api_oai_chat(
     let leaf_name = claimed.unwrap_or("claude");
     if CLEWDR_CONFIG.load().disabled_off(leaf_name) {
         return leaf_disabled(leaf_name);
+    }
+    if let Some(response) = provider_cooldown(leaf_name) {
+        return response;
     }
     if claimed == Some("gemini") {
         let started = Instant::now();
@@ -116,7 +146,16 @@ pub async fn api_oai_chat(
     // Not ours: rebuild the request and let the Claude path do exactly what it
     // always did, including its own body limits and validation.
     let started = Instant::now();
-    let req = Request::from_parts(parts, Body::from(bytes));
+    let meta = match claude_meta(&bytes) {
+        Ok(m) => m,
+        Err(response) => return *response,
+    };
+    let (body, tool_turn) = match prepare_claude(&bytes) {
+        Ok(Some((body, turn))) => (Body::from(body), Some(turn)),
+        Ok(None) => (Body::from(bytes), None),
+        Err(detail) => return bad_request("invalid_tools", detail),
+    };
+    let req = Request::from_parts(parts, body);
     let preprocessed = ClaudeWebPreprocess::from_request(req, &provider).await;
     let ClaudeWebPreprocess(params, context) = match preprocessed {
         Ok(value) => value,
@@ -129,10 +168,17 @@ pub async fn api_oai_chat(
         Ok(value) => value,
         Err(error) => return stats::track("claude", started, error.into_response()),
     };
+    if let Some(turn) = tool_turn {
+        return stats::track("claude", started, finish_claude_turn(turn, response).await);
+    }
     // `to_oai` and `add_usage_info` look for this extension; without it they pass
     // the response through untouched, which is what an unwrapped response needs.
     let mut response = response;
     response.extensions_mut().insert(context);
+    response.extensions_mut().insert((
+        meta.model,
+        meta.stream_options.is_some_and(|o| o.include_usage),
+    ));
     stats::track("claude", started, response)
 }
 
@@ -151,7 +197,11 @@ fn claimed_leaf(bytes: &[u8]) -> Option<&'static str> {
 fn bad_request(code: &str, message: String) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("invalid_request_error", Some(code), message)),
+        Json(ErrorResponse::new(
+            "invalid_request_error",
+            Some(code),
+            message,
+        )),
     )
         .into_response()
 }
@@ -168,4 +218,130 @@ fn leaf_disabled(leaf: &str) -> Response {
         )),
     )
         .into_response()
+}
+use crate::providers::shared::{
+    completion::{Piece, Turn},
+    toolbridge::{ToolConfig, render_messages},
+};
+
+// The web interface accepts a single text prompt, not native function tools.
+// Retain call IDs and the entire user/assistant/tool history at this boundary.
+fn prepare_claude(bytes: &[u8]) -> Result<Option<(Vec<u8>, Turn)>, String> {
+    let mut body: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let agent = body["tools"].is_array()
+        || body["messages"].as_array().is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m["role"] == "developer" || m["role"] == "tool" || m["tool_calls"].is_array()
+            })
+        });
+    if !agent {
+        return Ok(None);
+    }
+    let request: ChatCompletionRequest =
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if request.has_non_text_content() {
+        return Err("cannot preserve non-text tool history on a web account".into());
+    }
+    let tools = ToolConfig::from_request(
+        request.tools.as_ref(),
+        request.tool_choice.as_ref(),
+        request.parallel_tool_calls,
+    )
+    .map_err(|e| e.to_string())?;
+    let prompt = tools.inject(&render_messages(&request.messages));
+    let turn = Turn::new(&request.model, tools, &prompt, &request);
+    let object = body.as_object_mut().ok_or("expected an object")?;
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+        object.remove(key);
+    }
+    body["messages"] = serde_json::json!([{"role":"user","content":prompt}]);
+    Ok(Some((
+        serde_json::to_vec(&body).map_err(|e| e.to_string())?,
+        turn,
+    )))
+}
+
+async fn finish_claude_turn(turn: Turn, response: Response) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    if !turn.streaming {
+        let Ok(raw) = to_bytes(response.into_body(), MAX_BODY).await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let text = msg["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<String>();
+        return turn
+            .reply(
+                futures::stream::iter([Piece::Append(text), Piece::End]),
+                |_| {},
+            )
+            .await;
+    }
+    let parts = async_stream::stream! {
+        let mut source=Box::pin(response.into_body().into_data_stream().eventsource());
+        while let Some(item)=source.next().await {
+            let Ok(event)=item else {yield Piece::Fault("interrupted Claude stream");break;};
+            let Ok(frame)=serde_json::from_str::<serde_json::Value>(&event.data)else{yield Piece::Fault("invalid Claude stream");break;};
+            if frame["type"]=="error" || frame.get("error").is_some_and(|e|!e.is_null()){yield Piece::Fault("Claude stream error");break;}
+            if let Some(text)=frame["completion"].as_str().or_else(||frame.pointer("/delta/text").and_then(serde_json::Value::as_str)){yield Piece::Append(text.to_owned());}
+            if frame["type"]=="message_stop"||frame["stop_reason"].is_string(){yield Piece::End;break;}
+        }
+    };
+    turn.reply(parts, |_| {}).await
+}
+
+fn claude_meta(bytes: &[u8]) -> Result<StreamMeta, Box<Response>> {
+    let Ok(meta) = serde_json::from_slice::<StreamMeta>(bytes) else {
+        return Err(Box::new(bad_request(
+            "invalid_request",
+            "expected a model and valid streaming options".into(),
+        )));
+    };
+    if !crate::types::model::advertised_models().any(|id| id == meta.model) {
+        return Err(Box::new(bad_request(
+            "model_not_found",
+            "unknown model; see /v1/models?candidates=true".into(),
+        )));
+    }
+    Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn agent_request_keeps_tools_and_history() {
+        let body = serde_json::json!({"model":"fixture","stream":true,"stream_options":{"include_usage":true},
+            "tools":[{"type":"function","function":{"name":"temperature","parameters":{"type":"object"}}}],
+            "messages":[{"role":"developer","content":"answer in Russian"},{"role":"user","content":"city?"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"test-123","function":{"name":"temperature","arguments":"{}"}}]},{"role":"tool","tool_call_id":"test-123","content":"10 degrees"}]});
+        let (encoded, turn) = prepare_claude(&serde_json::to_vec(&body).unwrap())
+            .unwrap()
+            .unwrap();
+        let mapped: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert!(turn.include_usage && turn.streaming);
+        assert!(mapped.get("tools").is_none());
+        for value in [
+            "temperature",
+            "city?",
+            "answer in Russian",
+            "10 degrees",
+            "test-123",
+        ] {
+            assert!(
+                mapped["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(value),
+                "lost {value}"
+            );
+        }
+    }
 }

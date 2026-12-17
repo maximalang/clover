@@ -39,7 +39,10 @@ impl fmt::Debug for ChatgptAccount {
         f.debug_struct("ChatgptAccount")
             .field("label", &self.label)
             .field("cookie", &"<redacted>")
-            .field("device_id", &self.device_id.as_ref().map(|_| "<configured>"))
+            .field(
+                "device_id",
+                &self.device_id.as_ref().map(|_| "<configured>"),
+            )
             .field("egress", &self.egress.as_ref().map(|_| "<configured>"))
             .field("advanced", &self.advanced)
             .finish()

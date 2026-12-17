@@ -107,7 +107,17 @@ pub fn accounts_value(pool: &CookiePool) -> Value {
 
     let mut claude = Vec::new();
     for cookie in &snapshot.cookies {
-        claude.push(view_of_claude(cookie, "valid"));
+        claude.push(view_of_claude(
+            cookie,
+            if cookie
+                .reset_time
+                .is_some_and(|t| t > chrono::Utc::now().timestamp())
+            {
+                "exhausted"
+            } else {
+                "valid"
+            },
+        ));
     }
     for wasted in &snapshot.wasted {
         let as_status = CookieStatus {
@@ -125,7 +135,7 @@ pub fn accounts_value(pool: &CookiePool) -> Value {
             provider: "grok",
             id: account.display_name().to_string(),
             label: account.display_name().to_string(),
-            status: "configured".to_string(),
+            status: crate::providers::grok::chat::account_status(&account.cookie).to_string(),
             tier: Some(account.tier.as_str()),
             profile: account.pinned_profile().map(str::to_string),
             egress: account.egress.clone(),
@@ -140,7 +150,12 @@ pub fn accounts_value(pool: &CookiePool) -> Value {
             label: account.display_name().to_string(),
             // `free`/`advanced` is the only status a Gemini account has until a
             // request proves something else.
-            status: if account.advanced { "advanced" } else { "free" }.to_string(),
+            status: crate::providers::shared::availability::status(
+                "gemini",
+                &account.cookie,
+                if account.advanced { "advanced" } else { "free" },
+            )
+            .to_string(),
             tier: None,
             profile: None,
             egress: account.egress.clone(),
@@ -155,7 +170,12 @@ pub fn accounts_value(pool: &CookiePool) -> Value {
             label: account.display_name().to_string(),
             // `free`/`advanced` is the only status an account has until a turn proves
             // something else, exactly as on the Gemini leaf.
-            status: if account.advanced { "advanced" } else { "free" }.to_string(),
+            status: crate::providers::shared::availability::status(
+                "chatgpt",
+                &account.cookie,
+                if account.advanced { "advanced" } else { "free" },
+            )
+            .to_string(),
             tier: None,
             profile: None,
             egress: account.egress.clone(),
@@ -175,9 +195,7 @@ pub fn accounts_value(pool: &CookiePool) -> Value {
 ///
 /// # Errors
 /// [`ApiError::internal`] if the pool cannot be inspected.
-pub async fn api_get_accounts(
-    State(pool): State<CookiePool>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn api_get_accounts(State(pool): State<CookiePool>) -> Result<Json<Value>, ApiError> {
     Ok(Json(accounts_value(&pool)))
 }
 
@@ -215,6 +233,12 @@ pub struct PatchAccount {
 }
 
 fn rename<T: CarriesEgress>(accounts: &mut [T], id: &str, label: &str) -> bool {
+    if accounts
+        .iter()
+        .any(|a| a.account_name() == label && label != id)
+    {
+        return false;
+    }
     let Some(account) = accounts.iter_mut().find(|a| a.account_name() == id) else {
         return false;
     };
@@ -265,10 +289,13 @@ impl CarriesEgress for GrokAccount {
     }
 }
 
-fn set_egress<A: CarriesEgress>(accounts: &mut [A], id: &str, egress: &Option<String>) -> bool {
-    match accounts.iter_mut().find(|account| account.account_name() == id) {
+fn set_egress<A: CarriesEgress>(accounts: &mut [A], id: &str, egress: Option<&str>) -> bool {
+    match accounts
+        .iter_mut()
+        .find(|account| account.account_name() == id)
+    {
         Some(account) => {
-            *account.egress_slot() = egress.clone();
+            *account.egress_slot() = egress.map(str::to_owned);
             true
         }
         None => false,
@@ -313,14 +340,19 @@ pub async fn api_patch_account(
 
     let patched = if egress_given {
         match provider.as_str() {
-            "chatgpt" => set_egress(&mut next.chatgpt_accounts, &id, &egress),
-            "gemini" => set_egress(&mut next.gemini_accounts, &id, &egress),
-            _ => set_egress(&mut next.grok_accounts, &id, &egress),
+            "chatgpt" => set_egress(&mut next.chatgpt_accounts, &id, egress.as_deref()),
+            "gemini" => set_egress(&mut next.gemini_accounts, &id, egress.as_deref()),
+            _ => set_egress(&mut next.grok_accounts, &id, egress.as_deref()),
         }
     } else {
         false
     };
-    let renamed = match body.label.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+    let renamed = match body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
         None => false,
         Some(name) => match provider.as_str() {
             "chatgpt" => rename(&mut next.chatgpt_accounts, &id, name),
@@ -402,7 +434,12 @@ async fn add_claude(
         },
         "valid",
     );
-    if let Some(label) = body.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+    if let Some(label) = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
         info!("account added: claude ({label}) {}", parsed.redacted());
     } else {
         info!("account added: claude {}", parsed.redacted());
@@ -454,7 +491,10 @@ async fn add_grok(
     // cookie updates the account instead of adding a duplicate that round-robins
     // against its own stale copy.
     let label = candidate.display_name().to_string();
-    match accounts.iter().position(|existing| existing.display_name() == label) {
+    match accounts
+        .iter()
+        .position(|existing| existing.display_name() == label)
+    {
         Some(position) => accounts[position] = candidate.clone(),
         None => accounts.push(candidate.clone()),
     }
@@ -578,7 +618,10 @@ async fn add_gemini(
     drop(config);
 
     let label = candidate.display_name().to_string();
-    match accounts.iter().position(|existing| existing.display_name() == label) {
+    match accounts
+        .iter()
+        .position(|existing| existing.display_name() == label)
+    {
         Some(position) => accounts[position] = candidate.clone(),
         None => accounts.push(candidate.clone()),
     }
@@ -589,7 +632,10 @@ async fn add_gemini(
     // answer 401 on every turn until the cache expires on its own.
     crate::providers::gemini::web::Session::forget_params(&label);
     persist(pool).await?;
-    info!("account added: gemini ({label}) advanced={}", candidate.advanced);
+    info!(
+        "account added: gemini ({label}) advanced={}",
+        candidate.advanced
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -615,7 +661,9 @@ async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiEr
     let before = accounts.len();
     accounts.retain(|account| account.display_name() != id && account.label.as_deref() != Some(id));
     if accounts.len() == before {
-        return Err(ApiError::bad_request(format!("no gemini account matches `{id}`")));
+        return Err(ApiError::bad_request(format!(
+            "no gemini account matches `{id}`"
+        )));
     }
     next.gemini_accounts = accounts;
     let next = next.validate();
@@ -676,7 +724,10 @@ async fn add_chatgpt(
     if probe.paid {
         candidate.advanced = true;
     }
-    match accounts.iter().position(|existing| existing.display_name() == label) {
+    match accounts
+        .iter()
+        .position(|existing| existing.display_name() == label)
+    {
         Some(position) => accounts[position] = candidate.clone(),
         None => accounts.push(candidate.clone()),
     }
@@ -716,7 +767,9 @@ async fn delete_chatgpt(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiE
     let before = accounts.len();
     accounts.retain(|account| account.display_name() != id);
     if accounts.len() == before {
-        return Err(ApiError::bad_request(format!("no chatgpt account matches `{id}`")));
+        return Err(ApiError::bad_request(format!(
+            "no chatgpt account matches `{id}`"
+        )));
     }
     next.chatgpt_accounts = accounts;
     let next = next.validate();
@@ -759,7 +812,11 @@ fn parse_claude_cookie(raw: &str) -> Result<ClewdrCookie, String> {
     }
     extract_session_key(trimmed)
         .parse::<ClewdrCookie>()
-        .map_err(|error| format!("that is not a claude.ai session: {error}; expected `sessionKey=sk-ant-sid..-..`"))
+        .map_err(|error| {
+            format!(
+                "that is not a claude.ai session: {error}; expected `sessionKey=sk-ant-sid..-..`"
+            )
+        })
 }
 
 /// Pulls the `sessionKey` value out of a whole `Cookie:` header.
@@ -794,7 +851,10 @@ mod tests {
     #[test]
     fn a_pasted_session_line_is_accepted() {
         let parsed = parse_claude_cookie(&format!("sessionKey={}", session_key())).expect("cookie");
-        assert!(!parsed.redacted().contains("aaaa"), "the log form leaked the value");
+        assert!(
+            !parsed.redacted().contains("aaaa"),
+            "the log form leaked the value"
+        );
     }
 
     #[test]
@@ -826,7 +886,10 @@ mod tests {
             "valid",
         );
         let encoded = serde_json::to_string(&view).expect("json");
-        assert!(!encoded.contains("aaaa"), "the response leaked the session: {encoded}");
+        assert!(
+            !encoded.contains("aaaa"),
+            "the response leaked the session: {encoded}"
+        );
         assert!(encoded.contains("chars)"), "{encoded}");
     }
 
@@ -844,11 +907,8 @@ mod tests {
     fn a_pasted_header_is_kept_whole_because_it_carries_the_signing_cookie() {
         // Attaching only PSID would drop `SAPISID`, which the request signature is
         // built from — an account that looks configured and cannot send anything.
-        let header = assemble_gemini_cookie(
-            "",
-            "",
-            "__Secure-1PSID=g.a000xyz; SAPISID=sign-me; NID=511",
-        );
+        let header =
+            assemble_gemini_cookie("", "", "__Secure-1PSID=g.a000xyz; SAPISID=sign-me; NID=511");
         assert!(header.contains("__Secure-1PSID=g.a000xyz"), "{header}");
         assert!(header.contains("SAPISID=sign-me"), "{header}");
     }
@@ -856,7 +916,10 @@ mod tests {
     #[test]
     fn two_clean_fields_are_assembled_into_a_header() {
         let header = assemble_gemini_cookie(" clean-psid ", " clean-psidts ", "");
-        assert_eq!(header, "__Secure-1PSID=clean-psid; __Secure-1PSIDTS=clean-psidts");
+        assert_eq!(
+            header,
+            "__Secure-1PSID=clean-psid; __Secure-1PSIDTS=clean-psidts"
+        );
     }
 
     #[test]
@@ -867,5 +930,4 @@ mod tests {
             "__Secure-1PSID=g.a000bare"
         );
     }
-
 }

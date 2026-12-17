@@ -48,6 +48,8 @@ pub enum GeminiError {
     },
     /// The account is being throttled by the site.
     RateLimited {
+        /// Upstream cooldown.
+        retry_after: Option<std::time::Duration>,
         /// What the site said.
         detail: String,
     },
@@ -110,7 +112,7 @@ impl std::fmt::Display for GeminiError {
             | Self::BadRequest { detail }
             | Self::KillSwitch { detail }
             | Self::RegionBlocked { detail }
-            | Self::RateLimited { detail } => write!(f, "{detail}"),
+            | Self::RateLimited { detail, .. } => write!(f, "{detail}"),
             Self::Auth { account } => write!(
                 f,
                 "gemini account {account} is signed out; paste its cookies again"
@@ -130,7 +132,17 @@ impl IntoResponse for GeminiError {
     fn into_response(self) -> Response {
         let status = self.status();
         let body = ErrorResponse::new(self.kind_name(), Some(self.code_name()), self.to_string());
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Self::RateLimited {
+            retry_after: Some(wait),
+            ..
+        } = self
+        {
+            response
+                .headers_mut()
+                .insert(http::header::RETRY_AFTER, wait.as_secs().into());
+        }
+        response
     }
 }
 
@@ -142,39 +154,55 @@ mod tests {
     fn a_dead_cookie_is_a_401_and_a_strange_answer_is_a_502() {
         // Collapsing them makes a client retry a request that cannot work.
         assert_eq!(
-            GeminiError::Auth { account: "g1".into() }.status(),
+            GeminiError::Auth {
+                account: "g1".into()
+            }
+            .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            GeminiError::Upstream { detail: "odd".into() }.status(),
+            GeminiError::Upstream {
+                detail: "odd".into()
+            }
+            .status(),
             StatusCode::BAD_GATEWAY
         );
     }
 
     #[test]
     fn being_throttled_is_429_so_a_client_backs_off() {
-        let error = GeminiError::RateLimited { detail: "slow down".into() };
+        let error = GeminiError::RateLimited {
+            detail: "slow down".into(),
+            retry_after: None,
+        };
         assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(error.code_name(), "rate_limited");
     }
 
     #[test]
     fn a_paid_model_says_so_before_the_round_trip() {
-        let error = GeminiError::PlanRequired { model: "gemini-4-neon".into() };
+        let error = GeminiError::PlanRequired {
+            model: "gemini-4-neon".into(),
+        };
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         assert!(error.to_string().contains("paid Google plan"), "{error}");
     }
 
     #[test]
     fn messages_never_carry_cookie_material() {
-        let text = GeminiError::Auth { account: "g1".into() }.to_string();
+        let text = GeminiError::Auth {
+            account: "g1".into(),
+        }
+        .to_string();
         assert!(text.contains("g1"), "{text}");
         assert!(!text.contains("PSID="), "{text}");
     }
 
     #[test]
     fn a_region_block_is_not_reported_as_a_dead_cookie() {
-        let error = GeminiError::RegionBlocked { detail: "1060".to_string() };
+        let error = GeminiError::RegionBlocked {
+            detail: "1060".to_string(),
+        };
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.code_name(), "region_blocked");
         assert!(!error.to_string().contains("signed out"), "{}", error);

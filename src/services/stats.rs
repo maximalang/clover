@@ -10,10 +10,14 @@
 //! from the upstream's usage block, because the body streams straight through
 //! the engine and nothing in it is parsed on the way out.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use axum::response::Response;
 use futures::StreamExt;
@@ -97,30 +101,44 @@ pub fn record(leaf: &'static str, latency_ms: u64, ok: bool) {
         }
     }
     if let Ok(mut h) = s.hist.lock() {
-        latching_flags(&mut h, (latency_ms / 100) as u8);
+        latching_flags(&mut h, u8::try_from(latency_ms / 100).unwrap_or(u8::MAX));
     }
 }
 
-fn note_output(leaf: &'static str, bytes: u64, secs: f64) {
+fn note_output(leaf: &'static str, bytes: u64, millis: u128) {
     let Some(s) = slot(leaf) else { return };
-    if bytes == 0 || secs < 0.05 {
+    if bytes == 0 || millis < 50 {
         return;
     }
     // ~4 bytes per output token; SSE framing makes this an estimate, not a bill.
-    let tok_s = (bytes as f64 / 4.0) / secs;
-    ewma(&s.tok_x10, (tok_s * 10.0) as u64, 4);
+    let x10 = u128::from(bytes) * 2500 / millis;
+    ewma(&s.tok_x10, u64::try_from(x10).unwrap_or(u64::MAX), 4);
 }
 
 /// Wraps a leaf response so its body is measured on the way out.
 ///
 /// Latency is taken here, before the body starts flowing; throughput is taken
 /// when the stream ends. A non-success answer is counted and passed through
-/// untouched.
+/// with any active site deadline reflected in `Retry-After`.
 #[must_use]
 pub fn track(leaf: &'static str, started: Instant, response: Response) -> Response {
     let status = response.status();
-    record(leaf, started.elapsed().as_millis() as u64, status.is_success());
+    record(
+        leaf,
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        status.is_success(),
+    );
     if !status.is_success() {
+        let mut response = response;
+        if matches!(status.as_u16(), 429 | 503)
+            && let Some(wait) = crate::providers::shared::availability::wait_for(leaf)
+            && crate::providers::shared::availability::retry_after(response.headers())
+                .is_none_or(|old| wait > old)
+        {
+            response
+                .headers_mut()
+                .insert(http::header::RETRY_AFTER, wait.as_secs().into());
+        }
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -138,12 +156,13 @@ pub fn track(leaf: &'static str, started: Instant, response: Response) -> Respon
                 Err(error) => yield Err(error),
             }
         }
-        note_output(leaf, bytes, t0.elapsed().as_secs_f64());
+        note_output(leaf, bytes, t0.elapsed().as_millis());
     };
     Response::from_parts(parts, axum::body::Body::from_stream(counted))
 }
 
 /// Per-leaf numbers for `GET /api/state`.
+#[must_use]
 pub fn snapshot() -> serde_json::Value {
     let mut counts: [u64; 4] = [0; 4];
     for (i, name) in NAMES.iter().enumerate() {
@@ -161,19 +180,19 @@ pub fn snapshot() -> serde_json::Value {
     let mut out = serde_json::Map::new();
     for (i, name) in NAMES.iter().enumerate() {
         let Some(s) = slot(name) else { continue };
-        let hist: [u8; 9] = s.hist.lock().map(|h| *h).unwrap_or([2; 9]);
-        let share = if total > 0 {
-            (counts[i] * 100) / total
-        } else {
-            0
-        };
+        let hist: [u8; 9] = s.hist.lock().map_or([0; 9], |h| *h);
+        let share = (counts[i] * 100).checked_div(total).unwrap_or_default();
+        let rate = counts[i]
+            .saturating_mul(100)
+            .saturating_add(WINDOW_SECS / 2)
+            / WINDOW_SECS;
         out.insert(
             (*name).to_string(),
             serde_json::json!({
-                "latency_ms": (s.latency_x10.load(Ordering::Relaxed) / 10) as u32,
-                "tok_s": (s.tok_x10.load(Ordering::Relaxed) / 10) as u32,
-                "rps_x100": counts[i],
-                "rps": (counts[i] as f64 / WINDOW_SECS as f64 * 100.0).round() / 100.0,
+                "latency_ms": (s.latency_x10.load(Ordering::Relaxed) / 10),
+                "tok_s": (s.tok_x10.load(Ordering::Relaxed) / 10),
+                "rps_x100": rate,
+                "rps": f64::from(u32::try_from(rate).unwrap_or(u32::MAX))/100.0,
                 "share": share,
                 "hist": hist,
                 "requests": s.requests.load(Ordering::Relaxed),

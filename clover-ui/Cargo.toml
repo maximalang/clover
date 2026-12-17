@@ -1,6 +1,8 @@
 [package]
 name = "clover-ui"
-version = "0.1.0"
+version = "0.14.0"
+publish = false
+license = "AGPL-3.0"
 edition = "2024"
 
 [dependencies]
@@ -8,11 +10,18 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "defa
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 winit = { version = "0.30", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread"] }
-clover = { path = "..", default-features = false, features = ["external-resource", "portable"] }
+clover = { path = "..", default-features = false }
+
+[features]
+default = ["external-resource", "portable"]
+external-resource = ["clover/external-resource"]
+embed-resource = ["clover/embed-resource"]
+portable = ["clover/portable"]
+xdg = ["clover/xdg"]
 
 [build-dependencies]
 embed-resource = "2"

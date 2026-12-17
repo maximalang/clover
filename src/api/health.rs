@@ -6,8 +6,8 @@
 //! checks the socket cannot tell those apart, and a pool with every account
 //! exhausted answers every request with `429` while looking perfectly healthy.
 //!
-//! `/healthz` is public on purpose: it carries no secrets, only counts and
-//! labels, so an uptime check does not need the admin password.
+//! `/healthz` is public on purpose: it carries no secrets, only aggregate counts and
+//! readiness flags, so an uptime check does not need the admin password.
 
 use axum::{Json, extract::State};
 use serde_json::{Value, json};
@@ -16,58 +16,59 @@ use crate::{config::CLEWDR_CONFIG, services::cookie_pool::CookiePool};
 
 /// Health of every leaf.
 pub async fn api_health(State(pool): State<CookiePool>) -> Json<Value> {
-    let snapshot = pool.snapshot();
-    let usable_claude = snapshot.cookies.len();
-    let wasted_claude = snapshot.wasted.len();
-
+    use crate::providers::{grok, shared::availability as health};
     let config = CLEWDR_CONFIG.load();
-    let grok: Vec<String> = config
-        .grok_accounts
-        .iter()
-        .map(|account| account.display_name().to_string())
-        .collect();
-    let gemini: Vec<String> = config
-        .gemini_accounts
-        .iter()
-        .map(|account| account.display_name().to_string())
-        .collect();
-    let chatgpt: Vec<String> = config
-        .chatgpt_accounts
-        .iter()
-        .map(|account| account.display_name().to_string())
-        .collect();
-    drop(config);
-
-    // Degraded means "answering, but at least one leaf has nothing to answer
-    // with". That is the state worth alerting on: the process is fine, the pool
-    // is not.
-    let claude_ready = usable_claude > 0;
-    let grok_ready = !grok.is_empty();
-
-    Json(json!({
-        "status": if claude_ready && grok_ready { "ok" } else { "degraded" },
-        "version": env!("CARGO_PKG_VERSION"),
-        "leaves": {
-            "claude": {
-                "ready": claude_ready,
-                "accounts": usable_claude,
-                "wasted": wasted_claude,
-            },
-            "grok": {
-                "ready": grok_ready,
-                "accounts": grok.len(),
-                "labels": grok,
-            },
-            "gemini": {
-                "ready": !gemini.is_empty(),
-                "accounts": gemini.len(),
-                "labels": gemini,
-            },
-            "chatgpt": {
-                "ready": !chatgpt.is_empty(),
-                "accounts": chatgpt.len(),
-                "labels": chatgpt,
-            },
-        },
-    }))
+    let eligible = |name: &str, proxy: bool, credential: &str| {
+        (!config.kill_switch_on(name) || proxy) && health::ready(&health::key(name, credential))
+    };
+    let claude = pool.status();
+    let rows = [
+        (
+            "claude",
+            claude.valid.len() + claude.exhausted.len(),
+            (!config.kill_switch_on("claude") || config.wreq_proxy.is_some())
+                && !pool.active_keys("claude").is_empty(),
+        ),
+        (
+            "chatgpt",
+            config.chatgpt_accounts.len(),
+            config
+                .chatgpt_accounts
+                .iter()
+                .any(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie)),
+        ),
+        (
+            "gemini",
+            config.gemini_accounts.len(),
+            config
+                .gemini_accounts
+                .iter()
+                .any(|a| eligible("gemini", a.egress.is_some(), &a.cookie)),
+        ),
+        (
+            "grok",
+            config.grok_accounts.len(),
+            !config.disabled_off("grok") && grok::chat::ready_plan().is_some(),
+        ),
+    ];
+    let mut leaves = json!({});
+    let mut all = true;
+    let mut any = false;
+    for (name, count, available) in rows {
+        let enabled = !config.disabled_off(name);
+        let wait = health::wait_for(name);
+        let ready = available && enabled && wait.is_none();
+        leaves[name] = json!({"ready":ready,"accounts":count,"enabled":enabled});
+        if let Some(wait) = wait {
+            leaves[name]["retry_after"] = json!(wait.as_secs());
+        }
+        if enabled && count > 0 {
+            all &= ready;
+        }
+        any |= ready;
+    }
+    leaves["claude"]["wasted"] = json!(claude.invalid.len());
+    Json(
+        json!({"status":if all&&any {"ok"}else{"degraded"},"version":env!("CARGO_PKG_VERSION"),"leaves":leaves}),
+    )
 }

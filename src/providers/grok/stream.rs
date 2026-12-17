@@ -21,11 +21,13 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::providers::grok::{
-    error::GrokError,
-    tools::{StreamSieve, ToolConfig},
+use crate::{
+    providers::grok::{
+        error::GrokError,
+        tools::{StreamSieve, ToolConfig},
+    },
+    types::openai::{ChatCompletionChunk, ChunkChoice, ChunkDelta, ToolCall},
 };
-use crate::types::openai::{ChatCompletionChunk, ChunkChoice, ChunkDelta, ToolCall};
 
 /// One classified server frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,16 +88,7 @@ pub fn parse_frame(raw: &str) -> Frame {
         return Frame::Ignored;
     };
     match kind {
-        "session.created" => Frame::SessionCreated {
-            session_id: root
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            client_event_id: event
-                .get("client_event_id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        },
+        "session.created" => session_created(&root, event),
         "conversation.attached" => Frame::ConversationAttached {
             conversation_id: event
                 .get("conversation")
@@ -121,7 +114,10 @@ pub fn parse_frame(raw: &str) -> Frame {
         }
         "response.output_text.delta" => classify(
             "CHANNEL_ASSISTANT_RESPONSE",
-            event.get("delta").and_then(Value::as_str).unwrap_or_default(),
+            event
+                .get("delta")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
         ),
         // Only useful when no deltas arrived at all; the assembler decides.
         "response.output_text.done" => Frame::Aggregate(
@@ -209,14 +205,18 @@ pub fn classify_error(error: &Value) -> GrokError {
         .and_then(Value::as_str)
         .unwrap_or("upstream error without a message")
         .to_string();
-    let code = error
-        .get("code")
-        .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse().ok())));
+    let code = error.get("code").and_then(|c| {
+        c.as_i64()
+            .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+    });
     let lower = message.to_ascii_lowercase();
     // `global_rate_limit` is the site's own congestion signal: it is about the
     // whole free tier, not this account, so it must not be read as a personal
     // rate limit or the pool gets parked for nothing.
-    let kind = error.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let kind = error
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if kind == "global_rate_limit"
         || lower.contains("temporarily unavailable")
         || lower.contains("high load")
@@ -232,13 +232,17 @@ pub fn classify_error(error: &Value) -> GrokError {
         || lower.contains("quota exceeded")
         || lower.contains("out of credits")
     {
-        return GrokError::Quota { account: String::new() };
+        return GrokError::Quota {
+            account: String::new(),
+        };
     }
     if lower.contains("rate limit") || lower.contains("too many requests") || code == Some(429) {
         return GrokError::RateLimit { retry_after: None };
     }
     if lower.contains("unauthorized") || lower.contains("forbidden") || lower.contains("sign in") {
-        return GrokError::Auth { account: String::new() };
+        return GrokError::Auth {
+            account: String::new(),
+        };
     }
     GrokError::Upstream { message, code }
 }
@@ -488,6 +492,19 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
+fn session_created(root: &Value, event: &Value) -> Frame {
+    Frame::SessionCreated {
+        session_id: root
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        client_event_id: event
+            .get("client_event_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,7 +533,9 @@ mod tests {
     #[test]
     fn session_and_attach_frames_are_classified() {
         assert_eq!(
-            frame(r#"{"session_id":"abc","event":{"type":"session.created","client_event_id":"evt_init_1"}}"#),
+            frame(
+                r#"{"session_id":"abc","event":{"type":"session.created","client_event_id":"evt_init_1"}}"#
+            ),
             Frame::SessionCreated {
                 session_id: Some("abc".into()),
                 client_event_id: Some("evt_init_1".into())
@@ -524,7 +543,9 @@ mod tests {
         );
         assert_eq!(
             frame(r#"{"event":{"type":"conversation.attached","conversation":{"id":"abc"}}}"#),
-            Frame::ConversationAttached { conversation_id: "abc".into() }
+            Frame::ConversationAttached {
+                conversation_id: "abc".into()
+            }
         );
     }
 
@@ -544,20 +565,28 @@ mod tests {
     #[test]
     fn chunk_frames_are_routed_by_channel() {
         assert_eq!(
-            frame(r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"hi","channel":"CHANNEL_ASSISTANT_RESPONSE"}}}}"#),
+            frame(
+                r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"hi","channel":"CHANNEL_ASSISTANT_RESPONSE"}}}}"#
+            ),
             Frame::Text("hi".into())
         );
         assert_eq!(
-            frame(r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"hmm","channel":"CHANNEL_ANALYSIS"}}}}"#),
+            frame(
+                r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"hmm","channel":"CHANNEL_ANALYSIS"}}}}"#
+            ),
             Frame::Reasoning("hmm".into())
         );
         assert_eq!(
-            frame(r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"variant","channel":"CHANNEL_SIDE_BY_SIDE_2"}}}}"#),
+            frame(
+                r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"variant","channel":"CHANNEL_SIDE_BY_SIDE_2"}}}}"#
+            ),
             Frame::Ignored
         );
         // Empty channel is the assistant's own answer.
         assert_eq!(
-            frame(r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"x","channel":""}}}}"#),
+            frame(
+                r#"{"event":{"type":"response.chunk","chunk":{"text":{"text":"x","channel":""}}}}"#
+            ),
             Frame::Text("x".into())
         );
     }
@@ -565,20 +594,30 @@ mod tests {
     #[test]
     fn done_and_search_frames_carry_state() {
         assert_eq!(
-            frame(r#"{"event":{"type":"response.done","response":{"id":"resp_1","status":"completed"}}}"#),
-            Frame::Done { response_id: Some("resp_1".into()), status: Some("completed".into()) }
+            frame(
+                r#"{"event":{"type":"response.done","response":{"id":"resp_1","status":"completed"}}}"#
+            ),
+            Frame::Done {
+                response_id: Some("resp_1".into()),
+                status: Some("completed".into())
+            }
         );
         assert_eq!(
-            frame(r#"{"event":{"type":"response.search.result","result":{"url":"https://example.com","title":"T"}}}"#),
-            Frame::Source { url: "https://example.com".into(), title: Some("T".into()) }
+            frame(
+                r#"{"event":{"type":"response.search.result","result":{"url":"https://example.com","title":"T"}}}"#
+            ),
+            Frame::Source {
+                url: "https://example.com".into(),
+                title: Some("T".into())
+            }
         );
     }
 
     #[test]
     fn error_frames_are_classified_not_flattened() {
-        let Frame::Failed(GrokError::AntiBot) =
-            frame(r#"{"event":{"type":"error","error":{"message":"anti-bot check failed","code":7}}}"#)
-        else {
+        let Frame::Failed(GrokError::AntiBot) = frame(
+            r#"{"event":{"type":"error","error":{"message":"anti-bot check failed","code":7}}}"#,
+        ) else {
             panic!("expected AntiBot");
         };
         let Frame::Failed(GrokError::Quota { .. }) =
@@ -597,7 +636,10 @@ mod tests {
     #[test]
     fn junk_frames_are_ignored_without_failing_the_stream() {
         assert_eq!(frame("not json"), Frame::Ignored);
-        assert_eq!(frame(r#"{"event":{"type":"some.new.event"}}"#), Frame::Ignored);
+        assert_eq!(
+            frame(r#"{"event":{"type":"some.new.event"}}"#),
+            Frame::Ignored
+        );
         assert_eq!(
             frame(r#"{"event":{"type":"response.chunk","chunk":{"tool_usage_card":{"id":"1"}}}}"#),
             Frame::Ignored
@@ -607,8 +649,14 @@ mod tests {
     #[test]
     fn assembler_streams_text_with_a_role_prefix_chunk() {
         let mut asm = Assembler::new("grok-chat-fast", &ToolConfig::default());
-        assert_eq!(asm.feed(Frame::Text("Hel".into())), vec![Emission::Role, Emission::Text("Hel".into())]);
-        assert_eq!(asm.feed(Frame::Text("lo".into())), vec![Emission::Text("lo".into())]);
+        assert_eq!(
+            asm.feed(Frame::Text("Hel".into())),
+            vec![Emission::Role, Emission::Text("Hel".into())]
+        );
+        assert_eq!(
+            asm.feed(Frame::Text("lo".into())),
+            vec![Emission::Text("lo".into())]
+        );
         let tail = asm.finish();
         assert_eq!(tail, vec![Emission::Finish("stop")]);
         assert_eq!(asm.text(), "Hello");
@@ -634,7 +682,10 @@ mod tests {
             .collect();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "get_weather");
-        assert!(matches!(emitted.last(), Some(Emission::Finish("tool_calls"))));
+        assert!(matches!(
+            emitted.last(),
+            Some(Emission::Finish("tool_calls"))
+        ));
         assert_eq!(asm.text(), "checking ");
     }
 
@@ -642,7 +693,10 @@ mod tests {
     fn assembler_forwards_reasoning_separately() {
         let mut asm = Assembler::new("grok-chat-fast", &ToolConfig::default());
         let emitted = asm.feed(Frame::Reasoning("thinking".into()));
-        assert_eq!(emitted, vec![Emission::Role, Emission::Reasoning("thinking".into())]);
+        assert_eq!(
+            emitted,
+            vec![Emission::Role, Emission::Reasoning("thinking".into())]
+        );
         assert_eq!(asm.reasoning(), "thinking");
         assert!(asm.text().is_empty());
     }
@@ -670,7 +724,10 @@ mod tests {
             "id",
             "grok-chat-fast",
             1,
-            ChunkDelta { role: Some("assistant".into()), ..Default::default() },
+            ChunkDelta {
+                role: Some("assistant".into()),
+                ..Default::default()
+            },
             None,
         );
         let json = serde_json::to_value(&chunk).expect("serialize");

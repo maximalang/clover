@@ -116,8 +116,11 @@ impl ClaudeCodeState {
     /// # Errors
     /// If no cookie is available, or the HTTP client cannot be rebuilt for the
     /// cookie's proxy.
-    pub fn request_cookie(&mut self) -> Result<CookieStatus, ClewdrError> {
-        let res = self.cookie_pool.request(self.system_prompt_hash)?;
+    pub async fn request_cookie(&mut self) -> Result<CookieStatus, ClewdrError> {
+        let res = self
+            .cookie_pool
+            .request_paced(self.system_prompt_hash)
+            .await?;
         self.cookie = Some(res.clone());
         self.cookie_header_value = HeaderValue::from_str(res.cookie.to_string().as_str())?;
         // Always pull latest proxy/endpoint before building the client

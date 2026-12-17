@@ -1,24 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! clover — окно без рамки и фона: символьные лепестки, подложка ровно под символами.
+#[allow(dead_code)] // generated artwork includes unused reference metrics
 mod data;
+
+use std::{
+    os::windows::ffi::OsStrExt,
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+    Graphics::Gdi::{
+        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
+    },
+    UI::WindowsAndMessaging::{
+        GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    },
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, PostMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    GCLP_HBRBACKGROUND, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE,
-    GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GetWindowLongPtrW, SetWindowLongPtrW, GetWindowRect,
-};
-use std::os::windows::ffi::OsStrExt;
 use winit::platform::windows::WindowExtWindows as _;
-
 
 const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const WM_TRAY_CB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
@@ -35,7 +41,8 @@ const SCALE_MIN: f32 = 0.22;
 const SCALE_MAX: f32 = 2.6;
 
 /// Основное окно и контекст egui для обработчика трея (живёт в скрытом окне).
-static TRAY_LINK: std::sync::Mutex<(isize, Option<egui::Context>)> = std::sync::Mutex::new((0, None));
+static TRAY_LINK: std::sync::Mutex<(isize, Option<egui::Context>)> =
+    std::sync::Mutex::new((0, None));
 /// Трей показал окно: нужна серия кадров, чтобы после показа не осталось белого кадра.
 static SHOW_PING: AtomicBool = AtomicBool::new(false);
 /// HICON трея: после перезапуска explorer иконку надо добавить заново.
@@ -46,14 +53,15 @@ fn taskbar_created_msg() -> u32 {
     use std::sync::OnceLock;
     static MSG: OnceLock<u32> = OnceLock::new();
     *MSG.get_or_init(|| unsafe {
-        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("TaskbarCreated"))
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!(
+            "TaskbarCreated"
+        ))
     })
 }
 
 /// Перерегистрировать иконку трея (после перезапуска explorer).
 fn tray_readd(hwnd: HWND) {
-    use windows::Win32::UI::Shell as sh;
-    use windows::Win32::UI::WindowsAndMessaging as wm;
+    use windows::Win32::UI::{Shell as sh, WindowsAndMessaging as wm};
     let ic = TRAY_ICON.load(Ordering::Relaxed);
     if ic == 0 {
         return;
@@ -74,10 +82,17 @@ fn tray_readd(hwnd: HWND) {
 }
 
 fn tray_log(m: &str) {
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("clover")) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("clover"))
+    {
         let _ = std::fs::create_dir_all(&dir);
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("tray.log")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("tray.log"))
+        {
             let _ = writeln!(f, "{m}");
         }
     }
@@ -95,9 +110,21 @@ fn tray_show_main() {
     let h = HWND(main as *mut core::ffi::c_void);
     unsafe {
         let ok = ShowWindow(h, SW_SHOW);
-        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         let _ = SetForegroundWindow(h);
-        tray_log(&format!("show prev_visible={} now={}", ok.as_bool(), IsWindowVisible(h).as_bool()));
+        tray_log(&format!(
+            "show prev_visible={} now={}",
+            ok.as_bool(),
+            IsWindowVisible(h).as_bool()
+        ));
     }
     SHOW_PING.store(true, Ordering::Relaxed);
     let ctx = TRAY_LINK.lock().unwrap().1.clone();
@@ -115,56 +142,68 @@ fn tray_hide_main() {
     }
 }
 
-unsafe extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> windows::Win32::Foundation::LRESULT {
-    use windows::core::w;
-    use windows::Win32::UI::WindowsAndMessaging as wm;
-    match msg {
-        WM_TRAY_CB => {
-            let ev = (lp.0 & 0xFFFF) as u32;
-            tray_log(&format!("callback ev={ev:#x} main={}", tray_main()));
-            if ev == wm::WM_LBUTTONUP {
-                tray_show_main();
-            } else if ev == wm::WM_RBUTTONUP {
-                let mut pt = POINT::default();
-                let _ = wm::GetCursorPos(&mut pt);
-                let menu = wm::CreatePopupMenu().unwrap_or_default();
-                let _ = wm::AppendMenuW(menu, wm::MF_STRING, 1, w!("Показать clover"));
-                let _ = wm::AppendMenuW(menu, wm::MF_STRING, 2, w!("Скрыть в трей"));
-                let _ = wm::AppendMenuW(menu, wm::MF_STRING, 3, w!("Выход"));
-                let _ = SetForegroundWindow(hwnd);
-                let _ = wm::TrackPopupMenu(
-                    menu,
-                    wm::TPM_RIGHTBUTTON | wm::TPM_BOTTOMALIGN | wm::TPM_RIGHTALIGN,
-                    pt.x,
-                    pt.y,
-                    Some(0),
-                    hwnd,
-                    None,
-                );
-                let _ = wm::PostMessageW(Some(hwnd), wm::WM_NULL, WPARAM(0), LPARAM(0));
-                let _ = wm::DestroyMenu(menu);
-            }
-            windows::Win32::Foundation::LRESULT(0)
-        }
-        m if m == taskbar_created_msg() => {
-            tray_readd(hwnd);
-            windows::Win32::Foundation::LRESULT(0)
-        }
-        wm::WM_COMMAND => {
-            match (wp.0 & 0xFFFF) as u32 {
-                1 => tray_show_main(),
-                2 => tray_hide_main(),
-                3 => {
-                    let main = tray_main();
-                    if main != 0 {
-                        let _ = PostMessageW(Some(HWND(main as *mut core::ffi::c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::{Win32::UI::WindowsAndMessaging as wm, core::w};
+    // SAFETY: HWND and message parameters come from this window's Win32 callback.
+    unsafe {
+        match msg {
+            WM_TRAY_CB => {
+                let ev = (lp.0 & 0xFFFF) as u32;
+                tray_log(&format!("callback ev={ev:#x} main={}", tray_main()));
+                if ev == wm::WM_LBUTTONUP {
+                    tray_show_main();
+                } else if ev == wm::WM_RBUTTONUP {
+                    let mut pt = POINT::default();
+                    let _ = wm::GetCursorPos(&mut pt);
+                    let menu = wm::CreatePopupMenu().unwrap_or_default();
+                    let _ = wm::AppendMenuW(menu, wm::MF_STRING, 1, w!("Показать clover"));
+                    let _ = wm::AppendMenuW(menu, wm::MF_STRING, 2, w!("Скрыть в трей"));
+                    let _ = wm::AppendMenuW(menu, wm::MF_STRING, 3, w!("Выход"));
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = wm::TrackPopupMenu(
+                        menu,
+                        wm::TPM_RIGHTBUTTON | wm::TPM_BOTTOMALIGN | wm::TPM_RIGHTALIGN,
+                        pt.x,
+                        pt.y,
+                        Some(0),
+                        hwnd,
+                        None,
+                    );
+                    let _ = wm::PostMessageW(Some(hwnd), wm::WM_NULL, WPARAM(0), LPARAM(0));
+                    let _ = wm::DestroyMenu(menu);
                 }
-                _ => {}
+                windows::Win32::Foundation::LRESULT(0)
             }
-            windows::Win32::Foundation::LRESULT(0)
+            m if m == taskbar_created_msg() => {
+                tray_readd(hwnd);
+                windows::Win32::Foundation::LRESULT(0)
+            }
+            wm::WM_COMMAND => {
+                match (wp.0 & 0xFFFF) as u32 {
+                    1 => tray_show_main(),
+                    2 => tray_hide_main(),
+                    3 => {
+                        let main = tray_main();
+                        if main != 0 {
+                            let _ = PostMessageW(
+                                Some(HWND(main as *mut core::ffi::c_void)),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                windows::Win32::Foundation::LRESULT(0)
+            }
+            _ => wm::DefWindowProcW(hwnd, msg, wp, lp),
         }
-        _ => wm::DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -175,10 +214,13 @@ struct Tray {
 
 impl Tray {
     fn new(ctx: &egui::Context, main: HWND) -> Option<Self> {
-        use windows::core::w;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::Shell as sh;
-        use windows::Win32::UI::WindowsAndMessaging as wm;
+        use windows::{
+            Win32::{
+                System::LibraryLoader::GetModuleHandleW,
+                UI::{Shell as sh, WindowsAndMessaging as wm},
+            },
+            core::w,
+        };
         let hinst = unsafe { GetModuleHandleW(None) }.ok()?;
         let hinstance = windows::Win32::Foundation::HINSTANCE(hinst.0);
         let class = w!("clover_tray_wnd");
@@ -211,19 +253,35 @@ impl Tray {
         // иконка: пишем icon.ico в профиль и просим у Windows HICON
         let icon = {
             let mut ic = None;
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("clover")) {
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .map(|p| p.join("clover"))
+            {
                 let _ = std::fs::create_dir_all(&dir);
                 let path = dir.join("icon.ico");
                 if std::fs::write(&path, ICON_ICO).is_ok() {
-                    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    let wide: Vec<u16> = path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
                     if let Ok(h) = unsafe {
-                        wm::LoadImageW(Some(hinstance), windows::core::PCWSTR(wide.as_ptr()), wm::IMAGE_ICON, 64, 64, wm::LR_LOADFROMFILE)
+                        wm::LoadImageW(
+                            Some(hinstance),
+                            windows::core::PCWSTR(wide.as_ptr()),
+                            wm::IMAGE_ICON,
+                            64,
+                            64,
+                            wm::LR_LOADFROMFILE,
+                        )
                     } {
                         ic = Some(wm::HICON(h.0));
                     }
                 }
             }
-            ic.unwrap_or_else(|| unsafe { wm::LoadIconW(None, wm::IDI_APPLICATION).unwrap_or_default() })
+            ic.unwrap_or_else(|| unsafe {
+                wm::LoadIconW(None, wm::IDI_APPLICATION).unwrap_or_default()
+            })
         };
         let mut nid = sh::NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
@@ -257,8 +315,7 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        use windows::Win32::UI::Shell as sh;
-        use windows::Win32::UI::WindowsAndMessaging as wm;
+        use windows::Win32::UI::{Shell as sh, WindowsAndMessaging as wm};
         let nid = sh::NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -299,14 +356,18 @@ fn read_clover_toml() -> Option<(u16, String)> {
         cands.push(c.join("clover.toml"));
     }
     for p in cands {
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
         let (mut port, mut pw) = (None, None);
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             match k.trim() {
                 "port" => port = v.trim().parse::<u16>().ok(),
                 "password" => pw = q(v),
@@ -320,7 +381,6 @@ fn read_clover_toml() -> Option<(u16, String)> {
     None
 }
 
-const ICON64: &[u8] = include_bytes!("../assets/icon64.rgba");
 const ICON128: &[u8] = include_bytes!("../assets/icon128.rgba");
 const CARD_FONT: f32 = 13.0;
 const CARD_LH: f32 = 18.0;
@@ -368,7 +428,11 @@ fn mon(sz: f32) -> FontId {
 }
 
 fn spaced(s: &str) -> String {
-    s.chars().flat_map(|ch| [ch, ' ']).collect::<String>().trim_end().to_string()
+    s.chars()
+        .flat_map(|ch| [ch, ' '])
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 static ALPHA_F: AtomicU32 = AtomicU32::new(0x3F4CCCCD); // 0.80 — базовая прозрачность фона
@@ -381,24 +445,37 @@ fn bg(a: f32) -> Color32 {
 
 // системный VPN: ищем поднятый туннельный адаптер (wintun/wireguard/openvpn/tap/...)
 fn sys_vpn() -> Option<String> {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-        IP_ADAPTER_ADDRESSES_LH,
+    use windows::Win32::NetworkManagement::{
+        IpHelper::{
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+            GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        },
+        Ndis::IfOperStatusUp,
     };
-    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     unsafe {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut sz: u32 = 16 * 1024;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf: Vec<u64> = Vec::new();
+        let mut complete = false;
         for _ in 0..3 {
-            buf.resize(sz as usize, 0);
-            let r = GetAdaptersAddresses(0, flags, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut sz);
+            buf.resize((sz as usize).div_ceil(8), 0);
+            let r = GetAdaptersAddresses(
+                0,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut sz,
+            );
             if r == 0 {
+                complete = true;
                 break;
             }
-            if sz <= buf.len() as u32 {
+            if sz as usize <= buf.len() * 8 {
                 return None;
             }
+        }
+        if !complete {
+            return None;
         }
         let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !p.is_null() {
@@ -406,9 +483,19 @@ fn sys_vpn() -> Option<String> {
             let friendly = a.FriendlyName.to_string().unwrap_or_default();
             let desc = a.Description.to_string().unwrap_or_default().to_lowercase();
             let tunnel = a.IfType == 131
-                || ["vpn", "tunnel", "wintun", "wireguard", "openvpn", "tap-", "warp", "tailscale", "outline"]
-                    .iter()
-                    .any(|k| desc.contains(k));
+                || [
+                    "vpn",
+                    "tunnel",
+                    "wintun",
+                    "wireguard",
+                    "openvpn",
+                    "tap-",
+                    "warp",
+                    "tailscale",
+                    "outline",
+                ]
+                .iter()
+                .any(|k| desc.contains(k));
             if tunnel && a.OperStatus == IfOperStatusUp && !friendly.is_empty() {
                 return Some(friendly);
             }
@@ -433,7 +520,9 @@ struct Persist {
 
 fn state_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&base).join("clover").join("window.json")
+    std::path::Path::new(&base)
+        .join("clover")
+        .join("window.json")
 }
 
 fn load_state() -> Persist {
@@ -489,7 +578,10 @@ impl Xf {
     }
 
     fn center(&self) -> Pos2 {
-        Pos2::new((MARGIN + AXIS.x - self.bx) * self.k, (MARGIN + AXIS.y - self.by) * self.k)
+        Pos2::new(
+            (MARGIN + AXIS.x - self.bx) * self.k,
+            (MARGIN + AXIS.y - self.by) * self.k,
+        )
     }
 
     fn s(&self, v: f32) -> f32 {
@@ -509,13 +601,11 @@ struct Acc {
     name: String,
     email: String,
     plan: &'static str,
-    until: &'static str,
     checked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum EditKind {
-    AccAdd,
     AccRename,
     Server,
     Api,
@@ -531,9 +621,9 @@ struct Edit {
 struct Site {
     on: bool,
     ms: f32,
-    tok: &'static str,
+    tok: String,
     share: u32,
-    rps: u32,
+    rps: f64,
     hist: [u8; 9],
     busy_until: Option<f64>,
     view: View,
@@ -543,8 +633,11 @@ struct Site {
     net_sys: bool,
     vpn_srv: usize,
     vpn_on: bool,
+    route: Option<String>,
     kill: bool,
-    login: bool,
+    ready: bool,
+    cooldown: Option<String>,
+    notice: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -573,7 +666,6 @@ enum Act {
     CopyKey,
     Refresh,
     Cfg,
-    Close,
     TopMost,
     ResetZoom,
     Contour,
@@ -584,7 +676,6 @@ struct Clover {
     hits: Vec<(Rect, Act)>,
     fills: Vec<Fill>,
     hwnd: Option<HWND>,
-    rng: u64,
     scale: f32,
     cfg_open: bool,
     topmost: bool,
@@ -595,13 +686,9 @@ struct Clover {
     rebase_drag: bool,
     scale_target: f32,
     prev_t: f64,
-    vpn: bool,
-    net_sys: bool,
-    kill: bool,
     sys_vpn: Option<String>,
     sys_t: f64,
     servers: Vec<String>,
-    server: usize,
     edit: Option<Edit>,
     del_confirm: Option<(usize, usize)>,
     shown: bool,
@@ -613,7 +700,7 @@ struct Clover {
     api_key: String,
     slider_drag: Option<u8>,
     slider_used: bool,
-    login_wait: Option<(usize, f64)>,
+    pending_until: f64,
     slider_rects: Vec<(Rect, u8)>,
     line_map: Vec<std::collections::HashMap<(u16, u16), char>>,
     copied: Option<(u8, f64)>,
@@ -625,7 +712,9 @@ struct Clover {
 }
 
 fn tw(p: &egui::Painter, text: &str, font: &FontId) -> f32 {
-    p.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x
+    p.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+        .size()
+        .x
 }
 
 /// Символ линии контура по шагам к соседним клеткам пути (шаги нормализуются по знаку).
@@ -643,10 +732,18 @@ fn line_glyph(a: (i32, i32), b: (i32, i32)) -> char {
     }
     let mut dirs = [false; 4]; // вправо, влево, вниз, вверх
     for (x, y) in [a, b] {
-        if x > 0 { dirs[0] = true; }
-        if x < 0 { dirs[1] = true; }
-        if y > 0 { dirs[2] = true; }
-        if y < 0 { dirs[3] = true; }
+        if x > 0 {
+            dirs[0] = true;
+        }
+        if x < 0 {
+            dirs[1] = true;
+        }
+        if y > 0 {
+            dirs[2] = true;
+        }
+        if y < 0 {
+            dirs[3] = true;
+        }
     }
     match dirs {
         [true, false, true, false] => '┌',
@@ -654,7 +751,13 @@ fn line_glyph(a: (i32, i32), b: (i32, i32)) -> char {
         [true, false, false, true] => '└',
         [false, true, false, true] => '┘',
         _ => {
-            if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 { '+' } else if a.0 * a.1 > 0 || b.0 * b.1 > 0 { '\\' } else { '/' }
+            if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
+                '+'
+            } else if a.0 * a.1 > 0 || b.0 * b.1 > 0 {
+                '\\'
+            } else {
+                '/'
+            }
         }
     }
 }
@@ -807,8 +910,18 @@ fn make_fill(ctx: &egui::Context, meta: &data::Petal) -> Fill {
         }
     }
     let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
-    let tex = ctx.load_texture(format!("fill-{}", meta.name), img, egui::TextureOptions::LINEAR);
-    Fill { tex, x0, y0, x1, y1 }
+    let tex = ctx.load_texture(
+        format!("fill-{}", meta.name),
+        img,
+        egui::TextureOptions::LINEAR,
+    );
+    Fill {
+        tex,
+        x0,
+        y0,
+        x1,
+        y1,
+    }
 }
 
 impl Clover {
@@ -824,13 +937,22 @@ impl Clover {
                 SetClassLongPtrW(h, GCLP_HBRBACKGROUND, 0);
                 // окно живёт в трее — кнопки на панели задач быть не должно
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize));
+                SetWindowLongPtrW(
+                    h,
+                    GWL_EXSTYLE,
+                    (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize),
+                );
             }
             if let Some(win) = cc.winit_window() {
                 win.set_undecorated_shadow(false);
                 unsafe {
                     let _ = SetWindowPos(
-                        h, None, 0, 0, 0, 0,
+                        h,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
@@ -842,12 +964,15 @@ impl Clover {
         let tray = hwnd.and_then(|h| Tray::new(&cc.egui_ctx, h));
 
         let st = load_state();
-        let sc = st.scale.unwrap_or(1.0).clamp(0.55, 2.6);
+        let sc = st.scale.unwrap_or(1.0).clamp(SCALE_MIN, SCALE_MAX);
         let mut alpha = st.alpha.unwrap_or(0.80).clamp(0.4, 0.95);
         let mut gap = st.gap.unwrap_or(1.0).clamp(GAP_MIN, GAP_MAX);
         let mut anim = st.anim.unwrap_or(0).min(ANIM_NONE);
         let mut contour = st.contour.unwrap_or(0).min(CONTOUR_NAMES.len() as u8 - 1);
-        let mut api = st.api.clone().unwrap_or_else(|| "https://api.clover.local/v1".to_string());
+        let mut api = st
+            .api
+            .clone()
+            .unwrap_or_else(|| "https://api.clover.local/v1".to_string());
         let mut api_key = String::new();
         if let Some((port, pw)) = read_clover_toml() {
             api = format!("http://127.0.0.1:{port}/v1");
@@ -869,42 +994,21 @@ impl Clover {
                 }
             }
         }
-        let fills = data::PETALS.iter().map(|p| make_fill(&cc.egui_ctx, p)).collect();
+        let fills = data::PETALS
+            .iter()
+            .map(|p| make_fill(&cc.egui_ctx, p))
+            .collect();
         let sites = data::PETALS
             .iter()
-            .map(|p| {
-                let a = |name: &str, email: &str, plan: &'static str, until: &'static str| Acc {
-                    name: name.to_string(),
-                    email: email.to_string(),
-                    plan,
-                    until,
-                    checked: true,
-                };
-                let accs = match p.name {
-                    "gpt" => vec![
-                        a("main", "max.main@gmail.com", "plus", "12.01.27"),
-                        a("work", "max@studio.ru", "api", "01.03.27"),
-                    ],
-                    "claude" => vec![
-                        a("main", "max.main@gmail.com", "pro", "03.02.27"),
-                        a("team", "max@studio.ru", "team", "19.04.27"),
-                    ],
-                    "gemini" => vec![
-                        a("main", "max.main@gmail.com", "ai pro", "21.05.27"),
-                        a("home", "max.home@gmail.com", "free", "—"),
-                    ],
-                    _ => vec![
-                        a("main", "max.main@gmail.com", "super", "08.02.27"),
-                        a("x", "max@x.com", "free", "—"),
-                    ],
-                };
+            .map(|_| {
+                let accs = Vec::new();
                 Site {
-                    on: true,
-                    ms: p.ms,
-                    tok: p.tok,
-                    share: p.share,
-                    rps: p.rps,
-                    hist: p.hist,
+                    on: false,
+                    ms: 0.,
+                    tok: "—".into(),
+                    share: 0,
+                    rps: 0.,
+                    hist: [0; 9],
                     busy_until: None,
                     view: View::Main,
                     accs,
@@ -912,8 +1016,11 @@ impl Clover {
                     net_sys: true,
                     vpn_srv: 0,
                     vpn_on: false,
+                    route: None,
                     kill: false,
-                    login: false,
+                    ready: false,
+                    cooldown: None,
+                    notice: None,
                 }
             })
             .collect();
@@ -922,21 +1029,12 @@ impl Clover {
             hits: Vec::new(),
             fills,
             hwnd,
-            rng: 0x9E37_79B9_7F4A_7C15,
             scale: sc,
             scale_target: sc,
             prev_t: 0.0,
-            vpn: false,
-            net_sys: true,
-            kill: false,
             sys_vpn: None,
             sys_t: -10.0,
-            servers: vec![
-                "de1.clover.net:443".to_string(),
-                "fi2.clover.net:443".to_string(),
-                "nl3.clover.net:443".to_string(),
-            ],
-            server: 0,
+            servers: Vec::new(),
             edit: None,
             del_confirm: None,
             shown: false,
@@ -948,7 +1046,7 @@ impl Clover {
             api_key,
             slider_drag: None,
             slider_used: false,
-            login_wait: None,
+            pending_until: 0.,
             slider_rects: Vec::new(),
             line_map: build_line_maps(),
             copied: None,
@@ -971,7 +1069,11 @@ impl Clover {
         match self.contour {
             0 => ch,
             1 => '·',
-            2 => self.line_map.get(i).and_then(|m| m.get(&(r as u16, k as u16)).copied()).unwrap_or(ch),
+            2 => self
+                .line_map
+                .get(i)
+                .and_then(|m| m.get(&(r as u16, k as u16)).copied())
+                .unwrap_or(ch),
             3 => '█',
             4 => '+',
             5 => '*',
@@ -985,33 +1087,106 @@ impl Clover {
             return;
         }
         match ed.kind {
-            EditKind::AccAdd => {
-                let name = v.split('@').next().unwrap_or(&v).to_string();
-                let s = &mut self.sites[ed.i];
-                s.accs.push(Acc { name, email: v, plan: "—", until: "—", checked: false });
-                s.acc = s.accs.len() - 1;
-            }
             EditKind::AccRename => {
-                let s = &mut self.sites[ed.i];
-                if let Some(a) = s.accs.get_mut(s.acc) {
-                    a.name = v;
+                if let Some(a) = self.sites[ed.i].accs.get(self.sites[ed.i].acc) {
+                    self.send(
+                        ed.i,
+                        Command::Rename(provider_name(ed.i).into(), a.name.clone(), v),
+                    );
                 }
             }
             EditKind::Server => {
-                self.servers.push(v);
-                self.server = self.servers.len() - 1;
-                self.net_sys = false;
+                let address = if v.contains("://") {
+                    v
+                } else {
+                    format!("http://{v}")
+                };
+                if let Some(server) = clover::api::desktop::public_proxy(&address) {
+                    let k = self
+                        .servers
+                        .iter()
+                        .position(|v| v == &server)
+                        .unwrap_or_else(|| {
+                            self.servers.push(server);
+                            self.servers.len() - 1
+                        });
+                    self.sites[ed.i].vpn_srv = k;
+                    self.sites[ed.i].net_sys = false;
+                    self.sites[ed.i].notice = Some("выбран сервер");
+                } else {
+                    self.sites[ed.i].notice = Some("проверь адрес");
+                }
             }
             EditKind::Api => self.api = v,
             EditKind::ApiKey => self.api_key = v,
         }
     }
 
-    fn rand(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        ((self.rng >> 40) as f32 / 16_777_216.0) - 0.5
+    fn send(&mut self, i: usize, cmd: Command) {
+        if !clover::api::desktop::submit(cmd) {
+            self.sites[i].notice = Some("сервер недоступен");
+        } else {
+            self.sites[i].notice = None;
+            self.sys_t = -10.;
+        }
+    }
+
+    fn refresh(&mut self, v: &serde_json::Value) {
+        for (i, s) in self.sites.iter_mut().enumerate() {
+            let key = provider_name(i);
+            let leaf = &v["leaves"][key];
+            s.on = leaf["enabled"] == true;
+            s.kill = leaf["kill"] == true;
+            s.ready = leaf["ready"] == true;
+            s.cooldown = leaf["retry_after"].as_u64().and_then(cooldown_label);
+            s.route = v["routes"][key].as_str().map(str::to_owned);
+            s.vpn_on = s.route.is_some();
+            if let Some(route) = &s.route {
+                s.net_sys = false;
+                if route != "mixed" && route != "configured" {
+                    s.vpn_srv = self
+                        .servers
+                        .iter()
+                        .position(|v| v == route)
+                        .unwrap_or_else(|| {
+                            self.servers.push(route.clone());
+                            self.servers.len() - 1
+                        });
+                }
+            }
+            if v["action_ok"] == false {
+                s.notice = Some("не сохранено");
+            }
+            let stats = &v["stats"][key];
+            s.ms = stats["latency_ms"].as_f64().unwrap_or_default() as f32;
+            s.rps = stats["rps"].as_f64().unwrap_or_default();
+            s.share = stats["share"].as_u64().unwrap_or_default().min(100) as u32;
+            s.tok = stats["tok_s"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "—".into());
+            if let Ok(hist) = serde_json::from_value(stats["hist"].clone()) {
+                s.hist = hist;
+            }
+            // Do not change the selected identity underneath a pending confirmation.
+            if self.del_confirm.is_some_and(|(idx, _)| idx == i)
+                || self.edit.as_ref().is_some_and(|e| e.i == i)
+            {
+                continue;
+            }
+            let old = s.accs.get(s.acc).map(|a| a.name.clone());
+            s.accs = v["accounts"][key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(account_row)
+                .collect();
+            s.acc = old
+                .and_then(|id| s.accs.iter().position(|a| a.name == id))
+                .or_else(|| s.accs.iter().position(|a| a.checked))
+                .unwrap_or_default();
+        }
     }
 
     fn hide(&self) {
@@ -1035,7 +1210,7 @@ impl Clover {
     /// Масштаб окна с сохранением центра на экране (SetWindowPos — работает и для
     /// окна без рамки, которому winit не даёт менять размер через ViewportCommand).
     fn set_scale(&mut self, ctx: &egui::Context, new: f32) {
-        let new = new.clamp(0.55, 2.6);
+        let new = new.clamp(SCALE_MIN, SCALE_MAX);
         let now = stage_size(&petal_deltas(self.gap)) * new;
         self.scale = new;
         let Some(h) = self.hwnd else { return };
@@ -1054,7 +1229,12 @@ impl Clover {
         let y = (cyp - hgt as f32 * 0.5).round() as i32;
         unsafe {
             let _ = SetWindowPos(
-                h, None, x, y, w, hgt,
+                h,
+                None,
+                x,
+                y,
+                w,
+                hgt,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
             );
         }
@@ -1111,9 +1291,21 @@ impl Clover {
                 contour: Some(self.contour),
                 api: Some(self.api.clone()),
             };
-            let changed = self.last.x.map(|x| (x - r.left()).abs() > 1.5).unwrap_or(true)
-                || self.last.y.map(|y| (y - r.top()).abs() > 1.5).unwrap_or(true)
-                || self.last.scale.map(|s| (s - self.scale).abs() > 0.001).unwrap_or(true)
+            let changed = self
+                .last
+                .x
+                .map(|x| (x - r.left()).abs() > 1.5)
+                .unwrap_or(true)
+                || self
+                    .last
+                    .y
+                    .map(|y| (y - r.top()).abs() > 1.5)
+                    .unwrap_or(true)
+                || self
+                    .last
+                    .scale
+                    .map(|s| (s - self.scale).abs() > 0.001)
+                    .unwrap_or(true)
                 || self.last.alpha != p.alpha
                 || self.last.gap != p.gap
                 || self.last.anim != p.anim
@@ -1133,6 +1325,10 @@ struct NetView<'a> {
     sys_name: Option<&'a str>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Borrow the existing paint and hit-test buffers; avoid allocation or mutable application state in rendering"
+)]
 fn draw_card(
     p: &egui::Painter,
     xf: &Xf,
@@ -1166,7 +1362,11 @@ fn draw_card(
     let f_lbl = mon(fs);
     let f_bar = mon(xf.s(11.5));
     let on = s.on;
-    let vpn_on = if s.net_sys { net.sys_name.is_some() } else { s.vpn_on };
+    let vpn_on = if s.net_sys {
+        net.sys_name.is_some()
+    } else {
+        s.vpn_on
+    };
     let a_text = if on { 1.0 } else { 0.38 };
     let acc = c(meta.color, if on { 1.0 } else { 0.35 });
     let ink = c([0xe6, 0xec, 0xf6], a_text);
@@ -1176,12 +1376,21 @@ fn draw_card(
 
     // подложка строки — только по ширине её содержимого
     let strip = |r: usize, x0: f32, x1: f32| {
-        let rect = Rect::from_min_max(Pos2::new(x0 - 2.0, y(r) - 0.5), Pos2::new(x1 + 2.0, y(r) + lh - 2.0));
+        let rect = Rect::from_min_max(
+            Pos2::new(x0 - 2.0, y(r) - 0.5),
+            Pos2::new(x1 + 2.0, y(r) + lh - 2.0),
+        );
         p.rect_filled(rect, 3.0, bg(0.86));
     };
 
     // кнопка [ слово ]: скобки приглушённые, слово цветом; align: 0 — лево, 1 — центр, 2 — право
-    let btn = |hits: &mut Vec<(Rect, Act)>, x: f32, row: usize, label: &str, col: Color32, align: i8, act: Act| {
+    let btn = |hits: &mut Vec<(Rect, Act)>,
+               x: f32,
+               row: usize,
+               label: &str,
+               col: Color32,
+               align: i8,
+               act: Act| {
         let txt = format!("[ {} ]", label);
         let wt = tw(p, &txt, &f_lbl);
         let x0 = match align {
@@ -1190,44 +1399,109 @@ fn draw_card(
             _ => x - wt,
         };
         let yy = y(row) + xf.s(1.0);
-        p.text(Pos2::new(x0, yy), Align2::LEFT_TOP, &txt, f_lbl.clone(), FAINT);
+        p.text(
+            Pos2::new(x0, yy),
+            Align2::LEFT_TOP,
+            &txt,
+            f_lbl.clone(),
+            FAINT,
+        );
         let wl = tw(p, label, &f_lbl);
-        p.text(Pos2::new(x0 + (wt - wl) * 0.5, yy), Align2::LEFT_TOP, label, f_lbl.clone(), col);
-        hits.push((Rect::from_min_size(Pos2::new(x0 - 2.0, y(row)), Vec2::new(wt + 4.0, lh)), act));
+        p.text(
+            Pos2::new(x0 + (wt - wl) * 0.5, yy),
+            Align2::LEFT_TOP,
+            label,
+            f_lbl.clone(),
+            col,
+        );
+        hits.push((
+            Rect::from_min_size(Pos2::new(x0 - 2.0, y(row)), Vec2::new(wt + 4.0, lh)),
+            act,
+        ));
     };
 
     // строка «метка слева — точечный лидер — значение справа»
     let line = |r: usize, label: &str, val: &str, col: Color32| {
         strip(r, left, right);
-        p.text(Pos2::new(left, y(r) + xf.s(1.0)), Align2::LEFT_TOP, label, f_lbl.clone(), dim);
-        p.text(Pos2::new(right, y(r) + xf.s(2.5)), Align2::RIGHT_TOP, val, f_sm.clone(), col);
+        p.text(
+            Pos2::new(left, y(r) + xf.s(1.0)),
+            Align2::LEFT_TOP,
+            label,
+            f_lbl.clone(),
+            dim,
+        );
+        p.text(
+            Pos2::new(right, y(r) + xf.s(2.5)),
+            Align2::RIGHT_TOP,
+            val,
+            f_sm.clone(),
+            col,
+        );
         let lx0 = left + tw(p, label, &f_lbl) + xf.s(6.0);
         let lx1 = right - tw(p, val, &f_sm) - xf.s(6.0);
         let dw = tw(p, "·", &f_lbl).max(1.0);
         let n = ((lx1 - lx0) / dw) as usize;
         if lx1 > lx0 && n > 0 {
-            p.text(Pos2::new(lx0, y(r) + xf.s(1.0)), Align2::LEFT_TOP, "·".repeat(n), f_lbl.clone(), faint);
+            p.text(
+                Pos2::new(lx0, y(r) + xf.s(1.0)),
+                Align2::LEFT_TOP,
+                "·".repeat(n),
+                f_lbl.clone(),
+                faint,
+            );
         }
     };
 
     // r0: имя слева, справа — статус или название раздела
     let nm = spaced(meta.name);
     strip(0, left, right);
-    p.text(Pos2::new(left, y(0) - xf.s(0.5)), Align2::LEFT_TOP, &nm, f_name, acc);
+    p.text(
+        Pos2::new(left, y(0) - xf.s(0.5)),
+        Align2::LEFT_TOP,
+        &nm,
+        f_name,
+        acc,
+    );
     let (hdr, hcol) = match s.view {
-        View::Main => (if on { "● в сети" } else { "○ выкл" }, if on { GREEN } else { DIM }),
+        View::Main if !on => ("○ выкл", DIM),
+        View::Main if s.ready => ("● доступен", GREEN),
+        View::Main => s
+            .cooldown
+            .as_deref()
+            .map_or(("○ нет доступа", DIM), |label| (label, AMBER)),
         View::Acc => ("аккаунты", dim2),
         View::Net => ("впн · прокси", dim2),
     };
-    p.text(Pos2::new(right, y(0) + xf.s(1.5)), Align2::RIGHT_TOP, hdr, f_hdr.clone(), hcol);
+    let (hdr, hcol) = s.notice.map(|n| (n, AMBER)).unwrap_or((hdr, hcol));
+    p.text(
+        Pos2::new(right, y(0) + xf.s(1.5)),
+        Align2::RIGHT_TOP,
+        hdr,
+        f_hdr.clone(),
+        hcol,
+    );
 
     // r1: на главном виде — строка «акк … · впн …», в остальных разделах пунктир
     if s.view == View::Main {
-        let an: String = s.accs.get(s.acc).map(|a| a.name.chars().take(10).collect()).unwrap_or_default();
+        let an: String = s
+            .accs
+            .get(s.acc)
+            .map(|a| a.name.chars().take(10).collect())
+            .unwrap_or_default();
         let vpn_t = if s.net_sys {
-            net.sys_name.map(|x| x.chars().take(11).collect::<String>()).unwrap_or_else(|| "—".to_string())
+            net.sys_name
+                .map(|x| x.chars().take(11).collect::<String>())
+                .unwrap_or_else(|| "—".to_string())
         } else if s.vpn_on {
-            net.servers.get(s.vpn_srv).map(|x| x.split(':').next().unwrap_or(x).chars().take(11).collect()).unwrap_or_default()
+            s.route
+                .as_deref()
+                .unwrap_or("—")
+                .split("://")
+                .last()
+                .unwrap_or("—")
+                .chars()
+                .take(11)
+                .collect()
         } else {
             "выкл".to_string()
         };
@@ -1236,11 +1510,29 @@ fn draw_card(
         let w1 = tw(p, &t1, &f_hdr);
         let w2 = tw(p, &t2, &f_hdr);
         let x0 = mid - (w1 + w2) * 0.5;
-        p.text(Pos2::new(x0, y(1)), Align2::LEFT_TOP, &t1, f_hdr.clone(), dim2);
-        p.text(Pos2::new(x0 + w1, y(1)), Align2::LEFT_TOP, &t2, f_hdr.clone(), if vpn_on { ink } else { dim });
+        p.text(
+            Pos2::new(x0, y(1)),
+            Align2::LEFT_TOP,
+            &t1,
+            f_hdr.clone(),
+            dim2,
+        );
+        p.text(
+            Pos2::new(x0 + w1, y(1)),
+            Align2::LEFT_TOP,
+            &t2,
+            f_hdr.clone(),
+            if vpn_on { ink } else { dim },
+        );
     } else {
         let dots = "· ".repeat(CARD_CH as usize / 2);
-        p.text(Pos2::new(mid, y(1)), Align2::CENTER_TOP, dots.trim_end(), f_hdr.clone(), faint);
+        p.text(
+            Pos2::new(mid, y(1)),
+            Align2::CENTER_TOP,
+            dots.trim_end(),
+            f_hdr.clone(),
+            faint,
+        );
     }
 
     match s.view {
@@ -1248,51 +1540,136 @@ fn draw_card(
             // строки метрик: метка слева, точечный лидер, крупное значение + единица справа
             let metric = |r: usize, label: &str, val: &str, unit: &str, col: Color32| {
                 strip(r, left, right);
-                p.text(Pos2::new(left, y(r) + xf.s(1.0)), Align2::LEFT_TOP, label, f_lbl.clone(), dim);
+                p.text(
+                    Pos2::new(left, y(r) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    label,
+                    f_lbl.clone(),
+                    dim,
+                );
                 let wv = tw(p, val, &f_big);
                 let wu = tw(p, unit, &f_sm);
                 let vx = right - wu;
-                p.text(Pos2::new(vx, y(r) - xf.s(1.5)), Align2::RIGHT_TOP, val, f_big.clone(), col);
+                p.text(
+                    Pos2::new(vx, y(r) - xf.s(1.5)),
+                    Align2::RIGHT_TOP,
+                    val,
+                    f_big.clone(),
+                    col,
+                );
                 if !unit.is_empty() {
-                    p.text(Pos2::new(right, y(r) + xf.s(4.5)), Align2::RIGHT_TOP, unit, f_sm.clone(), dim2);
+                    p.text(
+                        Pos2::new(right, y(r) + xf.s(4.5)),
+                        Align2::RIGHT_TOP,
+                        unit,
+                        f_sm.clone(),
+                        dim2,
+                    );
                 }
                 let lx0 = left + tw(p, label, &f_lbl) + xf.s(6.0);
                 let lx1 = vx - wv - xf.s(6.0);
                 let dw = tw(p, "·", &f_lbl).max(1.0);
                 let n = ((lx1 - lx0) / dw) as usize;
                 if lx1 > lx0 && n > 0 {
-                    p.text(Pos2::new(lx0, y(r) + xf.s(1.0)), Align2::LEFT_TOP, "·".repeat(n), f_lbl.clone(), faint);
+                    p.text(
+                        Pos2::new(lx0, y(r) + xf.s(1.0)),
+                        Align2::LEFT_TOP,
+                        "·".repeat(n),
+                        f_lbl.clone(),
+                        faint,
+                    );
                 }
             };
 
-            let lat_col = if !on { dim2 } else if s.ms < 420.0 { GREEN } else if s.ms < 480.0 { AMBER } else { RED };
-            metric(2, "отклик", &format!("{}", s.ms.round() as i32), "мс", lat_col);
-            metric(3, "выдача", s.tok, "т/с", ink);
+            let lat_col = if !on {
+                dim2
+            } else if s.ms < 420.0 {
+                GREEN
+            } else if s.ms < 480.0 {
+                AMBER
+            } else {
+                RED
+            };
+            let latency = if s.ms > 0.0 {
+                format!("{:.0}", s.ms)
+            } else {
+                "—".to_owned()
+            };
+            metric(2, "отклик", &latency, "мс", lat_col);
+            metric(3, "выдача", &s.tok, "т/с", ink);
             metric(4, "запросы", &format!("{}", s.rps), "/с", ink);
 
             // r5: доля — метка, лидер, крупный процент, сегментная шкала у правого края
             strip(5, left, right);
-            p.text(Pos2::new(left, y(5) + xf.s(1.0)), Align2::LEFT_TOP, "доля", f_lbl.clone(), dim);
-            let n = ((s.share as f32 / 20.0).round() as usize).clamp(1, 5);
+            p.text(
+                Pos2::new(left, y(5) + xf.s(1.0)),
+                Align2::LEFT_TOP,
+                "доля",
+                f_lbl.clone(),
+                dim,
+            );
+            let n = ((s.share as f32 / 20.0).round() as usize).min(5);
             let adv_bar = tw(p, "M", &f_bar).max(1.0);
             let bar_w = adv_bar * 7.0;
             let bx = right - bar_w;
             let bar_y = y(5) + xf.s(2.0);
-            p.text(Pos2::new(bx, bar_y), Align2::LEFT_TOP, "[", f_bar.clone(), FAINT);
-            p.text(Pos2::new(bx + adv_bar, bar_y), Align2::LEFT_TOP, "●".repeat(n), f_bar.clone(), acc);
-            p.text(Pos2::new(bx + adv_bar * (1.0 + n as f32), bar_y), Align2::LEFT_TOP, "·".repeat(5 - n), f_bar.clone(), faint);
-            p.text(Pos2::new(bx + adv_bar * 6.0, bar_y), Align2::LEFT_TOP, "]", f_bar, FAINT);
-            hits.push((Rect::from_min_size(Pos2::new(bx - xf.s(4.0), y(5)), Vec2::new(bar_w + xf.s(8.0), lh)), Act::Share(i)));
+            p.text(
+                Pos2::new(bx, bar_y),
+                Align2::LEFT_TOP,
+                "[",
+                f_bar.clone(),
+                FAINT,
+            );
+            p.text(
+                Pos2::new(bx + adv_bar, bar_y),
+                Align2::LEFT_TOP,
+                "●".repeat(n),
+                f_bar.clone(),
+                acc,
+            );
+            p.text(
+                Pos2::new(bx + adv_bar * (1.0 + n as f32), bar_y),
+                Align2::LEFT_TOP,
+                "·".repeat(5 - n),
+                f_bar.clone(),
+                faint,
+            );
+            p.text(
+                Pos2::new(bx + adv_bar * 6.0, bar_y),
+                Align2::LEFT_TOP,
+                "]",
+                f_bar,
+                FAINT,
+            );
+            hits.push((
+                Rect::from_min_size(
+                    Pos2::new(bx - xf.s(4.0), y(5)),
+                    Vec2::new(bar_w + xf.s(8.0), lh),
+                ),
+                Act::Share(i),
+            ));
             let pct = format!("{}%", s.share);
             let wpct = tw(p, &pct, &f_big);
             let px = bx - xf.s(6.0);
-            p.text(Pos2::new(px, y(5) - xf.s(1.5)), Align2::RIGHT_TOP, &pct, f_big.clone(), ink);
+            p.text(
+                Pos2::new(px, y(5) - xf.s(1.5)),
+                Align2::RIGHT_TOP,
+                &pct,
+                f_big.clone(),
+                ink,
+            );
             let lx0 = left + tw(p, "доля", &f_lbl) + xf.s(6.0);
             let lx1 = px - wpct - xf.s(6.0);
             let dw = tw(p, "·", &f_lbl).max(1.0);
             let nn = ((lx1 - lx0) / dw) as usize;
             if lx1 > lx0 && nn > 0 {
-                p.text(Pos2::new(lx0, y(5) + xf.s(1.0)), Align2::LEFT_TOP, "·".repeat(nn), f_lbl.clone(), faint);
+                p.text(
+                    Pos2::new(lx0, y(5) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    "·".repeat(nn),
+                    f_lbl.clone(),
+                    faint,
+                );
             }
 
             // r6: пульс — точка-график по центру
@@ -1302,18 +1679,53 @@ fn draw_card(
             strip(6, hx0, hx0 + hist_w);
             for (k, v) in s.hist.iter().enumerate() {
                 let idx = ((*v).saturating_sub(2)).min(3) as usize;
-                p.text(Pos2::new(hx0 + k as f32 * step, y(6) + xf.s(1.0)), Align2::LEFT_TOP, DOTS[idx], mon(xf.s(12.0)),
-                    c(meta.color, [0.3, 0.5, 0.75, 1.0][idx] * a_text));
+                p.text(
+                    Pos2::new(hx0 + k as f32 * step, y(6) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    DOTS[idx],
+                    mon(xf.s(12.0)),
+                    c(meta.color, [0.3, 0.5, 0.75, 1.0][idx] * a_text),
+                );
             }
 
             // r7: [ вкл/выкл ] слева, [ пинг ] справа
             let busy = s.busy_until.is_some();
-            btn(hits, left, 7, if on { "вкл" } else { "выкл" }, if on { GREEN } else { DIM2 }, 0, Act::Toggle(i));
-            btn(hits, right, 7, if busy { "···" } else { "пинг" }, if busy { AMBER } else if on { DIM2 } else { DIM }, 2, Act::Ping(i));
+            btn(
+                hits,
+                left,
+                7,
+                if on { "вкл" } else { "выкл" },
+                if on { GREEN } else { DIM2 },
+                0,
+                Act::Toggle(i),
+            );
+            btn(
+                hits,
+                right,
+                7,
+                if busy { "···" } else { "пинг" },
+                if busy {
+                    AMBER
+                } else if on {
+                    DIM2
+                } else {
+                    DIM
+                },
+                2,
+                Act::Ping(i),
+            );
 
             // r8: [ аккаунт ] слева, [ впн ] справа
             btn(hits, left, 8, "аккаунт", DIM2, 0, Act::View(i, View::Acc));
-            btn(hits, right, 8, "впн", if vpn_on { GREEN } else { DIM2 }, 2, Act::View(i, View::Net));
+            btn(
+                hits,
+                right,
+                8,
+                "впн",
+                if vpn_on { GREEN } else { DIM2 },
+                2,
+                Act::View(i, View::Net),
+            );
         }
         View::Acc => {
             let start = if s.acc >= 3 { s.acc - 2 } else { 0 };
@@ -1326,77 +1738,174 @@ fn draw_card(
                 strip(row, left, right);
                 let sel = idx == s.acc;
                 let (rk, rc) = if sel { ("●", acc) } else { ("○", dim2) };
-                p.text(Pos2::new(left, y(row) + xf.s(1.0)), Align2::LEFT_TOP, rk, f_lbl.clone(), rc);
+                p.text(
+                    Pos2::new(left, y(row) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    rk,
+                    f_lbl.clone(),
+                    rc,
+                );
                 let nm: String = s.accs[idx].name.chars().take(16).collect();
-                p.text(Pos2::new(left + cell, y(row) + xf.s(1.0)), Align2::LEFT_TOP, nm, f_lbl.clone(), if sel { ink } else { dim2 });
-                p.text(Pos2::new(right, y(row) + xf.s(2.5)), Align2::RIGHT_TOP, s.accs[idx].plan, f_sm.clone(), if sel { dim2 } else { faint });
-                hits.push((Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)), Act::AccSel(i, idx)));
+                p.text(
+                    Pos2::new(left + cell, y(row) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    nm,
+                    f_lbl.clone(),
+                    if sel { ink } else { dim2 },
+                );
+                p.text(
+                    Pos2::new(right, y(row) + xf.s(2.5)),
+                    Align2::RIGHT_TOP,
+                    s.accs[idx].plan,
+                    f_sm.clone(),
+                    if sel { dim2 } else { faint },
+                );
+                hits.push((
+                    Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)),
+                    Act::AccSel(i, idx),
+                ));
             }
             if let Some(a) = s.accs.get(s.acc) {
                 let email: String = a.email.chars().take(20).collect();
-                line(5, "почта", &email, ink);
-                let sub = if !a.checked {
-                    "не проверен".to_string()
-                } else if a.until == "—" {
-                    format!("{} ок", a.plan)
-                } else {
-                    format!("{} · {} ок", a.plan, a.until)
-                };
-                line(6, "подписка", &sub, if a.checked { ink } else { dim2 });
+                line(5, "статус", &email, if a.checked { ink } else { dim2 });
+                line(6, "тариф", a.plan, dim2);
             }
-            let editing = edit.filter(|e| e.i == i && matches!(e.kind, EditKind::AccAdd | EditKind::AccRename));
+            let editing = edit.filter(|e| e.i == i && matches!(e.kind, EditKind::AccRename));
             if let Some(e) = editing {
                 strip(7, left, right);
                 let txt = match e.kind {
                     EditKind::AccRename => format!("имя: {}_", e.buf),
                     _ => format!("почта: {}_", e.buf),
                 };
-                p.text(Pos2::new(left, y(7) + xf.s(1.0)), Align2::LEFT_TOP, txt, f_lbl.clone(), ink);
+                p.text(
+                    Pos2::new(left, y(7) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    txt,
+                    f_lbl.clone(),
+                    ink,
+                );
                 btn(hits, left, 8, "ок", GREEN, 0, Act::EditOk);
                 btn(hits, right, 8, "отмена", DIM2, 2, Act::EditCancel);
             } else if let Some(k) = confirm {
                 strip(7, left, right);
-                let nm: String = s.accs.get(k).map(|a| a.name.chars().take(10).collect()).unwrap_or_default();
-                p.text(Pos2::new(left, y(7) + xf.s(1.0)), Align2::LEFT_TOP, format!("удалить {}?", nm), f_lbl.clone(), ink);
+                let nm: String = s
+                    .accs
+                    .get(k)
+                    .map(|a| a.name.chars().take(10).collect())
+                    .unwrap_or_default();
+                p.text(
+                    Pos2::new(left, y(7) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    format!("удалить {}?", nm),
+                    f_lbl.clone(),
+                    ink,
+                );
                 btn(hits, left, 8, "да", RED, 0, Act::DelYes);
                 btn(hits, right, 8, "нет", DIM2, 2, Act::DelNo);
             } else {
-                if s.login {
-                    btn(hits, left, 7, "забрать аккаунт", GREEN, 0, Act::AccGrab(i));
-                } else {
-                    btn(hits, left, 7, "+ акк", DIM2, 0, Act::AccGrab(i));
+                btn(hits, left, 7, "+ вход", DIM2, 0, Act::AccGrab(i));
+                if i != 0 && !s.accs.is_empty() {
+                    btn(
+                        hits,
+                        mid,
+                        7,
+                        "имя",
+                        DIM2,
+                        1,
+                        Act::EditStart(i, EditKind::AccRename),
+                    );
                 }
-                btn(hits, mid, 7, "имя", DIM2, 1, Act::EditStart(i, EditKind::AccRename));
                 btn(hits, right, 7, "×", RED, 2, Act::AccDel(i));
-                btn(hits, left, 8, "проверить", DIM2, 0, Act::AccCheck(i));
+                btn(hits, left, 8, "обновить", DIM2, 0, Act::AccCheck(i));
                 btn(hits, right, 8, "назад", DIM2, 2, Act::View(i, View::Main));
             }
         }
         View::Net => {
             // r2: режим — системный впн (только определяется) или свой сервер
             strip(2, left, right);
-            p.text(Pos2::new(left, y(2) + xf.s(1.0)), Align2::LEFT_TOP, "режим", f_lbl.clone(), dim);
-            btn(hits, right, 2, if s.net_sys { "системный" } else { "сервер" }, ink, 2, Act::NetMode(i));
+            p.text(
+                Pos2::new(left, y(2) + xf.s(1.0)),
+                Align2::LEFT_TOP,
+                "режим",
+                f_lbl.clone(),
+                dim,
+            );
+            btn(
+                hits,
+                right,
+                2,
+                if s.net_sys {
+                    "системный"
+                } else {
+                    "сервер"
+                },
+                ink,
+                2,
+                Act::NetMode(i),
+            );
 
             // r3: системный — состояние определяется само; свой сервер — подключение вкл/выкл
             if s.net_sys {
-                line(3, "системный vpn", net.sys_name.unwrap_or("не найден"), if net.sys_name.is_some() { ink } else { dim2 });
+                line(
+                    3,
+                    "системный vpn",
+                    net.sys_name.unwrap_or("не найден"),
+                    if net.sys_name.is_some() { ink } else { dim2 },
+                );
             } else {
                 strip(3, left, right);
-                p.text(Pos2::new(left, y(3) + xf.s(1.0)), Align2::LEFT_TOP, "подключение", f_lbl.clone(), dim);
-                btn(hits, right, 3, if s.vpn_on { "вкл" } else { "выкл" }, if s.vpn_on { GREEN } else { DIM2 }, 2, Act::NetToggle(i));
+                p.text(
+                    Pos2::new(left, y(3) + xf.s(1.0)),
+                    Align2::LEFT_TOP,
+                    "подключение",
+                    f_lbl.clone(),
+                    dim,
+                );
+                btn(
+                    hits,
+                    right,
+                    3,
+                    if s.vpn_on { "вкл" } else { "выкл" },
+                    if s.vpn_on { GREEN } else { DIM2 },
+                    2,
+                    Act::NetToggle(i),
+                );
             }
 
             // r4: kill-switch
             strip(4, left, right);
-            p.text(Pos2::new(left, y(4) + xf.s(1.0)), Align2::LEFT_TOP, "kill-switch", f_lbl.clone(), dim);
-            btn(hits, right, 4, if s.kill { "вкл" } else { "выкл" }, if s.kill { GREEN } else { DIM2 }, 2, Act::KillSwitch(i));
+            p.text(
+                Pos2::new(left, y(4) + xf.s(1.0)),
+                Align2::LEFT_TOP,
+                "kill-switch",
+                f_lbl.clone(),
+                dim,
+            );
+            btn(
+                hits,
+                right,
+                4,
+                if s.kill { "вкл" } else { "выкл" },
+                if s.kill { GREEN } else { DIM2 },
+                2,
+                Act::KillSwitch(i),
+            );
 
             if s.net_sys {
-                p.text(Pos2::new(mid, y(6)), Align2::CENTER_TOP, "определяется автоматически", f_sm.clone(), faint);
+                p.text(
+                    Pos2::new(mid, y(6)),
+                    Align2::CENTER_TOP,
+                    "определяется автоматически",
+                    f_sm.clone(),
+                    faint,
+                );
                 btn(hits, right, 8, "назад", DIM2, 2, Act::View(i, View::Main));
             } else {
-                let cur: String = net.servers.get(s.vpn_srv).map(|x| x.chars().take(18).collect()).unwrap_or_default();
+                let cur: String = net
+                    .servers
+                    .get(s.vpn_srv)
+                    .map(|x| x.chars().take(18).collect())
+                    .unwrap_or_default();
                 line(5, "сервер", &cur, if s.vpn_on { ink } else { dim2 });
                 let editing = edit.filter(|e| e.i == i && e.kind == EditKind::Server);
                 let nrows = if editing.is_some() { 1 } else { 2 };
@@ -1410,19 +1919,48 @@ fn draw_card(
                     strip(row, left, right);
                     let sel = idx == s.vpn_srv;
                     let (rk, rc) = if sel { ("●", acc) } else { ("○", dim2) };
-                    p.text(Pos2::new(left, y(row) + xf.s(1.0)), Align2::LEFT_TOP, rk, f_lbl.clone(), rc);
+                    p.text(
+                        Pos2::new(left, y(row) + xf.s(1.0)),
+                        Align2::LEFT_TOP,
+                        rk,
+                        f_lbl.clone(),
+                        rc,
+                    );
                     let nm: String = net.servers[idx].chars().take(20).collect();
-                    p.text(Pos2::new(left + cell, y(row) + xf.s(1.0)), Align2::LEFT_TOP, nm, f_lbl.clone(), if sel { ink } else { dim2 });
-                    hits.push((Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)), Act::ServerSel(i, idx)));
+                    p.text(
+                        Pos2::new(left + cell, y(row) + xf.s(1.0)),
+                        Align2::LEFT_TOP,
+                        nm,
+                        f_lbl.clone(),
+                        if sel { ink } else { dim2 },
+                    );
+                    hits.push((
+                        Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)),
+                        Act::ServerSel(i, idx),
+                    ));
                 }
                 if let Some(e) = editing {
                     strip(7, left, right);
                     let txt = format!("адрес: {}_", e.buf);
-                    p.text(Pos2::new(left, y(7) + xf.s(1.0)), Align2::LEFT_TOP, txt, f_lbl.clone(), ink);
+                    p.text(
+                        Pos2::new(left, y(7) + xf.s(1.0)),
+                        Align2::LEFT_TOP,
+                        txt,
+                        f_lbl.clone(),
+                        ink,
+                    );
                     btn(hits, left, 8, "ок", GREEN, 0, Act::EditOk);
                     btn(hits, right, 8, "отмена", DIM2, 2, Act::EditCancel);
                 } else {
-                    btn(hits, left, 8, "+ сервер", DIM2, 0, Act::EditStart(i, EditKind::Server));
+                    btn(
+                        hits,
+                        left,
+                        8,
+                        "+ сервер",
+                        DIM2,
+                        0,
+                        Act::EditStart(i, EditKind::Server),
+                    );
                     btn(hits, right, 8, "назад", DIM2, 2, Act::View(i, View::Main));
                 }
             }
@@ -1458,21 +1996,15 @@ impl eframe::App for Clover {
         let t = ctx.input(|i| i.time);
         let dt = (t - self.prev_t).clamp(0.0, 0.1) as f32;
         self.prev_t = t;
-        // ждём вход в браузере: раз в ~1.2 с пробуем сами забрать аккаунт
-        if let Some((i, at)) = self.login_wait {
-            if t - at > 1.2 {
-                self.login_wait = Some((i, t));
-                let port = read_clover_toml().map(|(p, _)| p).unwrap_or(8484);
-                if grab_account_from_browser(i, port).is_ok() {
-                    self.login_wait = None;
-                    self.sites[i].login = false;
-                    self.sites[i].accs.push(Acc { name: "новый".into(), email: "…".into(), plan: "—", until: "—", checked: false });
-                }
-            }
+        if let Some(state) = clover::api::desktop::take() {
+            self.refresh(&state);
         }
-        if t - self.sys_t > 1.5 {
+        if t - self.sys_t > 2.0 {
             self.sys_t = t;
             self.sys_vpn = sys_vpn();
+            if clover::api::desktop::submit(Command::Refresh) {
+                self.pending_until = t + 0.3;
+            }
         }
         ALPHA_F.store(self.alpha.to_bits(), Ordering::Relaxed);
         let mut zooming = (self.scale_target - self.scale).abs() > 0.0008;
@@ -1484,8 +2016,10 @@ impl eframe::App for Clover {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else if animating {
             ctx.request_repaint_after(std::time::Duration::from_millis(50)); // 20 fps, мягкая волна
-        } else if self.login_wait.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(700)); // ждём вход в браузере
+        } else if t < self.pending_until {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(2050));
         }
 
         // первый кадр: окно влезает в экран и встаёт по центру
@@ -1524,14 +2058,25 @@ impl eframe::App for Clover {
                 for e in &i.events {
                     match e {
                         egui::Event::Text(s) => {
-                            let lim = if matches!(ed.kind, EditKind::Api | EditKind::ApiKey) { 64 } else { 18 };
+                            let lim = if matches!(
+                                ed.kind,
+                                EditKind::Api | EditKind::ApiKey | EditKind::Server
+                            ) {
+                                128
+                            } else {
+                                18
+                            };
                             for ch in s.chars() {
                                 if !ch.is_control() && ed.buf.chars().count() < lim {
                                     ed.buf.push(ch);
                                 }
                             }
                         }
-                        egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => {
+                        egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            pressed: true,
+                            ..
+                        } => {
                             ed.buf.pop();
                         }
                         _ => {}
@@ -1559,25 +2104,32 @@ impl eframe::App for Clover {
             if let Some(at) = self.sites[i].busy_until
                 && t >= at
             {
-                let j = self.rand() * 70.0;
                 let s = &mut self.sites[i];
-                s.ms = (s.ms + j).clamp(180.0, 900.0);
-                let last = (2.0 + s.ms / 100.0).min(9.0) as u8;
-                s.hist = [s.hist[1], s.hist[2], s.hist[3], s.hist[4], s.hist[5], s.hist[6], s.hist[7], s.hist[8], last];
                 s.busy_until = None;
             }
         }
 
         let pd = petal_deltas(self.gap);
         let (bx, by, _, _) = stage_bbox(&pd);
-        let xf = Xf { bx, by, k: self.scale, d: pd };
+        let xf = Xf {
+            bx,
+            by,
+            k: self.scale,
+            d: pd,
+        };
 
         let cell = data::STAGE / data::COLS as f32;
         let lh = data::STAGE / data::ROWS as f32;
         let p = ui.painter().clone();
-        let adv10 = p.layout_no_wrap("M".to_owned(), mon(10.0), Color32::WHITE).size().x;
+        let adv10 = p
+            .layout_no_wrap("M".to_owned(), mon(10.0), Color32::WHITE)
+            .size()
+            .x;
         let cont_sz = xf.s(10.0 * cell * 1.16 / adv10.max(0.001));
-        let cw = p.layout_no_wrap("M".to_owned(), mon(CARD_FONT), Color32::WHITE).size().x;
+        let cw = p
+            .layout_no_wrap("M".to_owned(), mon(CARD_FONT), Color32::WHITE)
+            .size()
+            .x;
         let cont_font = mon(cont_sz);
         let mut heat = vec![0f32; data::COLS * data::ROWS];
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -1601,16 +2153,19 @@ impl eframe::App for Clover {
                             let d = d.min(n - d);
                             if d < w {
                                 let u = 1.0 - d / w;
-                                heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
+                                heat[row as usize * data::COLS + col as usize] =
+                                    u * u * (3.0 - 2.0 * u);
                             }
                         }
                     }
                     1 => {
                         // пульс: мягкая синусоида бежит по контуру
                         for (j, &(col, row)) in meta.path.iter().enumerate() {
-                            let ph = std::f64::consts::TAU * (t / 1.4 + i as f64 * 0.13) - j as f64 * 0.05;
+                            let ph = std::f64::consts::TAU * (t / 1.4 + i as f64 * 0.13)
+                                - j as f64 * 0.05;
                             let u = (0.5 + 0.5 * ph.sin()) as f32;
-                            heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
+                            heat[row as usize * data::COLS + col as usize] =
+                                u * u * (3.0 - 2.0 * u);
                         }
                     }
                     2 => {
@@ -1619,10 +2174,12 @@ impl eframe::App for Clover {
                     3 => {
                         // дождь: полоса яркости идёт сверху вниз
                         for &(col, row) in meta.path.iter() {
-                            let ph = (t * 0.85 + i as f64 * 0.19 - row as f64 * 0.045).rem_euclid(1.0) as f32;
+                            let ph = (t * 0.85 + i as f64 * 0.19 - row as f64 * 0.045)
+                                .rem_euclid(1.0) as f32;
                             let d = ph.min(1.0 - ph);
                             let u = 1.0 - (d / 0.16).min(1.0);
-                            heat[row as usize * data::COLS + col as usize] = u * u * (3.0 - 2.0 * u);
+                            heat[row as usize * data::COLS + col as usize] =
+                                u * u * (3.0 - 2.0 * u);
                         }
                     }
                     _ => {}
@@ -1642,15 +2199,28 @@ impl eframe::App for Clover {
                         continue;
                     }
                     let tw = if self.anim == 0 || self.anim == 2 {
-                        let (spd, pw, amp) = if self.anim == 2 { (2.1f32, 7.0f32, 0.6f32) } else { (1.7, 12.0, 0.35) };
-                        ((t as f32 * spd + k as f32 * 3.7 + r as f32 * 5.3 + i as f32 * 11.0).sin().max(0.0)).powf(pw) * amp
+                        let (spd, pw, amp) = if self.anim == 2 {
+                            (2.1f32, 7.0f32, 0.6f32)
+                        } else {
+                            (1.7, 12.0, 0.35)
+                        };
+                        ((t as f32 * spd + k as f32 * 3.7 + r as f32 * 5.3 + i as f32 * 11.0)
+                            .sin()
+                            .max(0.0))
+                        .powf(pw)
+                            * amp
                     } else {
                         0.0
                     };
-                    let h = (heat[r * data::COLS + k] + tw * (1.0 - heat[r * data::COLS + k])).min(1.0);
+                    let h =
+                        (heat[r * data::COLS + k] + tw * (1.0 - heat[r * data::COLS + k])).min(1.0);
                     // выключенный лист рисуется серым, без анимации
                     let (base, a, bright) = if s.on {
-                        (meta.color, 0.68 + 0.08 * breath + 0.22 * h, 0.92 + 0.10 * breath + 0.30 * h)
+                        (
+                            meta.color,
+                            0.68 + 0.08 * breath + 0.22 * h,
+                            0.92 + 0.10 * breath + 0.30 * h,
+                        )
                     } else {
                         ([112u8, 118, 128], 0.55, 0.80)
                     };
@@ -1665,10 +2235,22 @@ impl eframe::App for Clover {
                         let g = xf.s(1.2);
                         let ga = 0.04 + 0.08 * h;
                         for (ox, oy) in [(g, 0.0), (0.0, g)] {
-                            p.text(Pos2::new(pos.x + ox, pos.y + oy), Align2::LEFT_TOP, gch.to_string(), cont_font.clone(), c(rgb, ga));
+                            p.text(
+                                Pos2::new(pos.x + ox, pos.y + oy),
+                                Align2::LEFT_TOP,
+                                gch.to_string(),
+                                cont_font.clone(),
+                                c(rgb, ga),
+                            );
                         }
                     }
-                    p.text(pos, Align2::LEFT_TOP, gch.to_string(), cont_font.clone(), c(rgb, a));
+                    p.text(
+                        pos,
+                        Align2::LEFT_TOP,
+                        gch.to_string(),
+                        cont_font.clone(),
+                        c(rgb, a),
+                    );
                 }
             }
         }
@@ -1679,8 +2261,21 @@ impl eframe::App for Clover {
             sys_name: self.sys_vpn.as_deref(),
         };
         for (i, meta) in data::PETALS.iter().enumerate() {
-            let conf = self.del_confirm.and_then(|(ci, ca)| (ci == i).then_some(ca));
-            draw_card(&p, &xf, i, meta, &self.sites[i], cw, &net, self.edit.as_ref(), conf, &mut hits);
+            let conf = self
+                .del_confirm
+                .and_then(|(ci, ca)| (ci == i).then_some(ca));
+            draw_card(
+                &p,
+                &xf,
+                i,
+                meta,
+                &self.sites[i],
+                cw,
+                &net,
+                self.edit.as_ref(),
+                conf,
+                &mut hits,
+            );
         }
 
         // ── центр клевера: кнопки ────────────────────────────
@@ -1689,7 +2284,29 @@ impl eframe::App for Clover {
         let row_h = xf.s(CARD_LH);
         let fs11 = mon(xf.s(11.5));
         let set_txt = "[set]";
-        let ref_txt = "[обн]";
+        let (ref_txt, ref_col, tip) = match update_status() {
+            UpdateStatus::Idle => (
+                "[обн]",
+                DIM2,
+                concat!(
+                    "Clover ",
+                    env!("CARGO_PKG_VERSION"),
+                    " · Проверить обновления"
+                ),
+            ),
+            UpdateStatus::Checking => ("[···]", DIM2, "Проверяем релиз и загружаем обновление"),
+            UpdateStatus::Current => ("[ок]", GREEN, "Установлена актуальная версия"),
+            UpdateStatus::Installed => (
+                "[нов]",
+                GREEN,
+                "Обновлено. Новая версия запустится при следующем открытии Clover",
+            ),
+            UpdateStatus::Failed => (
+                "[обн]",
+                AMBER,
+                "Не удалось обновить Clover. Нажмите, чтобы повторить",
+            ),
+        };
         let ws = tw(&p, set_txt, &fs11);
         let wr = tw(&p, ref_txt, &fs11);
         let colw = ws.max(wr);
@@ -1698,10 +2315,17 @@ impl eframe::App for Clover {
         let p1 = Pos2::new(cc.x - ws / 2.0, cc.y - row_h * 1.0);
         let p2 = Pos2::new(cc.x - wr / 2.0, cc.y + row_h * 0.12);
         p.text(p1, Align2::LEFT_TOP, set_txt, fs11.clone(), DIM2);
-        let ref_col = if HAS_UPDATE.load(Ordering::Relaxed) { GREEN } else { DIM2 };
+
         p.text(p2, Align2::LEFT_TOP, ref_txt, fs11.clone(), ref_col);
         hits.push((Rect::from_min_size(p1, Vec2::new(ws, row_h)), Act::Cfg));
-        hits.push((Rect::from_min_size(p2, Vec2::new(wr, row_h)), Act::Refresh));
+        let update_rect = Rect::from_min_size(p2, Vec2::new(wr, row_h));
+        ui.interact(
+            update_rect,
+            ui.scope_id().with("clover-release"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(tip);
+        hits.push((update_rect, Act::Refresh));
 
         // ── настройки ────────────────────────────────────────
         let mut solid = vec![back];
@@ -1710,7 +2334,10 @@ impl eframe::App for Clover {
             let pw = cw12 * 34.0;
             let rh = row_h * 0.95;
             let ph = rh * 12.2;
-            let pan = Rect::from_min_size(Pos2::new(cc.x - pw / 2.0, cc.y + row_h * 0.95), Vec2::new(pw, ph));
+            let pan = Rect::from_min_size(
+                Pos2::new(cc.x - pw / 2.0, cc.y + row_h * 0.95),
+                Vec2::new(pw, ph),
+            );
             solid.push(pan);
             p.rect_filled(pan, xf.s(7.0), bg(0.92));
             let f = mon(xf.s(11.0));
@@ -1718,24 +2345,86 @@ impl eframe::App for Clover {
             let xl = pan.left() + cw12 * 1.4;
             let xr = pan.right() - cw12 * 1.4;
             let mut phits: Vec<(Rect, Act)> = Vec::new();
-            p.text(Pos2::new(pan.center().x, pan.top() + rh * 0.25), Align2::CENTER_TOP, "settings", f.clone(), DIM);
+            p.text(
+                Pos2::new(pan.center().x, pan.top() + rh * 0.25),
+                Align2::CENTER_TOP,
+                "settings",
+                f.clone(),
+                DIM,
+            );
             let anim_s = ANIM_NAMES[(self.anim as usize).min(ANIM_NAMES.len() - 1)];
             let tc = ctx.input(|i| i.time);
             if self.copied.map(|c| tc > c.1).unwrap_or(false) {
                 self.copied = None;
             }
             let cp = self.copied.map(|c| c.0);
-            let editing_cfg = self.edit.as_ref().filter(|e| matches!(e.kind, EditKind::Api | EditKind::ApiKey | EditKind::Server));
+            let editing_cfg = self
+                .edit
+                .as_ref()
+                .filter(|e| matches!(e.kind, EditKind::Api | EditKind::ApiKey | EditKind::Server));
             let rows: [(&str, String, Color32, Act); 9] = [
-                ("always on top", if self.topmost { "[ on ]".into() } else { "[ off ]".into() }, if self.topmost { GREEN } else { DIM }, Act::TopMost),
-                ("размер окна", format!("{:.2}×", self.scale), DIM2, Act::ResetZoom),
-                ("фон · прозрачность", format!("{}%", (self.alpha * 100.0).round() as i32), DIM2, Act::Alpha),
+                (
+                    "always on top",
+                    if self.topmost {
+                        "[ on ]".into()
+                    } else {
+                        "[ off ]".into()
+                    },
+                    if self.topmost { GREEN } else { DIM },
+                    Act::TopMost,
+                ),
+                (
+                    "размер окна",
+                    format!("{:.2}×", self.scale),
+                    DIM2,
+                    Act::ResetZoom,
+                ),
+                (
+                    "фон · прозрачность",
+                    format!("{}%", (self.alpha * 100.0).round() as i32),
+                    DIM2,
+                    Act::Alpha,
+                ),
                 ("расстояние", format!("{:.2}", self.gap), DIM2, Act::Gap),
                 ("анимация", anim_s.to_string(), DIM2, Act::Anim),
-                ("контур", CONTOUR_NAMES[(self.contour as usize).min(CONTOUR_NAMES.len() - 1)].to_string(), DIM2, Act::Contour),
-                ("api · адрес", if cp == Some(0) { "скопировано".into() } else if self.api.chars().count() > 20 { format!("{}…", self.api.chars().take(19).collect::<String>()) } else { self.api.clone() }, if cp == Some(0) { GREEN } else { DIM2 }, Act::CopyApi),
-                ("api · ключ", if cp == Some(1) { "скопировано".into() } else if self.api_key.is_empty() { "—".into() } else if self.api_key.chars().count() > 20 { format!("{}…", self.api_key.chars().take(19).collect::<String>()) } else { self.api_key.clone() }, if cp == Some(1) { GREEN } else { DIM2 }, Act::CopyKey),
-                ("добавить сервер", "[ + ]".to_string(), DIM2, Act::EditStart(0, EditKind::Server)),
+                (
+                    "контур",
+                    CONTOUR_NAMES[(self.contour as usize).min(CONTOUR_NAMES.len() - 1)].to_string(),
+                    DIM2,
+                    Act::Contour,
+                ),
+                (
+                    "api · адрес",
+                    if cp == Some(0) {
+                        "скопировано".into()
+                    } else if self.api.chars().count() > 20 {
+                        format!("{}…", self.api.chars().take(19).collect::<String>())
+                    } else {
+                        self.api.clone()
+                    },
+                    if cp == Some(0) { GREEN } else { DIM2 },
+                    Act::CopyApi,
+                ),
+                (
+                    "api · ключ",
+                    if cp == Some(1) {
+                        "скопировано".into()
+                    } else if self.api_key.is_empty() {
+                        "—".into()
+                    } else if self.api_key.chars().count() > 20 {
+                        format!("{}…", self.api_key.chars().take(19).collect::<String>())
+                    } else {
+                        self.api_key.clone()
+                    },
+                    if cp == Some(1) { GREEN } else { DIM2 },
+                    Act::CopyKey,
+                ),
+                (
+                    "добавить сервер",
+                    "[ + ]".to_string(),
+                    DIM2,
+                    Act::EditStart(0, EditKind::Server),
+                ),
             ];
             for (k, (label, val, col, act)) in rows.iter().enumerate() {
                 let y = pan.top() + rh * (0.95 + k as f32 * 0.95);
@@ -1748,12 +2437,23 @@ impl eframe::App for Clover {
                 });
                 if let Some((lbl, ed)) = edit_here {
                     let txt = format!("{}: {}_", lbl, ed.buf);
-                    p.text(Pos2::new(xl, y), Align2::LEFT_TOP, txt, f.clone(), Color32::from_rgb(0xe6, 0xec, 0xf6));
+                    p.text(
+                        Pos2::new(xl, y),
+                        Align2::LEFT_TOP,
+                        txt,
+                        f.clone(),
+                        Color32::from_rgb(0xe6, 0xec, 0xf6),
+                    );
                     continue;
                 }
                 p.text(Pos2::new(xl, y), Align2::LEFT_TOP, *label, f.clone(), DIM2);
                 p.text(Pos2::new(xr, y), Align2::RIGHT_TOP, val, f.clone(), *col);
-                if let Some(kind) = match *act { Act::ResetZoom => Some(0u8), Act::Alpha => Some(1), Act::Gap => Some(2), _ => None } {
+                if let Some(kind) = match *act {
+                    Act::ResetZoom => Some(0u8),
+                    Act::Alpha => Some(1),
+                    Act::Gap => Some(2),
+                    _ => None,
+                } {
                     let (lo, hi, cur) = match kind {
                         0 => (SCALE_MIN, SCALE_MAX, self.scale_target),
                         1 => (ALPHA_MIN, ALPHA_MAX, self.alpha),
@@ -1761,18 +2461,49 @@ impl eframe::App for Clover {
                     };
                     let t01 = ((cur - lo) / (hi - lo)).clamp(0.0, 1.0);
                     let by = rr.bottom() - rh * 0.10;
-                    let track = Rect::from_min_size(Pos2::new(xl, by), Vec2::new(xr - xl, xf.s(1.0)));
-                    p.rect_filled(track, 0.0, Color32::from_rgba_unmultiplied(130, 140, 156, 36));
-                    let full = Rect::from_min_size(Pos2::new(xl, by), Vec2::new((xr - xl) * t01, xf.s(1.0)));
-                    p.rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(150, 163, 184, 110));
-                    p.circle_filled(Pos2::new(xl + (xr - xl) * t01, by + xf.s(0.5)), xf.s(2.1), DIM2);
+                    let track =
+                        Rect::from_min_size(Pos2::new(xl, by), Vec2::new(xr - xl, xf.s(1.0)));
+                    p.rect_filled(
+                        track,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(130, 140, 156, 36),
+                    );
+                    let full = Rect::from_min_size(
+                        Pos2::new(xl, by),
+                        Vec2::new((xr - xl) * t01, xf.s(1.0)),
+                    );
+                    p.rect_filled(
+                        full,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(150, 163, 184, 110),
+                    );
+                    p.circle_filled(
+                        Pos2::new(xl + (xr - xl) * t01, by + xf.s(0.5)),
+                        xf.s(2.1),
+                        DIM2,
+                    );
                     self.slider_rects.push((rr, kind));
                 }
                 phits.push((rr, *act));
             }
-            p.text(Pos2::new(xl, pan.top() + rh * (0.95 + 9.1 * 0.95)), Align2::LEFT_TOP, "enter — сохранить · esc — отмена", f_s.clone(), FAINT);
-            let cr = Rect::from_min_size(Pos2::new(xl, pan.bottom() - rh * 1.1), Vec2::new(xr - xl, rh * 0.95));
-            p.text(Pos2::new(pan.center().x, cr.top()), Align2::CENTER_TOP, "[ закрыть ]", f.clone(), DIM2);
+            p.text(
+                Pos2::new(xl, pan.top() + rh * (0.95 + 9.1 * 0.95)),
+                Align2::LEFT_TOP,
+                "enter — сохранить · esc — отмена",
+                f_s.clone(),
+                FAINT,
+            );
+            let cr = Rect::from_min_size(
+                Pos2::new(xl, pan.bottom() - rh * 1.1),
+                Vec2::new(xr - xl, rh * 0.95),
+            );
+            p.text(
+                Pos2::new(pan.center().x, cr.top()),
+                Align2::CENTER_TOP,
+                "[ закрыть ]",
+                f.clone(),
+                DIM2,
+            );
             phits.push((cr, Act::Cfg));
             hits.splice(0..0, phits);
         }
@@ -1794,13 +2525,24 @@ impl eframe::App for Clover {
         let outer = ctx.input(|i| i.viewport().outer_rect);
 
         // слайдеры настроек: тянем по строке (обычный клик по строке по-прежнему работает)
-        let hit_slider = pos.and_then(|p| self.slider_rects.iter().find(|(r, _)| r.contains(p)).map(|(_, k)| *k));
-        if ctx.input(|i| i.pointer.any_pressed()) && let Some(kind) = hit_slider {
+        let hit_slider = pos.and_then(|p| {
+            self.slider_rects
+                .iter()
+                .find(|(r, _)| r.contains(p))
+                .map(|(_, k)| *k)
+        });
+        if ctx.input(|i| i.pointer.any_pressed())
+            && let Some(kind) = hit_slider
+        {
             self.slider_drag = Some(kind);
             self.slider_used = false;
         }
         if down && let Some(kind) = self.slider_drag {
-            let rect = self.slider_rects.iter().find(|(_, k)| *k == kind).map(|(r, _)| *r);
+            let rect = self
+                .slider_rects
+                .iter()
+                .find(|(_, k)| *k == kind)
+                .map(|(r, _)| *r);
             if let (Some(r), Some(pos)) = (rect, pos) {
                 let t01 = ((pos.x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0);
                 self.slider_used = true;
@@ -1822,7 +2564,8 @@ impl eframe::App for Clover {
 
         // колесо — цель масштаба; сам масштаб плавно догоняет её (см. анимацию выше)
         if pos.is_some() && scroll.abs() > 0.01 {
-            self.scale_target = (self.scale_target * (1.0 + scroll * 0.0022)).clamp(0.55, 2.6);
+            self.scale_target =
+                (self.scale_target * (1.0 + scroll * 0.0022)).clamp(SCALE_MIN, SCALE_MAX);
             self.rebase_drag = true;
         }
 
@@ -1851,8 +2594,15 @@ impl eframe::App for Clover {
 
         if let Some(pos) = pos {
             let over = hits.iter().any(|(r, _)| r.contains(pos));
-            ctx.set_cursor_icon(if over { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab });
-            if clicked && !self.slider_used && let Some((_, act)) = hits.iter().find(|(r, _)| r.contains(pos)) {
+            ctx.set_cursor_icon(if over {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Grab
+            });
+            if clicked
+                && !self.slider_used
+                && let Some((_, act)) = hits.iter().find(|(r, _)| r.contains(pos))
+            {
                 if !matches!(*act, Act::EditOk | Act::EditCancel | Act::EditStart(..)) {
                     self.edit = None;
                 }
@@ -1860,17 +2610,17 @@ impl eframe::App for Clover {
                     self.del_confirm = None;
                 }
                 match *act {
-                    Act::Toggle(i) => self.sites[i].on = !self.sites[i].on,
-                    Act::Ping(i) => {
-                        if self.sites[i].on && self.sites[i].busy_until.is_none() {
-                            self.sites[i].busy_until = Some(t + 0.38);
-                        }
+                    Act::Toggle(i) => self.send(
+                        i,
+                        Command::Enabled(provider_name(i).into(), !self.sites[i].on),
+                    ),
+                    Act::Ping(i) | Act::Share(i) | Act::AccCheck(i) => {
+                        self.send(i, Command::Refresh)
                     }
-                    Act::Share(i) => {
-                        let s = &mut self.sites[i];
-                        s.share = if s.share >= 100 { 20 } else { (s.share + 20).min(100) };
+                    Act::View(i, v) => {
+                        self.sites[i].view = v;
+                        self.sites[i].notice = None;
                     }
-                    Act::View(i, v) => self.sites[i].view = v,
                     Act::AccSel(i, k) => {
                         let s = &mut self.sites[i];
                         if k < s.accs.len() {
@@ -1878,60 +2628,76 @@ impl eframe::App for Clover {
                         }
                     }
                     Act::AccDel(i) => {
-                        if self.sites[i].accs.len() > 1 {
+                        if !self.sites[i].accs.is_empty() {
                             self.del_confirm = Some((i, self.sites[i].acc));
                         }
                     }
                     Act::DelYes => {
-                        if let Some((i, k)) = self.del_confirm.take() {
-                            let s = &mut self.sites[i];
-                            if s.accs.len() > 1 && k < s.accs.len() {
-                                s.accs.remove(k);
-                                if s.acc >= s.accs.len() {
-                                    s.acc = s.accs.len() - 1;
-                                }
-                            }
+                        if let Some((i, k)) = self.del_confirm.take()
+                            && let Some(a) = self.sites[i].accs.get(k)
+                        {
+                            self.send(i, Command::Delete(provider_name(i).into(), a.name.clone()));
                         }
                     }
                     Act::DelNo => self.del_confirm = None,
-                    Act::AccCheck(i) => {
-                        let s = &mut self.sites[i];
-                        if let Some(a) = s.accs.get_mut(s.acc) {
-                            a.checked = true;
-                            if a.plan == "—" {
-                                a.plan = "free";
-                            }
-                        }
-                    }
                     Act::ServerSel(i, k) => {
                         if i < self.sites.len() && k < self.servers.len() {
-                            self.sites[i].vpn_srv = k;
-                            self.sites[i].net_sys = false;
+                            if self.sites[i].vpn_on {
+                                self.sites[i].notice = Some("выключи сервер");
+                            } else {
+                                self.sites[i].vpn_srv = k;
+                                self.sites[i].net_sys = false;
+                            }
                         }
                     }
                     Act::NetMode(i) => {
                         if i < self.sites.len() {
-                            self.sites[i].net_sys = !self.sites[i].net_sys;
+                            let site = &mut self.sites[i];
+                            if site.vpn_on {
+                                site.notice = Some("выключи сервер");
+                            } else {
+                                site.net_sys = !site.net_sys;
+                                site.notice = None;
+                            }
                         }
                     }
                     Act::NetToggle(i) => {
                         if i < self.sites.len() {
-                            self.sites[i].vpn_on = !self.sites[i].vpn_on;
+                            let site = &self.sites[i];
+                            if site.vpn_on {
+                                self.send(i, Command::Proxy(provider_name(i).into(), None));
+                            } else if let Some(s) = self.servers.get(site.vpn_srv) {
+                                self.send(
+                                    i,
+                                    Command::Proxy(provider_name(i).into(), Some(s.clone())),
+                                );
+                            } else {
+                                self.sites[i].notice = Some("добавь сервер");
+                            }
                         }
                     }
                     Act::KillSwitch(i) => {
                         if i < self.sites.len() {
-                            self.sites[i].kill = !self.sites[i].kill;
+                            self.send(
+                                i,
+                                Command::Kill(provider_name(i).into(), !self.sites[i].kill),
+                            );
                         }
                     }
                     Act::Alpha => {
                         const P: [f32; 4] = [0.55, 0.65, 0.80, 0.95];
-                        let cur = P.iter().position(|x| (*x - self.alpha).abs() < 0.01).unwrap_or(2);
+                        let cur = P
+                            .iter()
+                            .position(|x| (*x - self.alpha).abs() < 0.01)
+                            .unwrap_or(2);
                         self.alpha = P[(cur + 1) % P.len()];
                     }
                     Act::Gap => {
                         const G: [f32; 3] = [GAP_MIN, 1.0, GAP_MAX];
-                        let cur = G.iter().position(|x| (*x - self.gap).abs() < 0.01).unwrap_or(1);
+                        let cur = G
+                            .iter()
+                            .position(|x| (*x - self.gap).abs() < 0.01)
+                            .unwrap_or(1);
                         self.gap = G[(cur + 1) % G.len()];
                         self.filled_region = None;
                         let sc = self.scale;
@@ -1940,25 +2706,27 @@ impl eframe::App for Clover {
                     Act::Anim => self.anim = (self.anim + 1) % ANIM_NAMES.len() as u8,
                     Act::Contour => self.contour = (self.contour + 1) % CONTOUR_NAMES.len() as u8,
                     Act::AccGrab(i) => {
-                        let port = read_clover_toml().map(|(p, _)| p).unwrap_or(8484);
-                        match grab_account_from_browser(i, port) {
-                            Ok(()) => {
-                                self.sites[i].login = false;
-                                self.login_wait = None;
-                                self.sites[i].accs.push(Acc { name: "новый".into(), email: "…".into(), plan: "—", until: "—", checked: false });
-                            }
-                            Err(e) => {
-                                if e == "browser" {
-                                    open_login_browser(login_url(i));
-                                }
-                                self.sites[i].login = true;
-                                self.login_wait = Some((i, t));
-                            }
-                        }
+                        self.sites[i].notice = Some(
+                            if !self.sites[i].net_sys || self.sites[i].kill || sys_vpn().is_none() {
+                                "нужен VPN"
+                            } else if std::process::Command::new("rundll32.exe")
+                                .args(["url.dll,FileProtocolHandler", login_url(i)])
+                                .spawn()
+                                .is_ok()
+                            {
+                                "вход на сайте"
+                            } else {
+                                "ошибка входа"
+                            },
+                        );
                     }
                     Act::EditStart(i, kind) => {
                         let buf = if kind == EditKind::AccRename {
-                            self.sites[i].accs.get(self.sites[i].acc).map(|a| a.name.clone()).unwrap_or_default()
+                            self.sites[i]
+                                .accs
+                                .get(self.sites[i].acc)
+                                .map(|a| a.name.clone())
+                                .unwrap_or_default()
                         } else if kind == EditKind::Api {
                             self.api.clone()
                         } else if kind == EditKind::ApiKey {
@@ -1988,28 +2756,27 @@ impl eframe::App for Clover {
                     }
                     Act::Cfg => self.cfg_open = !self.cfg_open,
                     Act::Refresh => {
-                        if HAS_UPDATE.load(Ordering::Relaxed) {
-                            let _ = std::process::Command::new("cmd").args(["/C", "start", "", "https://github.com/maximalang/clover"]).spawn();
-                        }
+                        request_update();
                         if let Some((port, pw)) = read_clover_toml() {
                             self.api = format!("http://127.0.0.1:{port}/v1");
                             self.api_key = pw;
                         }
                         self.sys_t = 0.0;
-                        self.login_wait = None;
-                    }
-                    Act::Close => {
-                        self.persist(&ctx, t + 10.0);
-                        self.hide();
-                        return;
                     }
                     Act::TopMost => {
                         self.topmost = !self.topmost;
                         unsafe {
                             let _ = SetWindowPos(
                                 hwnd,
-                                Some(if self.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
-                                0, 0, 0, 0,
+                                Some(if self.topmost {
+                                    HWND_TOPMOST
+                                } else {
+                                    HWND_NOTOPMOST
+                                }),
+                                0,
+                                0,
+                                0,
+                                0,
                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                             );
                         }
@@ -2025,7 +2792,10 @@ impl eframe::App for Clover {
                 // клик по пустому центру — закрыть настройки и вернуть все лепестки на главный экран
                 let mut inside_petal = false;
                 for (i, meta) in data::PETALS.iter().enumerate() {
-                    let poly: Vec<Pos2> = petal_poly(meta, 5.0).iter().map(|&[x, y]| xf.p(i, x, y)).collect();
+                    let poly: Vec<Pos2> = petal_poly(meta, 5.0)
+                        .iter()
+                        .map(|&[x, y]| xf.p(i, x, y))
+                        .collect();
                     if point_in_poly(pos, &poly) {
                         self.sites[i].view = View::Main;
                         inside_petal = true;
@@ -2056,10 +2826,20 @@ impl eframe::App for Clover {
         if let Some(h) = self.hwnd {
             unsafe {
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                if (ex & WS_EX_TOOLWINDOW.0 as isize) == 0 || (ex & WS_EX_APPWINDOW.0 as isize) != 0 {
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize));
+                if (ex & WS_EX_TOOLWINDOW.0 as isize) == 0 || (ex & WS_EX_APPWINDOW.0 as isize) != 0
+                {
+                    SetWindowLongPtrW(
+                        h,
+                        GWL_EXSTYLE,
+                        (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize),
+                    );
                     let _ = SetWindowPos(
-                        h, None, 0, 0, 0, 0,
+                        h,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
@@ -2070,10 +2850,10 @@ impl eframe::App for Clover {
 
 /// Одно приложение: само поднимает движок и само заводит конфиг при первом запуске.
 fn ensure_engine() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let _ = std::env::set_current_dir(dir);
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let _ = std::env::set_current_dir(dir);
     }
     let cfg = std::path::PathBuf::from("clover.toml");
     if !cfg.exists() {
@@ -2092,47 +2872,69 @@ fn ensure_engine() {
         return;
     }
     std::thread::spawn(|| {
-        let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else { return };
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
         let _ = rt.block_on(clover::serve());
     });
 }
 
 fn random_hex(n: usize) -> String {
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x1234_5678)
-        ^ ((std::process::id() as u64) << 32)
-        | 1;
-    let mut s = String::with_capacity(n * 2);
-    for _ in 0..n * 2 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        s.push(char::from_digit((x % 16) as u32, 16).unwrap());
-    }
-    s
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = vec![0u8; n.div_ceil(2)];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .expect("Windows secure random source");
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        .chars()
+        .take(n)
+        .collect()
 }
 
-
-// ─── движок из окна: HTTP к 127.0.0.1 и «забрать аккаунт» из браузера через CDP ───
-
-fn toml_str(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string("clover.toml").ok()?;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
-                let v = v.trim();
-                let v = v.strip_prefix('"').and_then(|x| x.split('"').next()).unwrap_or(v);
-                return Some(v.to_string());
-            }
-        }
+use clover::api::desktop::Command;
+fn cooldown_label(seconds: u64) -> Option<String> {
+    match seconds {
+        0 => None,
+        1..60 => Some(format!("пауза {seconds} с")),
+        60..3600 => Some(format!("пауза {} мин", seconds.div_ceil(60))),
+        3600..=86_400 => Some(format!("пауза {} ч", seconds.div_ceil(3600))),
+        _ => Some("пауза > суток".into()),
     }
-    None
+}
+
+fn account_row(row: &serde_json::Value) -> Option<Acc> {
+    let status = row["status"].as_str()?;
+    let checked = matches!(status, "free" | "advanced" | "valid" | "configured");
+    let title = match status {
+        "exhausted" => "пауза",
+        "unavailable" => "нет маршрута",
+        _ if checked => "настроен",
+        _ => "нужен вход",
+    };
+    let plan = match row["tier"].as_str().unwrap_or(status) {
+        "advanced" => "платный",
+        "free" => "free",
+        "basic" => "basic",
+        "super" => "super",
+        "heavy" => "heavy",
+        _ => "—",
+    };
+    Some(Acc {
+        name: row["id"].as_str()?.to_owned(),
+        email: title.into(),
+        checked,
+        plan,
+    })
 }
 
 fn login_url(i: usize) -> &'static str {
@@ -2153,221 +2955,91 @@ fn provider_name(i: usize) -> &'static str {
     }
 }
 
-fn cookie_domains(i: usize) -> &'static [&'static str] {
-    match i {
-        0 => &["claude.ai"],
-        1 => &["chatgpt.com", "openai.com"],
-        2 => &["google.com"],
-        _ => &["grok.com", "x.ai"],
-    }
+#[cfg_attr(
+    not(all(feature = "portable", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateStatus {
+    Idle,
+    Checking,
+    Current,
+    Installed,
+    Failed,
 }
 
-/// Ключевая cookie сессии провайдера — без неё вход не состоялся.
-fn session_cookie_present(i: usize, cookies: &[(String, String)]) -> bool {
-    match i {
-        0 => cookies.iter().any(|(n, _)| n == "sessionKey"),
-        1 => cookies.iter().any(|(n, _)| n.contains("next-auth.session-token")),
-        2 => cookies.iter().any(|(n, _)| n == "SID" || n == "__Secure-1PSID"),
-        _ => cookies.iter().any(|(n, _)| n == "sso"),
-    }
+static UPDATE: std::sync::Mutex<UpdateStatus> = std::sync::Mutex::new(UpdateStatus::Idle);
+static CHECK: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+
+fn update_status() -> UpdateStatus {
+    *UPDATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn http_call(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) -> Result<String, String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|e| e.to_string())?;
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(8)));
-    let body = body.unwrap_or("");
-    let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
-    s.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf);
-    let txt = String::from_utf8_lossy(&buf).into_owned();
-    let (h, rest) = txt.split_once("\r\n\r\n").ok_or_else(|| "no response".to_string())?;
-    let status = h.lines().next().unwrap_or("").to_string();
-    if status.contains(" 2") { Ok(rest.to_string()) } else { Err(format!("{status}: {rest}")) }
-}
-
-const CDP_PORT: u16 = 9333;
-
-fn browser_exe() -> Option<&'static str> {
-    for p in [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ] {
-        if std::path::Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Открыть системный браузер на странице входа (отдельный профиль + порт CDP для чтения cookie).
-fn open_login_browser(url: &str) -> bool {
-    let Some(exe) = browser_exe() else { return false };
-    let dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let prof = format!("{dir}\\clover\\browser");
-    let _ = std::fs::create_dir_all(&prof);
-    std::process::Command::new(exe)
-        .arg(format!("--remote-debugging-port={CDP_PORT}"))
-        .arg(format!("--user-data-dir={prof}"))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg(url)
-        .spawn()
-        .is_ok()
-}
-
-fn cdp_ws_path() -> Option<String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, CDP_PORT)).ok()?;
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(900)));
-    s.write_all(b"GET /json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").ok()?;
-    let mut b = Vec::new();
-    let _ = s.read_to_end(&mut b);
-    let txt = String::from_utf8_lossy(&b).into_owned();
-    let (_, body) = txt.split_once("\r\n\r\n")?;
-    let list: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    for t in list.as_array()? {
-        if t.get("type").and_then(|v| v.as_str()) == Some("page") {
-            if let Some(u) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                let path = u.split("://").nth(1)?.split_once('/')?.1;
-                return Some(format!("/{path}"));
-            }
-        }
-    }
-    None
-}
-
-/// Отправить один CDP-запрос поверх WebSocket и дождаться ответа с id=1.
-fn cdp_call(path: &str, request: &str) -> Option<serde_json::Value> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, CDP_PORT)).ok()?;
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
-    let hs = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{CDP_PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    );
-    s.write_all(hs.as_bytes()).ok()?;
-    let mut head = Vec::new();
-    let mut b = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if s.read(&mut b).ok()? == 0 {
-            return None;
-        }
-        head.push(b[0]);
-    }
-    if !String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101") {
-        return None;
-    }
-    let payload = request.as_bytes();
-    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
-    let mut f = vec![0x81u8];
-    if payload.len() < 126 {
-        f.push(0x80 | payload.len() as u8);
-    } else if payload.len() < 65536 {
-        f.push(0x80 | 126);
-        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    } else {
-        f.push(0x80 | 127);
-        f.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    }
-    f.extend_from_slice(&mask);
-    f.extend(payload.iter().enumerate().map(|(i, bb)| bb ^ mask[i % 4]));
-    s.write_all(&f).ok()?;
-    for _ in 0..40 {
-        let mut hdr = [0u8; 2];
-        s.read_exact(&mut hdr).ok()?;
-        let mut len = (hdr[1] & 0x7f) as u64;
-        if len == 126 {
-            let mut l = [0u8; 2];
-            s.read_exact(&mut l).ok()?;
-            len = u16::from_be_bytes(l) as u64;
-        } else if len == 127 {
-            let mut l = [0u8; 8];
-            s.read_exact(&mut l).ok()?;
-            len = u64::from_be_bytes(l);
-        }
-        if len > 8_000_000 {
-            return None;
-        }
-        let mut body = vec![0u8; len as usize];
-        s.read_exact(&mut body).ok()?;
-        if hdr[0] & 0x0f != 1 {
-            continue; // ping/pong/close/binary
-        }
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-            if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-fn browser_cookies() -> Option<Vec<(String, String, String)>> {
-    let path = cdp_ws_path()?;
-    let v = cdp_call(&path, r#"{"id":1,"method":"Network.getAllCookies"}"#)?;
-    let arr = v.get("result")?.get("cookies")?.as_array()?;
-    let mut out = Vec::new();
-    for c in arr {
-        let d = c.get("domain")?.as_str()?.trim_start_matches('.').to_string();
-        let n = c.get("name")?.as_str()?.to_string();
-        let val = c.get("value")?.as_str()?.to_string();
-        out.push((d, n, val));
-    }
-    Some(out)
-}
-
-/// Забрать аккаунт из окна браузера (CDP) и отдать движку: Ok — добавлен.
-/// Err("browser") — браузер не открыт/не отвечает, Err("nologin") — входа ещё нет.
-fn grab_account_from_browser(i: usize, port: u16) -> Result<(), String> {
-    if std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], CDP_PORT)),
-        std::time::Duration::from_millis(250),
-    )
-    .is_err()
+fn request_update() {
+    if let Some(tx) = CHECK.get()
+        && !matches!(
+            update_status(),
+            UpdateStatus::Checking | UpdateStatus::Installed
+        )
     {
-        return Err("browser".into());
+        let _ = tx.try_send(());
     }
-    let all = browser_cookies().ok_or_else(|| "browser".to_string())?;
-    let doms = cookie_domains(i);
-    let mut picked: Vec<(String, String)> = Vec::new();
-    let mut parts: Vec<String> = Vec::new();
-    for (d, n, v) in all {
-        if doms.iter().any(|x| d.ends_with(x)) && !v.is_empty() {
-            parts.push(format!("{n}={v}"));
-            picked.push((n, v));
-        }
-    }
-    if !session_cookie_present(i, &picked) {
-        return Err("nologin".into());
-    }
-    let admin = toml_str("admin_password").unwrap_or_default();
-    let body = serde_json::json!({"provider": provider_name(i), "cookie": parts.join("; ")}).to_string();
-    http_call(port, "POST", "/api/accounts", &admin, Some(&body)).map(|_| ())
 }
 
-static HAS_UPDATE: AtomicBool = AtomicBool::new(false);
-
-/// Раз в 6 часов сверяем HEAD сборки с веткой main на GitHub; кнопка обновления горит зелёным при расхождении.
+#[cfg(all(feature = "portable", target_arch = "x86_64"))]
 fn spawn_update_check() {
-    std::thread::spawn(|| loop {
-        let cur = env!("CLOVER_BUILD_SHA");
-        if let Ok(o) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "try { (Invoke-RestMethod -Headers @{'User-Agent'='clover'} https://api.github.com/repos/maximalang/clover/commits/main -TimeoutSec 10).sha } catch { '' }"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if !s.is_empty() && s.len() >= 7 && !cur.starts_with(&s[..7]) && !cur.is_empty() {
-                HAS_UPDATE.store(true, Ordering::Relaxed);
+    if cfg!(debug_assertions) || clover::config::CLEWDR_CONFIG.load().no_fs {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if CHECK.set(tx).is_err() {
+        return;
+    }
+    let auto = !matches!(
+        std::env::var("CLOVER_DESKTOP_UPDATES").as_deref(),
+        Ok("0" | "false" | "off")
+    );
+    std::thread::spawn(move || {
+        let set = |s| {
+            *UPDATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = s
+        };
+        let mut manual = false;
+        loop {
+            if !auto && rx.recv().is_err() {
+                return;
+            }
+            set(UpdateStatus::Checking);
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| ())
+                .and_then(|rt| {
+                    rt.block_on(clover::services::update::update_desktop())
+                        .map_err(|_| ())
+                });
+            match result {
+                Ok(true) => {
+                    set(UpdateStatus::Installed);
+                    return;
+                }
+                Ok(false) if manual || !auto => {
+                    set(UpdateStatus::Current);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    set(UpdateStatus::Idle);
+                }
+                Ok(false) => set(UpdateStatus::Idle),
+                Err(()) => set(UpdateStatus::Failed),
+            }
+            if auto {
+                manual = rx
+                    .recv_timeout(std::time::Duration::from_secs(6 * 3600))
+                    .is_ok();
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
     });
 }
 
@@ -2375,21 +3047,27 @@ fn spawn_update_check() {
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> eframe::Result<()> {
-    ensure_engine();
-    spawn_update_check();
+    // Set process-wide graphics choices before any worker thread exists.
     // DX12 + DirectComposition: прозрачность окна и быстрый вывод (Vulkan на Windows даёт ~15 fps)
     unsafe {
         std::env::set_var("WGPU_BACKEND", "dx12");
         std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
     }
+    ensure_engine();
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    spawn_update_check();
     let st = load_state();
-    let scale = st.scale.unwrap_or(1.0).clamp(0.55, 2.6);
+    let scale = st.scale.unwrap_or(1.0).clamp(SCALE_MIN, SCALE_MAX);
     let mut vb = egui::ViewportBuilder::default()
         .with_inner_size(stage_size(&petal_deltas(1.0)) * scale)
         .with_decorations(false)
         .with_transparent(true)
         .with_taskbar(false)
-        .with_icon(std::sync::Arc::new(egui::IconData { rgba: ICON128.to_vec(), width: 128, height: 128 }))
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: ICON128.to_vec(),
+            width: 128,
+            height: 128,
+        }))
         .with_visible(false)
         .with_resizable(false)
         .with_always_on_top()
@@ -2398,6 +3076,43 @@ fn main() -> eframe::Result<()> {
     if let (Some(x), Some(y)) = (st.x, st.y) {
         vb = vb.with_position(Pos2::new(x, y));
     }
-    let options = eframe::NativeOptions { viewport: vb, ..Default::default() };
-    eframe::run_native("clover", options, Box::new(|cc| Ok(Box::new(Clover::new(cc)))))
+    let options = eframe::NativeOptions {
+        viewport: vb,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "clover",
+        options,
+        Box::new(|cc| Ok(Box::new(Clover::new(cc)))),
+    );
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    clover::services::update::shutdown();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cooldown_does_not_report_lost_access_or_round_down() {
+        assert!(cooldown_label(0).is_none());
+        assert_eq!(cooldown_label(1).as_deref(), Some("пауза 1 с"));
+        assert_eq!(cooldown_label(61).as_deref(), Some("пауза 2 мин"));
+        assert_eq!(cooldown_label(21600).as_deref(), Some("пауза 6 ч"));
+    }
+    #[test]
+    fn no_fake_account_or_plan() {
+        assert!(account_row(&serde_json::json!({})).is_none());
+        let a = account_row(&serde_json::json!({"id":"a","status":"exhausted"})).unwrap();
+        assert!(!a.checked);
+        assert_eq!(a.email, "пауза");
+        assert_eq!(a.plan, "—");
+    }
+    #[test]
+    fn generated_keys_use_requested_hex_length() {
+        let a = random_hex(24);
+        assert_eq!(a.len(), 24);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, random_hex(24));
+    }
 }

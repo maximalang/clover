@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use snafu::Location;
 use strum::IntoStaticStr;
 use tokio::sync::oneshot;
-use tracing::{debug, error};
+use tracing::debug;
 use wreq::{Response, StatusCode, header::InvalidHeaderValue};
 
 use crate::config::Reason;
@@ -89,10 +89,6 @@ pub enum ClewdrError {
     EventSourceRquestError {
         source: eventsource_stream::EventStreamError<wreq::Error>,
     },
-    #[snafu(display("Zip error: {}", source))]
-    #[snafu(context(false))]
-    #[cfg(feature = "portable")]
-    ZipError { source: zip::result::ZipError },
     #[snafu(display("Asset Error: {}", msg))]
     AssetError { msg: String },
     #[snafu(display("Invalid version: {}", version))]
@@ -193,6 +189,28 @@ impl IntoResponse for ClewdrError {
             ClewdrError::JsonRejection { ref source } => {
                 (source.status(), json!(source.body_text()))
             }
+            ClewdrError::NoCookieAvailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("No usable Claude account"),
+            ),
+            ClewdrError::InvalidCookie {
+                reason: Reason::TooManyRequest(ts) | Reason::Restricted(ts),
+            } => {
+                let seconds = ts.saturating_sub(Utc::now().timestamp()).max(1);
+                let mut response=(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"type":"rate_limit_error","message":"Claude account on cooldown"}}))).into_response();
+                if let Ok(value) = seconds.to_string().parse() {
+                    response
+                        .headers_mut()
+                        .insert(http::header::RETRY_AFTER, value);
+                }
+                return response;
+            }
+            ClewdrError::InvalidCookie {
+                reason: Reason::Null | Reason::Disabled,
+            } => (
+                StatusCode::FORBIDDEN,
+                json!("Claude requires sign-in or verification"),
+            ),
             ClewdrError::TooManyRetries => (StatusCode::GATEWAY_TIMEOUT, json!(self.to_string())),
             ClewdrError::KillSwitch { .. } => {
                 (StatusCode::SERVICE_UNAVAILABLE, json!(self.to_string()))
@@ -297,10 +315,6 @@ impl CheckClaudeErr for Response {
         if status.is_success() {
             return Ok(self);
         }
-        let reset_header = self
-            .headers()
-            .get("anthropic-ratelimit-unified-reset")
-            .cloned();
         debug!("Error response status: {}", status);
         if status == 302 {
             // blocked by cloudflare
@@ -313,6 +327,12 @@ impl CheckClaudeErr for Response {
                 code: status,
                 inner: error,
             });
+        }
+        if status == 401 {
+            return Err(Reason::Null.into());
+        }
+        if status == 429 {
+            return Err(claude_wait(self).await);
         }
         let text = match self.text().await {
             Ok(text) => text,
@@ -343,9 +363,6 @@ impl CheckClaudeErr for Response {
             // account disabled
             return Err(Reason::Disabled.into());
         }
-        if status == 401 {
-            return Err(Reason::Null.into());
-        }
         if status == 403
             && err
                 .error
@@ -356,33 +373,85 @@ impl CheckClaudeErr for Response {
         {
             return Err(Reason::Null.into());
         }
-        let inner_error = err.error;
-        // check if the error is a rate limit error
-        if status == 429 {
-            // get the reset time from the error message
-            let ts = inner_error.message["resetsAt"]
-                .as_i64()
-                .or_else(|| reset_header.and_then(|h| h.to_str().ok()?.parse::<i64>().ok()));
-            if let Some(ts) = ts {
-                let reset_time = chrono::DateTime::from_timestamp(ts, 0)
-                    .ok_or(ClewdrError::TimestampError { timestamp: ts })?
-                    .to_utc();
-                let now = chrono::Utc::now();
-                let diff = reset_time - now;
-                let hours = diff.as_seconds_f64() / 3600.0;
-                error!("Rate limit exceeded, expires in {hours} hours");
-                return Err(ClewdrError::InvalidCookie {
-                    reason: Reason::TooManyRequest(ts),
-                });
-            }
-            error!("Rate limit exceeded, but no reset time provided");
-            return Err(ClewdrError::InvalidCookie {
-                reason: Reason::TooManyRequest(Utc::now().timestamp() + 3600),
-            });
+        if status == 403
+            && err
+                .error
+                .message
+                .to_string()
+                .contains("portal.anthropic.com/verify")
+        {
+            return Err(Reason::Null.into());
         }
+        let inner_error = err.error;
         Err(ClewdrError::ClaudeHttpError {
             code: status,
             inner: inner_error,
         })
+    }
+}
+pub(crate) const CLAUDE_LIMIT_FRAME: &str =
+    r#"{"type":"error","error":{"type":"rate_limit_error","message":"Claude is on cooldown"}}"#;
+
+/// Only an upstream error envelope, never completion text, can set a pause.
+pub(crate) fn claude_stream_limit(data: &str) -> Option<ClewdrError> {
+    if !data.contains("\"error\"") {
+        return None;
+    }
+    let event: Value = serde_json::from_str(data).ok()?;
+    let error = event.get("error")?;
+    if error["type"] != "rate_limit_error" && error["code"] != 429 {
+        return None;
+    }
+    let seconds = error["retry_after"].as_u64().unwrap_or(60).max(1);
+    crate::providers::shared::availability::pause_site(
+        "claude",
+        Some(std::time::Duration::from_secs(seconds)),
+    );
+    let until = Utc::now()
+        .timestamp()
+        .saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
+    Some(ClewdrError::InvalidCookie {
+        reason: Reason::TooManyRequest(until),
+    })
+}
+
+async fn claude_wait(response: wreq::Response) -> ClewdrError {
+    let retry = crate::providers::shared::availability::retry_after(response.headers());
+    let reset_header = response
+        .headers()
+        .get("anthropic-ratelimit-unified-reset")
+        .cloned();
+    let now = Utc::now().timestamp();
+    let header = reset_header
+        .as_ref()
+        .and_then(|h| h.to_str().ok()?.parse::<i64>().ok());
+    let delay = retry.map(|d| now.saturating_add(i64::try_from(d.as_secs()).unwrap_or(i64::MAX)));
+    let body = response
+        .json::<ClaudeError>()
+        .await
+        .ok()
+        .and_then(|err| err.error.message["resetsAt"].as_i64());
+    let account_reset = [header, body]
+        .into_iter()
+        .flatten()
+        .filter(|t| *t > now)
+        .max();
+    let until = [delay, account_reset]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(now + 60);
+    // `resetsAt` or the unified rate-limit reset name this account's own
+    // window: park it, and let an independent turn choose another account.
+    // Any other 429 is unattributed and keeps the whole leaf paused.
+    if account_reset.is_none() {
+        let delay = u64::try_from(until.saturating_sub(now)).unwrap_or(60);
+        crate::providers::shared::availability::pause_site(
+            "claude",
+            Some(std::time::Duration::from_secs(delay)),
+        );
+    }
+    ClewdrError::InvalidCookie {
+        reason: Reason::TooManyRequest(until),
     }
 }

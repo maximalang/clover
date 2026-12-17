@@ -11,10 +11,11 @@ use tracing::{error, info, warn};
 
 use crate::{
     config::{
-        CLEWDR_CONFIG, CookieSnapshot, CookieStatus, Reason, UsageBreakdown, UselessCookie,
-        take_global_cookies,
+        CLEWDR_CONFIG, ClewdrCookie, CookieSnapshot, CookieStatus, Reason, UsageBreakdown,
+        UselessCookie, take_global_cookies,
     },
     error::ClewdrError,
+    providers::shared::availability::MIN_ACCOUNT_INTERVAL,
 };
 
 const INTERVAL: u64 = 300;
@@ -97,6 +98,11 @@ struct PoolState {
     exhausted: HashSet<CookieStatus>,
     invalid: HashSet<UselessCookie>,
     sticky: StickyCookies,
+    /// When each cookie was last dispatched, per account. Spacing is a property
+    /// of the account, not of the request, so it is not sticky-keyed.
+    last_used: HashMap<ClewdrCookie, Instant>,
+    /// Gap enforced between two dispatches on the same account.
+    min_interval: Duration,
 }
 
 impl PoolState {
@@ -117,6 +123,8 @@ impl PoolState {
             exhausted,
             invalid,
             sticky: StickyCookies::new(),
+            last_used: HashMap::new(),
+            min_interval: MIN_ACCOUNT_INTERVAL,
         }
     }
 
@@ -138,6 +146,9 @@ impl PoolState {
     /// Spawned rather than awaited because callers hold the pool lock, which
     /// must not be held across file I/O.
     fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
         let cookies = self.snapshot();
         tokio::spawn(async move {
             if let Err(e) = CLEWDR_CONFIG.load().save(&cookies).await {
@@ -248,25 +259,59 @@ impl PoolState {
         }
     }
 
-    /// Dispatches a cookie for use
+    fn active(&self, cookie: &CookieStatus) -> bool {
+        !self.invalid.iter().any(|entry| entry == cookie)
+            && cookie
+                .reset_time
+                .is_none_or(|t| t <= Utc::now().timestamp())
+    }
+
+    fn spacing(&self, cookie: &CookieStatus) -> Duration {
+        self.last_used
+            .get(&cookie.cookie)
+            .map_or(Duration::ZERO, |last| {
+                self.min_interval.saturating_sub(last.elapsed())
+            })
+    }
+
+    fn eligible(&self, cookie: &CookieStatus) -> bool {
+        self.active(cookie) && self.spacing(cookie).is_zero()
+    }
+
     fn dispatch(&mut self, hash: Option<u64>) -> Result<CookieStatus, ClewdrError> {
         self.reset();
-        if let Some(hash) = hash
-            && let Some(remembered) = self.sticky.get(hash)
-            && let Some(cookie) = self.valid.iter().find(|&c| c == &remembered)
-        {
-            // renew the sticky entry
-            let cookie = cookie.clone();
-            self.sticky.insert(hash, cookie.clone());
-            return Ok(cookie);
-        }
-        let cookie = self
-            .valid
-            .pop_front()
-            .ok_or(ClewdrError::NoCookieAvailable)?;
+        let preferred = hash.and_then(|h| self.sticky.get(h));
+        let index = preferred
+            .and_then(|saved| {
+                self.valid
+                    .iter()
+                    .position(|c| *c == saved && self.eligible(c))
+            })
+            .or_else(|| self.valid.iter().position(|c| self.eligible(c)));
+        let Some(cookie) = index.and_then(|i| self.valid.remove(i)) else {
+            let now = Utc::now().timestamp();
+            let soon = self
+                .valid
+                .iter()
+                .filter_map(|c| self.last_used.get(&c.cookie))
+                .map(|last| {
+                    let left = self.min_interval.saturating_sub(last.elapsed());
+                    now + i64::try_from(left.as_millis().div_ceil(1000))
+                        .unwrap_or(2)
+                        .max(1)
+                })
+                .chain(self.exhausted.iter().filter_map(|c| c.reset_time))
+                .min();
+            return Err(soon.map_or(ClewdrError::NoCookieAvailable, |until| {
+                ClewdrError::InvalidCookie {
+                    reason: Reason::TooManyRequest(until),
+                }
+            }));
+        };
+        self.last_used.insert(cookie.cookie.clone(), Instant::now());
         self.valid.push_back(cookie.clone());
-        if let Some(hash) = hash {
-            self.sticky.insert(hash, cookie.clone());
+        if let Some(h) = hash {
+            self.sticky.insert(h, cookie.clone());
         }
         Ok(cookie)
     }
@@ -280,29 +325,44 @@ impl PoolState {
             }
             return;
         };
+        // A late failure cannot resurrect an account removed during a turn.
+        if !self.valid.contains(&cookie) && !self.exhausted.contains(&cookie) {
+            return;
+        }
         match reason {
             Reason::NormalPro => {
                 return;
             }
             // Both carry a reset timestamp, so the cookie is only parked.
-            Reason::TooManyRequest(i) | Reason::Restricted(i) => {
+            Reason::TooManyRequest(at) | Reason::Restricted(at) => {
+                let now = Utc::now().timestamp();
+                // A reset that is not in the future is not a cooldown, it is a
+                // stale or skewed timestamp. Honouring it would put the cookie
+                // straight back into rotation, which is the replay the limit
+                // exists to prevent.
+                let cooldown = if at > now { at } else { now + 60 };
                 self.valid.retain(|c| *c != cookie);
-                cookie.reset_time = Some(i);
+                let previous = self
+                    .exhausted
+                    .take(&cookie)
+                    .and_then(|c| c.reset_time)
+                    .unwrap_or_default();
+                cookie.reset_time = Some(cooldown.max(previous));
                 cookie.reset_window_usage();
-                if !self.exhausted.insert(cookie) {
-                    return;
-                }
+                self.last_used.remove(&cookie.cookie);
+                self.exhausted.insert(cookie);
             }
             // Everything else retires the cookie for good.
             _ => {
                 self.valid.retain(|c| *c != cookie);
+                self.exhausted.remove(&cookie);
                 let mut removed = cookie.clone();
                 removed.reset_window_usage();
-                if !self
+                if self
                     .invalid
                     .insert(UselessCookie::new(removed.cookie.clone(), reason))
                 {
-                    return;
+                    self.last_used.remove(&cookie.cookie);
                 }
             }
         }
@@ -319,7 +379,17 @@ impl PoolState {
             warn!("Cookie already exists");
             return;
         }
-        self.valid.push_back(cookie);
+        // A cookie that arrives still cooling (restored config, imported
+        // account) must not be handed out before its deadline; it joins the
+        // cooling set, not the ready one.
+        if let Some(reset) = cookie.reset_time
+            && reset > Utc::now().timestamp()
+        {
+            self.exhausted.insert(cookie);
+        } else {
+            self.last_used.remove(&cookie.cookie);
+            self.valid.push_back(cookie);
+        }
         self.save();
         self.log();
     }
@@ -344,6 +414,7 @@ impl PoolState {
         found |= self.exhausted.remove(cookie) | self.invalid.remove(&useless);
 
         if found {
+            self.last_used.remove(&cookie.cookie);
             self.save();
             self.log();
             Ok(())
@@ -359,8 +430,6 @@ impl PoolState {
 ///
 /// Cheap to clone; every clone talks to the same [`PoolState`]. All critical
 /// sections are short and synchronous, so callers never await on the pool.
-static GLOBAL_POOL: std::sync::OnceLock<CookiePool> = std::sync::OnceLock::new();
-
 #[derive(Clone, Debug)]
 pub struct CookiePool {
     state: Arc<Mutex<PoolState>>,
@@ -376,13 +445,20 @@ impl CookiePool {
             state: Arc::new(Mutex::new(state)),
         };
         pool.spawn_reset_ticker();
-        let _ = GLOBAL_POOL.set(pool.clone());
         pool
     }
 
-    /// Процесс-глобальный пул: нужен хендлерам, которым State не отдаёт пул напрямую.
-    pub fn global() -> Option<&'static CookiePool> {
-        GLOBAL_POOL.get()
+    /// Local pacing is not an upstream outage and must not hide a model.
+    /// A genuine provider wait is checked separately by health and the catalog.
+    pub(crate) fn active_keys(&self, endpoint: &str) -> Vec<String> {
+        let mut state = self.lock();
+        state.reset();
+        state
+            .valid
+            .iter()
+            .filter(|c| state.active(c))
+            .map(|c| crate::providers::shared::availability::key(endpoint, &c.cookie))
+            .collect()
     }
 
     /// The pool is only ever poisoned by a panic in one of the short,
@@ -418,7 +494,60 @@ impl CookiePool {
     /// # Errors
     /// [`ClewdrError::NoCookieAvailable`] if the valid pool is empty.
     pub fn request(&self, cache_hash: Option<u64>) -> Result<CookieStatus, ClewdrError> {
+        // Claude Code and Web share the same upstream wait, including token counts.
+        if let Some(wait) = crate::providers::shared::availability::wait_for("claude") {
+            let deadline = Utc::now()
+                .timestamp()
+                .saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX));
+            return Err(ClewdrError::InvalidCookie {
+                reason: Reason::TooManyRequest(deadline),
+            });
+        }
         self.lock().dispatch(cache_hash)
+    }
+
+    /// Wait once, only for local pacing and never under the pool lock. Re-run
+    /// admission after waking, so a newer refusal or concurrent turn wins.
+    pub(crate) async fn request_paced(
+        &self,
+        hash: Option<u64>,
+    ) -> Result<CookieStatus, ClewdrError> {
+        let error = match self.request(hash) {
+            Ok(cookie) => return Ok(cookie),
+            Err(error) => error,
+        };
+        if crate::providers::shared::availability::wait_for("claude").is_some() {
+            return Err(error);
+        }
+        let spacing = {
+            let state = self.lock();
+            state
+                .valid
+                .iter()
+                .filter(|c| state.active(c))
+                .map(|c| state.spacing(c))
+                .min()
+        };
+        if let Some(wait) = spacing {
+            tokio::time::sleep(wait).await;
+            return self.request(hash);
+        }
+        Err(error)
+    }
+
+    /// Merge a completed turn into current counters instead of writing back a stale snapshot.
+    pub(crate) fn record_usage(
+        &self,
+        cookie: &CookieStatus,
+        input: u64,
+        output: u64,
+        family: crate::config::ModelFamily,
+    ) {
+        let mut state = self.lock();
+        if let Some(current) = state.valid.iter_mut().find(|c| *c == cookie) {
+            current.add_and_bucket_usage(input, output, family);
+            state.save();
+        }
     }
 
     /// Returns a cookie to the pool. `reason` retires or parks it; `None` just
@@ -468,6 +597,219 @@ mod sticky_tests {
             "b".repeat(6)
         );
         CookieStatus::new(&raw, None).expect("valid test cookie")
+    }
+
+    fn single_account() -> CookiePool {
+        CookiePool {
+            state: Arc::new(Mutex::new(PoolState {
+                valid: VecDeque::from([cookie('a')]),
+                exhausted: HashSet::new(),
+                invalid: HashSet::new(),
+                sticky: StickyCookies::new(),
+                last_used: HashMap::new(),
+                min_interval: Duration::from_millis(100),
+            })),
+        }
+    }
+
+    fn two_accounts() -> CookiePool {
+        let pool = single_account();
+        pool.lock().valid.push_back(cookie('b'));
+        pool
+    }
+
+    #[tokio::test]
+    async fn account_reset_429_parks_one_account_and_switches_the_next_turn() {
+        use crate::{error::CheckClaudeErr, providers::shared::availability as av};
+        let _isolation = av::CLAUDE_WAIT_TEST.lock().await;
+        av::clear_site_for_test("claude");
+        let pool = two_accounts();
+        let first = pool.request_paced(None).await.unwrap();
+        let reset = Utc::now().timestamp() + 900;
+        let raw = http::Response::builder()
+            .status(429)
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"error":{{"type":"rate_limit_error","message":"{{\"resetsAt\":{reset}}}"}}}}"#
+            ))
+            .unwrap();
+        let error = wreq::Response::from(raw).check_claude().await.unwrap_err();
+        assert!(av::observe_claude(
+            "claude",
+            &first,
+            "test-model",
+            &Err(error),
+            &pool
+        ));
+        // Only the refusing account is parked; the leaf itself stays ready.
+        assert!(av::wait_for("claude").is_none());
+        let next = pool.request_paced(None).await.unwrap();
+        assert_ne!(next, first);
+    }
+
+    #[tokio::test]
+    async fn unattributed_429_still_pauses_the_leaf_and_does_not_switch() {
+        use crate::{error::CheckClaudeErr, providers::shared::availability as av};
+        let _isolation = av::CLAUDE_WAIT_TEST.lock().await;
+        av::clear_site_for_test("claude");
+        let pool = two_accounts();
+        let first = pool.request_paced(None).await.unwrap();
+        let raw = http::Response::builder()
+            .status(429)
+            .header("retry-after", "300")
+            .body("{}")
+            .unwrap();
+        let error = wreq::Response::from(raw).check_claude().await.unwrap_err();
+        assert!(!av::observe_claude(
+            "claude",
+            &first,
+            "test-model",
+            &Err(error),
+            &pool
+        ));
+        assert!(av::wait_for("claude").is_some());
+        av::clear_site_for_test("claude");
+    }
+
+    #[tokio::test]
+    async fn spacing_and_real_cooldowns_have_different_wait_policies() {
+        let _isolation = crate::providers::shared::availability::CLAUDE_WAIT_TEST
+            .lock()
+            .await;
+        let pool = single_account();
+        let first = pool.lock().dispatch(None).unwrap();
+        let initial = pool.lock().last_used[&first.cookie];
+        let next = pool.request_paced(None).await.unwrap();
+        assert_eq!(next, first);
+        assert!(initial.elapsed() >= pool.lock().min_interval);
+        pool.return_cookie(
+            first,
+            Some(Reason::TooManyRequest(Utc::now().timestamp() + 600)),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), pool.request_paced(None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(ClewdrError::InvalidCookie {
+                reason: Reason::TooManyRequest(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn local_spacing_keeps_the_catalog_stable_but_exhaustion_hides_it() {
+        let pool = single_account();
+        let active = pool.active_keys("claude");
+        assert_eq!(active.len(), 1);
+        let c = pool.lock().dispatch(None).unwrap();
+        assert!(pool.lock().dispatch(None).is_err());
+        assert_eq!(pool.active_keys("claude"), active);
+        pool.return_cookie(
+            c,
+            Some(Reason::TooManyRequest(Utc::now().timestamp() + 500)),
+        );
+        assert!(pool.active_keys("claude").is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_event_accounts_usage_before_the_consumer_can_drop_it() {
+        use futures::StreamExt;
+        let pool = single_account();
+        let mut state = crate::claude_web_state::ClaudeWebState::new(pool.clone());
+        state.stream = true;
+        state.cookie = Some(cookie('a'));
+        state.usage.input_tokens = 13;
+        let raw = concat!(
+            "event: completion\ndata: {\"completion\":\"hello world\"}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let response = state
+            .transform_response(wreq::Response::from(http::Response::new(raw)))
+            .await
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("message_stop") {
+                drop(stream);
+                let usage = &pool.lock().valid[0].lifetime_usage;
+                assert_eq!(usage.total_input_tokens, 13);
+                assert!(usage.total_output_tokens > 0);
+                return;
+            }
+        }
+        panic!("missing terminal frame");
+    }
+
+    #[tokio::test]
+    async fn refusal_without_json_cannot_keep_the_account_ready() {
+        use crate::error::CheckClaudeErr;
+        for status in [401, 403] {
+            let pool = single_account();
+            let raw = http::Response::builder()
+                .status(status)
+                .body("refused")
+                .unwrap();
+            let error = wreq::Response::from(raw).check_claude().await.unwrap_err();
+            let _ = crate::providers::shared::availability::observe_claude(
+                "claude",
+                &cookie('a'),
+                "test-model",
+                &Err(error),
+                &pool,
+            );
+            assert!(pool.active_keys("claude").is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn spacing_rotates_and_never_uses_an_exhausted_cookie() {
+        let mut state = PoolState {
+            valid: VecDeque::from([cookie('a'), cookie('b')]),
+            exhausted: HashSet::from([CookieStatus {
+                reset_time: Some(Utc::now().timestamp() + 3600),
+                ..cookie('c')
+            }]),
+            invalid: HashSet::new(),
+            sticky: StickyCookies::new(),
+            last_used: HashMap::new(),
+            min_interval: Duration::from_secs(2),
+        };
+        assert_eq!(state.dispatch(Some(1)).unwrap(), cookie('a'));
+        assert_eq!(state.dispatch(Some(1)).unwrap(), cookie('b'));
+        assert!(matches!(
+            state.dispatch(None),
+            Err(ClewdrError::InvalidCookie {
+                reason: Reason::TooManyRequest(_)
+            })
+        ));
+        state.last_used.clear();
+        assert_eq!(state.dispatch(Some(1)).unwrap(), cookie('b'));
+    }
+
+    #[tokio::test]
+    async fn quota_overrides_stickiness_and_honors_the_latest_deadline() {
+        let mut state = PoolState {
+            valid: VecDeque::from([cookie('a'), cookie('b')]),
+            exhausted: HashSet::new(),
+            invalid: HashSet::new(),
+            sticky: StickyCookies::new(),
+            last_used: HashMap::new(),
+            min_interval: Duration::ZERO,
+        };
+        let first = state.dispatch(Some(7)).unwrap();
+        let deadline = Utc::now().timestamp() + 7200;
+        state.collect(first.clone(), Some(Reason::TooManyRequest(deadline)));
+        state.collect(first.clone(), Some(Reason::TooManyRequest(deadline - 50)));
+        assert_eq!(state.dispatch(Some(7)).unwrap(), cookie('b'));
+        state.collect(cookie('b'), Some(Reason::TooManyRequest(deadline + 60)));
+        assert!(
+            matches!(state.dispatch(None),Err(ClewdrError::InvalidCookie{reason:Reason::TooManyRequest(until)}) if until==deadline)
+        );
+        let mut expired = state.exhausted.take(&first).unwrap();
+        expired.reset_time = Some(Utc::now().timestamp());
+        state.exhausted.insert(expired);
+        assert_eq!(state.dispatch(None).unwrap(), first);
     }
 
     #[test]

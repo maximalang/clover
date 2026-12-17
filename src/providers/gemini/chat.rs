@@ -4,17 +4,12 @@
 //! does: the message list is flattened into one prompt, the tool instructions are
 //! appended to it, and calls are read back out of the answer by the shared bridge.
 //!
-//! Streaming is honest about its limits: the wire reads the frame stream to its end
-//! and returns the finished answer, so a streaming client receives one frame plus
-//! `[DONE]`. Slicing the text to fake chunks would put words in a different order
-//! than the model said them.
+//! Emit upstream text incrementally. Tool syntax is parsed after the full
+//! answer, before any potentially executable content is returned.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::{
-    Json,
-    response::{IntoResponse, Response, sse::{Event, Sse}},
-};
+use axum::response::{IntoResponse, Response};
 
 use crate::{
     config::CLEWDR_CONFIG,
@@ -23,14 +18,15 @@ use crate::{
             config::GeminiAccount,
             error::GeminiError,
             models::{self, GeminiModel},
-            web::Session,
+            web::{self, Session},
         },
-        shared::toolbridge::{ToolConfig, render_messages},
+        shared::{
+            availability as health,
+            completion::Turn,
+            toolbridge::{ToolConfig, render_messages},
+        },
     },
-    types::openai::{
-        ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, MessageContent,
-        Usage,
-    },
+    types::openai::ChatCompletionRequest,
 };
 
 /// Which account serves the next request, so a pool is used rather than the first
@@ -38,27 +34,10 @@ use crate::{
 static NEXT_ACCOUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Axum-facing entry: resolves, calls, and turns any failure into an OpenAI error.
-/// Последний известный результат авторизации Gemini: после `Auth` модели листа
-/// не показываются, пока запрос снова не пройдёт.
-static AUTH_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// `true` — все последние обращения к Gemini падали с ошибкой авторизации.
-pub fn last_auth_failed() -> bool {
-    AUTH_DEAD.load(Ordering::Relaxed)
-}
-
 pub async fn dispatch(request: ChatCompletionRequest) -> Response {
     match serve(request).await {
-        Ok(response) => {
-            AUTH_DEAD.store(false, Ordering::Relaxed);
-            response
-        }
-        Err(error) => {
-            if matches!(error, GeminiError::Auth { .. }) {
-                AUTH_DEAD.store(true, Ordering::Relaxed);
-            }
-            error.into_response()
-        }
+        Ok(response) => response,
+        Err(e) => e.into_response(),
     }
 }
 
@@ -73,8 +52,8 @@ fn accounts() -> Vec<GeminiAccount> {
 }
 
 async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> {
-    let model: &'static GeminiModel = models::resolve(&request.model).ok_or_else(|| {
-        GeminiError::BadRequest {
+    let model: &'static GeminiModel =
+        models::resolve(&request.model).ok_or_else(|| GeminiError::BadRequest {
             detail: format!(
                 "{} is not a Gemini model; served ids are: {}",
                 request.model,
@@ -84,20 +63,20 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> 
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-        }
-    })?;
+        })?;
     let config = ToolConfig::from_request(
         request.tools.as_ref(),
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
     )
-    .map_err(|error| GeminiError::BadRequest { detail: error.to_string() })?;
+    .map_err(|error| GeminiError::BadRequest {
+        detail: error.to_string(),
+    })?;
 
     let configured = accounts();
     if configured.is_empty() {
         return Err(GeminiError::NoAccount {
-            detail: "no gemini account is configured; add one with POST /api/accounts"
-                .to_string(),
+            detail: "no gemini account is configured; add one with POST /api/accounts".to_string(),
         });
     }
     // Kill-switch: while it is on for this leaf, only accounts that leave through an
@@ -112,91 +91,62 @@ async fn serve(request: ChatCompletionRequest) -> Result<Response, GeminiError> 
             detail: crate::config::ClewdrConfig::kill_switch_message("gemini"),
         });
     }
-    let account = &eligible[pick_account(eligible.len())];
-    if model.advanced && !account.advanced {
-        return Err(GeminiError::PlanRequired { model: model.id.to_string() });
+    if request.has_non_text_content() {
+        return Err(GeminiError::BadRequest {
+            detail: "this endpoint only supports text".into(),
+        });
     }
-
-    // Tools are described in the prompt because the site has no `tools` field.
+    let mut eligible = eligible;
+    eligible.retain(|a| !model.advanced || a.advanced);
+    if eligible.is_empty() {
+        return Err(GeminiError::PlanRequired {
+            model: model.id.into(),
+        });
+    }
     let prompt = config.inject(&render_messages(&request.messages));
+    let (index, key, guard) = health::select(
+        "gemini",
+        &eligible,
+        pick_account(eligible.len()),
+        None,
+        |account| health::key("gemini", &account.cookie),
+    )
+    .map_err(|wait| match wait {
+        Some(wait) => GeminiError::RateLimited {
+            detail: "eligible accounts are on cooldown".into(),
+            retry_after: Some(wait),
+        },
+        None => GeminiError::NoAccount {
+            detail: "no active account; check sign-in".into(),
+        },
+    })?;
+    let account = &eligible[index];
     let session = Session {
-        label: account.display_name().to_string(),
+        label: account.display_name().to_owned(),
         cookie: account.cookie.clone(),
         auth_user: account.auth_user.clone(),
         egress: account.egress.clone(),
     };
-    let answer = session.ask(model, &prompt).await?;
-
-    let parsed = config.parse(&answer);
-    let text = parsed.text;
-    let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
-    let message = ChatMessage {
-        role: "assistant".to_string(),
-        content,
-        name: None,
-        tool_calls: (!parsed.calls.is_empty()).then_some(parsed.calls),
-        tool_call_id: None,
-    };
-    let finish = if message.tool_calls.is_some() { "tool_calls" } else { "stop" };
-    let prompt_tokens = crate::providers::grok::stream::estimate_tokens(&prompt);
-    let completion_tokens = crate::providers::grok::stream::estimate_tokens(&text);
-    let body = ChatCompletionResponse {
-        id: format!("chatcmpl-gemini-{}", uuid::Uuid::new_v4().simple()),
-        object: "chat.completion".to_string(),
-        created: now_seconds(),
-        model: model.id.to_string(),
-        choices: vec![ChatChoice {
-            index: 0,
-            message: message.clone(),
-            finish_reason: Some(finish.to_string()),
-        }],
-        usage: Some(Usage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-        }),
-    };
-
-    if request.stream.unwrap_or(false) {
-        return Ok(streamed(&body));
-    }
-    Ok(Json(body).into_response())
-}
-
-/// Unix seconds, for the `created` field.
-fn now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default()
-}
-
-/// Emits the finished answer as a single SSE frame plus `[DONE]`.
-fn streamed(body: &ChatCompletionResponse) -> Response {
-    let Some(choice) = body.choices.first() else {
-        return GeminiError::Upstream { detail: "no choices in the answer".to_string() }
-            .into_response();
-    };
-    let chunk = serde_json::json!({
-        "id": body.id,
-        "object": "chat.completion.chunk",
-        "created": body.created,
-        "model": body.model,
-        "choices": [{ "index": 0, "delta": choice.message, "finish_reason": choice.finish_reason }],
-    });
-    let done = serde_json::json!({
-        "id": body.id,
-        "object": "chat.completion.chunk",
-        "created": body.created,
-        "model": body.model,
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": choice.finish_reason }],
-    });
-    let frames: Vec<Result<Event, std::convert::Infallible>> = vec![
-        Ok(Event::default().data(chunk.to_string())),
-        Ok(Event::default().data(done.to_string())),
-        Ok(Event::default().data("[DONE]")),
-    ];
-    Sse::new(futures::stream::iter(frames)).into_response()
+    let response = session
+        .ask(model, &prompt)
+        .await
+        .inspect_err(|error| match error {
+            GeminiError::Auth { .. } => {
+                health::pause(&key, None);
+                Session::forget_params(&key);
+            }
+            GeminiError::RateLimited { retry_after, .. } => {
+                health::pause_site("gemini", *retry_after);
+            }
+            _ => health::invalidate(&key, model.id),
+        })?;
+    let turn = Turn::new(model.id, config, &prompt, &request);
+    Ok(turn
+        .reply(web::pieces(response, key.clone(), model.id), move |_| {
+            health::confirm(&key, model.id);
+            drop(guard);
+        })
+        .await)
 }
 
 #[cfg(test)]
@@ -208,7 +158,10 @@ mod tests {
         assert_eq!(pick_account(1), 0);
         let first = pick_account(3);
         let second = pick_account(3);
-        assert_ne!(first, second, "a pool of three must not always pick the same one");
+        assert_ne!(
+            first, second,
+            "a pool of three must not always pick the same one"
+        );
     }
 
     #[test]

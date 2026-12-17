@@ -70,9 +70,10 @@ where
         .into_iter()
         .map(|(k, v)| (k.as_ref().to_string(), v.into()))
         .collect();
-    let ordered = ENV_PREFIXES
-        .iter()
-        .flat_map(|prefix| vars.iter().map(move |(k, v)| (*prefix, k.as_str(), v.as_str())));
+    let ordered = ENV_PREFIXES.iter().flat_map(|prefix| {
+        vars.iter()
+            .map(move |(k, v)| (*prefix, k.as_str(), v.as_str()))
+    });
     for (prefix, key, raw) in ordered {
         let Some(key) = strip_prefix(prefix, key) else {
             continue;

@@ -81,7 +81,10 @@ pub enum GrokError {
 impl GrokError {
     /// Builds a `400` with a stable code.
     pub fn bad_request(message: impl Into<String>, code: &'static str) -> Self {
-        Self::BadRequest { message: message.into(), code }
+        Self::BadRequest {
+            message: message.into(),
+            code,
+        }
     }
 
     /// Whether retrying the same request can plausibly succeed.
@@ -91,7 +94,10 @@ impl GrokError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::RateLimit { .. } | Self::Congestion { .. } | Self::Timeout | Self::Transport { .. } => true,
+            Self::RateLimit { .. }
+            | Self::Congestion { .. }
+            | Self::Timeout
+            | Self::Transport { .. } => true,
             Self::Upstream { code, .. } => code.is_none_or(|c| (500..600).contains(&c)),
             _ => false,
         }
@@ -170,9 +176,12 @@ impl GrokError {
             Self::Congestion { retry_after } => {
                 let wait = retry_after.map_or(0, |w| w.as_secs().max(1));
                 if wait > 0 {
-                    format!("grok.com is under global load (free tier is deprioritised); retry in {wait}s")
+                    format!(
+                        "grok.com is under global load (free tier is deprioritised); retry in {wait}s"
+                    )
                 } else {
-                    "grok.com is under global load (free tier is deprioritised); retry later".to_string()
+                    "grok.com is under global load (free tier is deprioritised); retry later"
+                        .to_string()
                 }
             }
             Self::AntiBot => {
@@ -203,8 +212,12 @@ impl IntoResponse for GrokError {
         let status = self.status();
         let body = ErrorResponse::new(self.kind_name(), Some(self.code_name()), self.message());
         let mut response = (status, Json(body)).into_response();
-        if let GrokError::RateLimit { retry_after: Some(wait) }
-        | GrokError::Congestion { retry_after: Some(wait) } = self
+        if let GrokError::RateLimit {
+            retry_after: Some(wait),
+        }
+        | GrokError::Congestion {
+            retry_after: Some(wait),
+        } = self
         {
             let seconds = wait.as_secs().max(1).to_string();
             if let Ok(value) = HeaderValue::from_str(&seconds) {
@@ -221,23 +234,56 @@ mod tests {
 
     #[test]
     fn auth_and_antibot_are_not_retryable() {
-        assert!(!GrokError::Auth { account: "a".into() }.is_retryable());
+        assert!(
+            !GrokError::Auth {
+                account: "a".into()
+            }
+            .is_retryable()
+        );
         assert!(!GrokError::AntiBot.is_retryable());
-        assert!(!GrokError::Quota { account: "a".into() }.is_retryable());
+        assert!(
+            !GrokError::Quota {
+                account: "a".into()
+            }
+            .is_retryable()
+        );
     }
 
     #[test]
     fn transport_rate_limit_and_5xx_are_retryable() {
         assert!(GrokError::Timeout.is_retryable());
-        assert!(GrokError::Transport { detail: "eof".into() }.is_retryable());
+        assert!(
+            GrokError::Transport {
+                detail: "eof".into()
+            }
+            .is_retryable()
+        );
         assert!(GrokError::RateLimit { retry_after: None }.is_retryable());
-        assert!(GrokError::Upstream { message: "boom".into(), code: Some(502) }.is_retryable());
-        assert!(!GrokError::Upstream { message: "no".into(), code: Some(400) }.is_retryable());
+        assert!(
+            GrokError::Upstream {
+                message: "boom".into(),
+                code: Some(502)
+            }
+            .is_retryable()
+        );
+        assert!(
+            !GrokError::Upstream {
+                message: "no".into(),
+                code: Some(400)
+            }
+            .is_retryable()
+        );
     }
 
     #[test]
     fn statuses_do_not_collapse_into_500() {
-        assert_eq!(GrokError::Auth { account: "a".into() }.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            GrokError::Auth {
+                account: "a".into()
+            }
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(GrokError::AntiBot.status(), StatusCode::FORBIDDEN);
         assert_eq!(GrokError::Timeout.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
@@ -248,7 +294,10 @@ mod tests {
 
     #[test]
     fn messages_never_leak_account_secrets() {
-        let message = GrokError::Auth { account: "acc-1".into() }.message();
+        let message = GrokError::Auth {
+            account: "acc-1".into(),
+        }
+        .message();
         assert!(message.contains("acc-1"));
         assert!(!message.to_lowercase().contains("sso="));
     }

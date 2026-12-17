@@ -10,10 +10,10 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer};
 
 use crate::{
     api::{
-        api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web, api_delete_account,
-        api_delete_cookie, api_get_accounts, api_get_config, api_get_cookies, api_get_models, api_patch_account,
-        api_get_state, api_health, api_leaf_enabled, api_leaf_kill, api_oai_chat, api_post_account,
-        api_post_config, api_post_cookie, api_version,
+        api_auth, api_claude_code, api_claude_code_count_tokens, api_claude_web,
+        api_delete_account, api_delete_cookie, api_get_accounts, api_get_config, api_get_cookies,
+        api_get_models, api_get_state, api_health, api_leaf_enabled, api_leaf_kill, api_oai_chat,
+        api_patch_account, api_post_account, api_post_config, api_post_cookie, api_version,
     },
     middleware::{
         RequireAdminAuth, RequireBearerAuth, RequireFlexibleAuth,
@@ -26,7 +26,7 @@ use crate::{
 /// `RouterBuilder` for the application
 pub struct RouterBuilder {
     claude_providers: ClaudeProviders,
-    cookie_pool: CookiePool,
+    pub(crate) cookie_pool: CookiePool,
     inner: Router,
 }
 
@@ -105,10 +105,7 @@ impl RouterBuilder {
         let cookie_router = Router::new()
             .route("/cookies", get(api_get_cookies))
             .route("/cookie", delete(api_delete_cookie).post(api_post_cookie))
-            .route(
-                "/accounts",
-                get(api_get_accounts).post(api_post_account),
-            )
+            .route("/accounts", get(api_get_accounts).post(api_post_account))
             .route(
                 "/accounts/{provider}/{id}",
                 delete(api_delete_account).patch(api_patch_account),
@@ -142,7 +139,10 @@ impl RouterBuilder {
     fn route_claude_web_oai_endpoints(mut self) -> Self {
         let router = Router::new()
             .route("/v1/chat/completions", post(api_oai_chat))
-            .route("/v1/models", get(api_get_models))
+            .route(
+                "/v1/models",
+                get(api_get_models).with_state(self.cookie_pool.clone()),
+            )
             .layer(
                 ServiceBuilder::new()
                     .layer(from_extractor::<RequireBearerAuth>())
@@ -160,7 +160,10 @@ impl RouterBuilder {
     fn route_claude_code_oai_endpoints(mut self) -> Self {
         let router = Router::new()
             .route("/code/v1/chat/completions", post(api_claude_code))
-            .route("/code/v1/models", get(api_get_models))
+            .route(
+                "/code/v1/models",
+                get(crate::api::api_get_code_models).with_state(self.cookie_pool.clone()),
+            )
             .layer(
                 ServiceBuilder::new()
                     .layer(from_extractor::<RequireBearerAuth>())

@@ -121,7 +121,6 @@ pub fn build_http_client(proxy: Option<&Proxy>, emulation: Profile) -> Result<Cl
 /// Timezone for the API
 pub const TIME_ZONE: &str = "America/New_York";
 
-
 /// Re-wrap an upstream response as an axum response, preserving status,
 /// headers and the body stream.
 ///
@@ -180,14 +179,17 @@ mod tests {
         // Guards against a refactor silently reshuffling every existing account's
         // fingerprint, which is the one thing that must never happen: an account
         // that changes fingerprint looks like a stolen session.
-        assert_eq!(profile_name_for_account("sessionKey=synthetic-seed-for-profile-tests"), {
-            let hash = "sessionKey=synthetic-seed-for-profile-tests"
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-                });
-            ACCOUNT_PROFILE_NAMES[(hash % 4) as usize]
-        });
+        assert_eq!(
+            profile_name_for_account("sessionKey=synthetic-seed-for-profile-tests"),
+            {
+                let hash = "sessionKey=synthetic-seed-for-profile-tests"
+                    .bytes()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                    });
+                ACCOUNT_PROFILE_NAMES[(hash % 4) as usize]
+            }
+        );
     }
 
     #[test]

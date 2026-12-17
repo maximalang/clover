@@ -3,12 +3,11 @@ use axum::{
     Json,
     response::{IntoResponse, Sse, sse::Event as SseEvent},
 };
-use colored::Colorize;
 use eventsource_stream::Eventsource;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use http::header::{ACCEPT, USER_AGENT};
 use snafu::{GenerateImplicitData, ResultExt};
-use tracing::{Instrument, error, info};
+use tracing::{Instrument, info};
 use wreq::Method;
 
 use super::{cch, headers::api_request};
@@ -70,14 +69,10 @@ impl ClaudeCodeState {
         &mut self,
         p: CreateMessageParams,
     ) -> Result<axum::response::Response, ClewdrError> {
-        for i in 0..=CLEWDR_CONFIG.load().max_retries {
-            if i > 0 {
-                info!("[RETRY] attempt: {}", i.to_string().green());
-            }
+        let model = p.model.clone();
+        for _ in 0..=CLEWDR_CONFIG.load().max_retries {
             let mut state = self.to_owned();
-            let p = p.clone();
-
-            let cookie = state.request_cookie()?;
+            let cookie = state.request_cookie().await?;
             let retry = async {
                 match state.check_token() {
                     TokenStatus::None => {
@@ -99,29 +94,26 @@ impl ClaudeCodeState {
                         msg: "No access token found in cookie",
                     });
                 };
-                state.send_chat(access_token.access_token.clone(), p).await
+                state
+                    .send_chat(access_token.access_token.clone(), p.clone())
+                    .await
             }
             .instrument(tracing::info_span!(
                 "claude_code",
                 "cookie" = cookie.cookie.mask()
             ));
-            match retry.await {
-                Ok(res) => {
-                    return Ok(res);
-                }
-                Err(e) => {
-                    error!(
-                        "[{}] {}",
-                        state.cookie.as_ref().unwrap().cookie.mask().green(),
-                        e
-                    );
-                    // 429 error
-                    if let ClewdrError::InvalidCookie { reason } = e {
-                        state.return_cookie(Some(reason.clone()));
-                        continue;
-                    }
-                    return Err(e);
-                }
+            let result = retry.await;
+            let may_retry = crate::providers::shared::availability::observe_claude(
+                "code",
+                &cookie,
+                &model,
+                &result,
+                &state.cookie_pool,
+            );
+            match result {
+                Ok(response) => return Ok(response),
+                Err(_) if may_retry => {}
+                Err(error) => return Err(error),
             }
         }
         Err(ClewdrError::TooManyRetries)
@@ -139,7 +131,8 @@ impl ClaudeCodeState {
     ) -> Result<axum::response::Response, ClewdrError> {
         let model_family = Self::classify_model(&p.model);
         let response = self.execute_claude_request(&access_token, &p).await?;
-        self.handle_success_response(response, model_family).await
+        self.handle_success_response(response, model_family, p.model.clone())
+            .await
     }
 
     async fn execute_claude_request(
@@ -244,70 +237,51 @@ impl ClaudeCodeState {
         p: CreateMessageParams,
         for_web: bool,
     ) -> Result<axum::response::Response, ClewdrError> {
-        for i in 0..=CLEWDR_CONFIG.load().max_retries {
-            if i > 0 {
-                info!("[TOKENS][RETRY] attempt: {}", i.to_string().green());
-            }
-            let mut state = self.to_owned();
-            let p = p.clone();
+        let mut state = self.to_owned();
 
-            let cookie = state.request_cookie()?;
-            let web_attempt_allowed = CLEWDR_CONFIG.load().enable_web_count_tokens;
-            let cookie_disallows = matches!(cookie.count_tokens_allowed, Some(false));
-            if cookie_disallows || (for_web && !web_attempt_allowed) {
-                if cookie_disallows {
-                    state.persist_count_tokens_allowed(false);
-                }
-                return Ok(Self::local_count_tokens_response(&p));
+        let cookie = state.request_cookie().await?;
+        let web_attempt_allowed = CLEWDR_CONFIG.load().enable_web_count_tokens;
+        let cookie_disallows = matches!(cookie.count_tokens_allowed, Some(false));
+        if cookie_disallows || (for_web && !web_attempt_allowed) {
+            if cookie_disallows {
+                state.persist_count_tokens_allowed(false);
             }
-            let retry = async {
-                match state.check_token() {
-                    TokenStatus::None => {
-                        info!("No token found, requesting new token");
-                        let org = state.get_organization().await?;
-                        let code_res = state.exchange_code(&org).await?;
-                        state.exchange_token(code_res).await?;
-                    }
-                    TokenStatus::Expired => {
-                        info!("Token expired, refreshing token");
-                        state.refresh_token().await?;
-                    }
-                    TokenStatus::Valid => {
-                        info!("Token is valid, proceeding with count_tokens");
-                    }
-                }
-                let Some(access_token) = state.cookie.as_ref().and_then(|c| c.token.clone()) else {
-                    return Err(ClewdrError::UnexpectedNone {
-                        msg: "No access token found in cookie",
-                    });
-                };
-                state
-                    .perform_count_tokens(access_token.access_token.clone(), p, for_web)
-                    .await
-            }
-            .instrument(tracing::info_span!(
-                "claude_code_tokens",
-                "cookie" = cookie.cookie.mask()
-            ));
-            match retry.await {
-                Ok(res) => {
-                    return Ok(res);
-                }
-                Err(e) => {
-                    error!(
-                        "[{}][TOKENS] {}",
-                        state.cookie.as_ref().unwrap().cookie.mask().green(),
-                        e
-                    );
-                    if let ClewdrError::InvalidCookie { reason } = e {
-                        state.return_cookie(Some(reason.clone()));
-                        continue;
-                    }
-                    return Err(e);
-                }
-            }
+            return Ok(Self::local_count_tokens_response(&p));
         }
-        Err(ClewdrError::TooManyRetries)
+        let retry = async {
+            match state.check_token() {
+                TokenStatus::None => {
+                    info!("No token found, requesting new token");
+                    let org = state.get_organization().await?;
+                    let code_res = state.exchange_code(&org).await?;
+                    state.exchange_token(code_res).await?;
+                }
+                TokenStatus::Expired => {
+                    info!("Token expired, refreshing token");
+                    state.refresh_token().await?;
+                }
+                TokenStatus::Valid => {
+                    info!("Token is valid, proceeding with count_tokens");
+                }
+            }
+            let Some(access_token) = state.cookie.as_ref().and_then(|c| c.token.clone()) else {
+                return Err(ClewdrError::UnexpectedNone {
+                    msg: "No access token found in cookie",
+                });
+            };
+            state
+                .perform_count_tokens(access_token.access_token.clone(), p, for_web)
+                .await
+        }
+        .instrument(tracing::info_span!(
+            "claude_code_tokens",
+            "cookie" = cookie.cookie.mask()
+        ));
+        let result = retry.await;
+        if let Err(ClewdrError::InvalidCookie { reason }) = &result {
+            state.return_cookie(Some(reason.clone()));
+        }
+        result
     }
 
     async fn perform_count_tokens(
@@ -343,10 +317,11 @@ impl ClaudeCodeState {
         &mut self,
         response: wreq::Response,
         model_family: ModelFamily,
+        model: String,
     ) -> Result<axum::response::Response, ClewdrError> {
         if self.stream {
             // Stream pass-through while accumulating output token usage from message_delta events
-            return Ok(self.forward_stream_with_usage(response, model_family));
+            return Ok(self.forward_stream_with_usage(response, model_family, model));
         }
         let (resp, usage_pair) = Self::materialize_non_stream_response(response).await?;
         let (input, output) = usage_pair.unwrap_or((u64::from(self.usage.input_tokens), 0));
@@ -371,51 +346,61 @@ impl ClaudeCodeState {
         &mut self,
         response: wreq::Response,
         family: ModelFamily,
+        model: String,
     ) -> axum::response::Response {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering},
-        };
-
         let input_tokens = u64::from(self.usage.input_tokens);
-        let output_sum = Arc::new(AtomicU64::new(0));
         let handle = self.cookie_pool.clone();
         let cookie = self.cookie.clone();
 
-        let osum = output_sum.clone();
-        let stream = response.bytes_stream().eventsource().map_ok(move |event| {
-            // accumulate output tokens from message_delta usage if present
-            if let Ok(parsed) = serde_json::from_str::<anthropic_wire::StreamEvent>(&event.data) {
-                match parsed {
-                    anthropic_wire::StreamEvent::MessageDelta { usage: Some(u), .. } => {
-                        osum.fetch_add(u64::from(u.output_tokens), Ordering::Relaxed);
-                    }
-                    anthropic_wire::StreamEvent::MessageStop => {
-                        // on stream completion, persist totals asynchronously
-                        if let (Some(cookie), handle) = (cookie.clone(), handle.clone()) {
-                            let total_out = osum.load(Ordering::Relaxed);
-                            let mut c = cookie.clone();
-                            tokio::spawn(async move {
-                                // Update period boundaries if needed, then accumulate
-                                ClaudeCodeState::update_cookie_boundaries_if_due(&mut c, &handle)
-                                    .await;
-                                c.add_and_bucket_usage(input_tokens, total_out, family);
-                                handle.return_cookie(c, None);
-                            });
-                        }
-                    }
-                    _ => {}
+        let stream = async_stream::stream! {
+            let mut output_tokens = 0u64;
+            let upstream = response.bytes_stream().eventsource();
+            futures::pin_mut!(upstream);
+            while let Some(item) = upstream.next().await {
+                let event = match item {
+                    Ok(event) => event,
+                    Err(error) => { yield Err(error); break; }
+                };
+                if crate::error::claude_stream_limit(&event.data).is_some() {
+                    yield Ok(SseEvent::default().event("error").data(crate::error::CLAUDE_LIMIT_FRAME));
+                    break;
                 }
+                // accumulate output tokens from message_delta usage if present
+                if let Ok(parsed) = serde_json::from_str::<anthropic_wire::StreamEvent>(&event.data) {
+                    match parsed {
+                        anthropic_wire::StreamEvent::MessageDelta { usage: Some(u), .. } => {
+                            output_tokens = u64::from(u.output_tokens);
+                        }
+                        anthropic_wire::StreamEvent::MessageStop => {
+                            // on stream completion, persist totals asynchronously
+                            if let (Some(cookie), handle) = (cookie.clone(), handle.clone()) {
+                                crate::providers::shared::availability::confirm_claude(
+                                    "code", &cookie, &model,
+                                );
+                                let total_out = output_tokens;
+                                let mut c = cookie.clone();
+                                tokio::spawn(async move {
+                                    // Update period boundaries if needed, then accumulate
+                                    ClaudeCodeState::update_cookie_boundaries_if_due(&mut c, &handle)
+                                        .await;
+                                    c.add_and_bucket_usage(input_tokens, total_out, family);
+                                    handle.return_cookie(c, None);
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // mirror upstream SSE event unchanged
+                let e = SseEvent::default().event(event.event).id(event.id);
+                let e = if let Some(retry) = event.retry {
+                    e.retry(retry)
+                } else {
+                    e
+                };
+                yield Ok(e.data(event.data));
             }
-            // mirror upstream SSE event unchanged
-            let e = SseEvent::default().event(event.event).id(event.id);
-            let e = if let Some(retry) = event.retry {
-                e.retry(retry)
-            } else {
-                e
-            };
-            e.data(event.data)
-        });
+        };
 
         Sse::new(stream)
             .keep_alive(axum::response::sse::KeepAlive::default())

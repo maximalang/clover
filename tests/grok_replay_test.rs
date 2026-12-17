@@ -11,12 +11,14 @@
 
 use std::path::PathBuf;
 
-use clover::providers::grok::{
-    error::GrokError,
-    stream::{Assembler, Emission, parse_frame},
-    tools::ToolConfig,
+use clover::{
+    providers::grok::{
+        error::GrokError,
+        stream::{Assembler, Emission, parse_frame},
+        tools::ToolConfig,
+    },
+    types::openai::{FunctionDefinition, Tool},
 };
-use clover::types::openai::{FunctionDefinition, Tool};
 
 /// Loads a fixture, one frame per line.
 fn frames(name: &str) -> Vec<String> {
@@ -105,7 +107,10 @@ fn plain_answer_replays_to_the_same_text_without_doubling_it() {
     assert_eq!(assembler.text(), "Perm is cold");
     assert!(calls_of(&emitted).is_empty());
     assert_eq!(finish_of(&emitted), Some("stop"));
-    assert!(emitted.contains(&Emission::Role), "the first chunk must open the role");
+    assert!(
+        emitted.contains(&Emission::Role),
+        "the first chunk must open the role"
+    );
 }
 
 #[test]
@@ -118,13 +123,19 @@ fn tool_call_replays_to_a_call_and_never_leaks_the_xml() {
     assert_eq!(calls[0].function.arguments, r#"{"city":"Perm"}"#);
     assert_eq!(calls[0].r#type.as_deref(), Some("function"));
     assert!(
-        calls[0].id.as_deref().is_some_and(|id| id.starts_with("call_")),
+        calls[0]
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("call_")),
         "calls need an id a tool result can quote"
     );
 
     let streamed = text_of(&emitted);
     assert_eq!(streamed, "Checking the forecast.");
-    assert!(!streamed.contains("<tool_call"), "markup must never reach the client: {streamed}");
+    assert!(
+        !streamed.contains("<tool_call"),
+        "markup must never reach the client: {streamed}"
+    );
     assert!(!assembler.text().contains("<tool_call"));
 
     assert_eq!(finish_of(&emitted), Some("tool_calls"));
@@ -158,11 +169,15 @@ fn fixtures_start_with_a_session_and_end_with_done() {
     for name in ["stream-text.jsonl", "stream-toolcall.jsonl"] {
         let lines = frames(name);
         assert!(
-            lines.first().is_some_and(|line| line.contains("session.created")),
+            lines
+                .first()
+                .is_some_and(|line| line.contains("session.created")),
             "{name} must open with session.created"
         );
         assert!(
-            lines.last().is_some_and(|line| line.contains("response.done")),
+            lines
+                .last()
+                .is_some_and(|line| line.contains("response.done")),
             "{name} must end with response.done"
         );
     }

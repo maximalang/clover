@@ -1,6 +1,6 @@
 [package]
 name = "clover"
-version = "0.13.8"
+version = "0.14.0"
 edition = "2024"
 license = "AGPL-3.0"
 # The binary is not a library anyone installs from the registry, and an
@@ -55,6 +55,7 @@ include_dir = { version = "0.7", optional = true }
 mimalloc = { version = "0.1" }
 regex = "1"
 self-replace = { version = "1", optional = true }
+semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Nothing else in the tree depends on sha2 since oauth2 went, so this is no
@@ -125,14 +126,6 @@ features = [
   "ws",
 ]
 
-[dependencies.zip]
-version = "8"
-default-features = false
-features = [
-  "deflate",
-]
-optional = true
-
 [target."cfg(windows)".dependencies]
 enable-ansi-support = "0.3"
 
@@ -140,7 +133,7 @@ enable-ansi-support = "0.3"
 default = ["external-resource", "portable"]
 embed-resource = ["dep:include_dir", "dep:tower-serve-static"]
 external-resource = ["tower-http/fs"]
-portable = ["dep:self-replace", "dep:tempfile", "dep:zip"]
+portable = ["dep:self-replace", "dep:tempfile", "dep:semver"]
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 xdg = ["dep:etcetera"]
 

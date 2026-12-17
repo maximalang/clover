@@ -94,7 +94,11 @@ pub fn resolve(model: &str) -> Option<&'static GeminiModel> {
     MODELS
         .iter()
         .find(|candidate| candidate.id == wanted)
-        .or_else(|| MODELS.iter().find(|candidate| candidate.id == DEFAULT_MODEL))
+        .or_else(|| {
+            MODELS
+                .iter()
+                .find(|candidate| candidate.id == DEFAULT_MODEL)
+        })
 }
 
 #[cfg(test)]
@@ -104,7 +108,8 @@ mod tests {
     #[test]
     fn every_advertised_id_resolves_to_itself() {
         for model in MODELS {
-            let resolved = resolve(model.id).unwrap_or_else(|| panic!("{} does not resolve", model.id));
+            let resolved =
+                resolve(model.id).unwrap_or_else(|| panic!("{} does not resolve", model.id));
             assert_eq!(resolved.id, model.id);
         }
     }

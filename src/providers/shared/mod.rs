@@ -11,4 +11,6 @@
 //!
 //! Rule: a leaf may import from here, this module may never import from a leaf.
 
+pub(crate) mod availability;
+pub(crate) mod completion;
 pub mod toolbridge;

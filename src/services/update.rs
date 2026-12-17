@@ -1,328 +1,295 @@
+//! Stable releases for the Windows x64 desktop app only. No account data,
+//! Git checkout, shell, browser or access token is required.
 use std::{
-    env,
-    fs::File,
-    io::{BufReader, copy},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
 };
 
-use colored::Colorize;
-use http::header::USER_AGENT;
+use futures::StreamExt;
+use semver::Version;
 use serde::Deserialize;
-use snafu::ResultExt;
-use tracing::info;
-use wreq::Client;
-use zip::ZipArchive;
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+use wreq::{Client, redirect::Policy};
 
-use crate::{
-    Args,
-    config::CLEWDR_CONFIG,
-    error::{ClewdrError, WreqSnafu},
-};
+const LATEST: &str = "https://api.github.com/repos/maximalang/clover/releases/latest";
+const DOWNLOAD: &str = "https://github.com/maximalang/clover/releases/download";
+const MAX_SIZE: u64 = 128 * 1024 * 1024;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Debug, Deserialize)]
-struct GitHubRelease {
+#[derive(Deserialize)]
+struct Release {
     tag_name: String,
-    assets: Vec<GitHubAsset>,
+    prerelease: bool,
+    draft: bool,
+    assets: Vec<Asset>,
 }
 
-#[derive(Debug, Deserialize)]
-struct GitHubAsset {
+#[derive(Deserialize)]
+struct Asset {
     name: String,
     browser_download_url: String,
+    size: u64,
+    digest: Option<String>,
 }
 
-/// Updater for the ClewdR application
-/// Handles checking for updates and updating the application
-pub struct ClewdrUpdater {
-    client: Client,
-    user_agent: String,
-    repo_owner: &'static str,
-    repo_name: &'static str,
+impl Release {
+    fn select(&self, current: &Version) -> Result<Option<&Asset>> {
+        let next = Version::parse(
+            self.tag_name
+                .strip_prefix('v')
+                .ok_or("invalid release tag")?,
+        )?;
+        if self.draft
+            || self.prerelease
+            || !next.pre.is_empty()
+            || !next.build.is_empty()
+            || &next <= current
+        {
+            return Ok(None);
+        }
+        let mut files = self.assets.iter().filter(|a| a.name == "clover.exe");
+        let asset = files.next().ok_or("missing Windows executable")?;
+        let hash = asset
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .ok_or("missing SHA-256")?;
+        if files.next().is_some()
+            || !(1..=MAX_SIZE).contains(&asset.size)
+            || hash.len() != 64
+            || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+            || asset.browser_download_url != format!("{DOWNLOAD}/v{next}/clover.exe")
+        {
+            return Err("untrusted asset metadata".into());
+        }
+        Ok(Some(asset))
+    }
 }
 
-impl ClewdrUpdater {
-    /// Creates a new `ClewdrUpdater` instance
-    ///
-    /// # Returns
-    /// * `Result<Self, ClewdrError>` - A new updater instance or an error
-    ///
-    /// # Errors
-    /// If the HTTP client cannot be built for the configured proxy.
-    pub fn new() -> Result<Self, ClewdrError> {
-        let authors = option_env!("CARGO_PKG_AUTHORS").unwrap_or_default();
-        let repo_owner = authors
-            .split(':')
-            .next()
-            .and_then(|author| author.split('<').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Xerxes-2");
-        let repo_name = env!("CARGO_PKG_NAME");
-        let policy = wreq::redirect::Policy::default();
-        let client = wreq::Client::builder()
-            .redirect(policy)
-            .build()
-            .context(WreqSnafu {
-                msg: "Failed to create HTTP client",
-            })?;
-
-        let user_agent = format!(
-            "clewdr/{} (+https://github.com/{}/{})",
-            env!("CARGO_PKG_VERSION"),
-            repo_owner,
-            repo_name
-        );
-
-        Ok(Self {
-            client,
-            user_agent,
-            repo_owner,
-            repo_name,
-        })
+async fn stream_checked(
+    response: wreq::Response,
+    out: &mut impl Write,
+    asset: &Asset,
+) -> Result<()> {
+    let mut sha = Sha256::new();
+    let mut remaining = asset.size;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("oversized download")?;
+        sha.update(&bytes);
+        out.write_all(&bytes)?;
     }
-
-    /// Checks for updates by comparing the current version to the latest release on GitHub
-    /// Performs automatic update if enabled in config or explicitly requested
-    ///
-    /// # Returns
-    /// * `Result<bool, ClewdrError>` - True if update available, false otherwise
-    ///
-    /// # Errors
-    /// If the release feed cannot be fetched or parsed, or the version string
-    /// it reports is not valid semver.
-    pub async fn check_for_updates(&self) -> Result<bool, ClewdrError> {
-        if CLEWDR_CONFIG.load().no_fs {
-            // If no_fs feature is enabled, skip update check
-            info!("Update check skipped due to no_fs feature");
-            return Ok(false);
-        }
-
-        let args: Args = clap::Parser::parse();
-        if !args.update && !CLEWDR_CONFIG.load().check_update {
-            return Ok(false);
-        }
-
-        info!("Checking for updates...");
-        // info!("User-Agent: {}", self.user_agent);
-
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/releases/latest",
-            self.repo_owner, self.repo_name
-        );
-
-        let response = self
-            .client
-            .get(&url)
-            .header(USER_AGENT, &self.user_agent)
-            .send()
-            .await
-            .context(WreqSnafu {
-                msg: "Failed to fetch latest release from GitHub",
-            })?
-            .error_for_status()
-            .context(WreqSnafu {
-                msg: "Fetch latest release from GitHub returned an error",
-            })?;
-
-        let release: GitHubRelease = response.json().await.context(WreqSnafu {
-            msg: "Failed to parse GitHub release response",
-        })?;
-        let latest_version = release.tag_name.trim_start_matches('v');
-        let current_version = env!("CARGO_PKG_VERSION");
-
-        let update_available = Self::compare_versions(current_version, latest_version)?;
-
-        if !update_available {
-            info!("Already at the latest version {}", current_version.green());
-            return Ok(false);
-        }
-        info!(
-            "New version {} available (current: {})",
-            latest_version.green().italic(),
-            current_version.yellow()
-        );
-        // Auto update if enabled
-        if args.update || CLEWDR_CONFIG.load().auto_update {
-            self.perform_update(&release).await?;
-        }
-
-        Ok(true)
+    let digest = format!("sha256:{:x}", sha.finalize());
+    if remaining != 0 || asset.digest.as_deref() != Some(&digest) {
+        return Err("incomplete or corrupt download".into());
     }
+    Ok(())
+}
 
-    /// Performs the update process
-    /// Downloads the appropriate release asset, extracts it, and replaces the current binary
-    ///
-    /// # Arguments
-    /// * `release` - GitHub release information containing assets to download
-    ///
-    /// # Returns
-    /// * `Result<(), ClewdrError>` - Success or error during update process
-    async fn perform_update(&self, release: &GitHubRelease) -> Result<(), ClewdrError> {
-        let latest_version = release.tag_name.trim_start_matches('v');
-
-        // Find appropriate asset for this platform
-        let asset = Self::find_appropriate_asset(release)?;
-
-        info!("Downloading update from {}", asset.browser_download_url);
-
-        // Create a temporary directory
-        let temp_dir = tempfile::tempdir()?;
-        let zip_path = temp_dir.path().join("update.zip");
-
-        // Download the asset
-        let response = self
-            .client
-            .get(&asset.browser_download_url)
-            .header(USER_AGENT, &self.user_agent)
-            .send()
-            .await
-            .context(WreqSnafu {
-                msg: "Failed to download update asset",
-            })?
-            .error_for_status()
-            .context(WreqSnafu {
-                msg: "Download update asset returned an error",
-            })?;
-
-        // Save the downloaded file
-        let content = response.bytes().await.context(WreqSnafu {
-            msg: "Failed to read response bytes from update asset",
-        })?;
-        let mut file = File::create(&zip_path)?;
-        copy(&mut content.as_ref(), &mut file)?;
-
-        // Extract the zip
-        let extract_dir = temp_dir.path().join("extracted");
-        std::fs::create_dir_all(&extract_dir)?;
-
-        let file = File::open(&zip_path)?;
-        let reader = BufReader::new(file);
-        let mut archive = ZipArchive::new(reader)?;
-
-        // Extract all files
-        archive.extract(&extract_dir)?;
-
-        let binary_name = if cfg!(windows) {
-            "clewdr.exe"
-        } else {
-            "clewdr"
-        };
-        let binary_path = extract_dir.join(binary_name);
-
-        if !binary_path.exists() {
-            return Err(ClewdrError::AssetError {
-                msg: format!("Binary not found in the update package: {binary_name}"),
-            });
-        }
-
-        // Make the binary executable on Unix systems
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&binary_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary_path, perms)?;
-        }
-
-        #[cfg(target_os = "android")]
-        {
-            use tracing::warn;
-            let so_path = extract_dir.join("libc++_shared.so");
-            if so_path.exists() {
-                let current_dir = env::current_exe()?
-                    .parent()
-                    .ok_or(ClewdrError::AssetError {
-                        msg: "Failed to get current directory".to_string(),
-                    })?
-                    .to_path_buf();
-                let target_so_path = current_dir.join("libc++_shared.so");
-                std::fs::copy(&so_path, &target_so_path)?;
-                info!("Copied libc++_shared.so to the application directory");
+async fn fetch(current: &Version, dir: &Path) -> Result<Option<NamedTempFile>> {
+    // Never redirect the trusted metadata request. Only the asset can move to GitHub's CDN.
+    let client = Client::builder()
+        .https_only(true)
+        .user_agent(concat!("Clover/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(Policy::custom(|a| {
+            if a.previous.len() <= 3
+                && a.previous.first().and_then(http::Uri::host) == Some("github.com")
+                && a.uri.scheme_str() == Some("https")
+                && a.uri.host() == Some("release-assets.githubusercontent.com")
+            {
+                a.follow()
             } else {
-                warn!("libc++_shared.so not found in the update package");
+                a.error("unexpected release redirect")
             }
+        }))
+        .build()?;
+    let mut stream = client
+        .get(LATEST)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes_stream();
+    let mut metadata = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if metadata.len() + chunk.len() > 1024 * 1024 {
+            return Err("release metadata too large".into());
         }
+        metadata.extend_from_slice(&chunk);
+    }
+    let release: Release = serde_json::from_slice(&metadata)?;
+    let Some(asset) = release.select(current)? else {
+        return Ok(None);
+    };
+    let response = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut staged = NamedTempFile::new_in(dir)?;
+    stream_checked(response, &mut staged, asset).await?;
+    staged.as_file().sync_all()?;
+    Ok(Some(staged))
+}
 
-        // Replace the current binary
-        self_replace::self_replace(&binary_path)?;
+fn install(candidate: &Path) -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    // Keep a durable, unique rollback copy even if self-replace fails after
+    // moving the currently running image. Never touch the settings directory.
+    let dir = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("no application directory"))?;
+    let mut previous = tempfile::Builder::new()
+        .prefix("clover-previous-")
+        .suffix(".bak")
+        .tempfile_in(dir)?;
+    io::copy(&mut fs::File::open(&exe)?, &mut previous)?;
+    previous.as_file().sync_all()?;
+    let (_, backup) = previous.keep()?;
+    if let Err(e) = self_replace::self_replace(candidate) {
+        if !exe.try_exists()? {
+            fs::copy(&backup, &exe)?;
+        }
+        return Err(e);
+    }
+    Ok(backup)
+}
 
-        println!("Successfully updated to version {}", latest_version.green());
-        println!("{}", "Update complete, closing...".green());
-        std::process::exit(0);
+// A normal window close may cancel a download, never the short commit phase.
+static STOPPING: Mutex<bool> = Mutex::new(false);
+
+/// Synchronize with final replacement when the desktop window exits.
+pub fn shutdown() {
+    *STOPPING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+}
+
+/// Install a verified newer desktop release for the next normal launch.
+/// Returns `false` when already current or shutting down.
+/// # Errors
+/// Returns a failure on network, metadata, integrity or filesystem errors.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub async fn update_desktop() -> Result<bool> {
+    if crate::config::CLEWDR_CONFIG.load().no_fs {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let Some(staged) = fetch(&current, exe.parent().ok_or("no application directory")?).await?
+    else {
+        return Ok(false);
+    };
+    let stopping = STOPPING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *stopping {
+        return Ok(false);
+    }
+    install(staged.path())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Release {
+        Release {
+            tag_name: "v0.15.0".into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![Asset {
+                name: "clover.exe".into(),
+                size: 2,
+                browser_download_url: format!("{DOWNLOAD}/v0.15.0/clover.exe"),
+                digest: Some(format!("sha256:{:x}", Sha256::digest(b"MZ"))),
+            }],
+        }
     }
 
-    /// Finds the appropriate asset for the current platform and architecture
-    ///
-    /// # Arguments
-    /// * `release` - GitHub release information containing available assets
-    ///
-    /// # Returns
-    /// * `Result<&'a GitHubAsset, ClewdrError>` - Appropriate asset or error if none found
-    fn find_appropriate_asset(release: &GitHubRelease) -> Result<&GitHubAsset, ClewdrError> {
-        // Determine platform and architecture
-        let os = env::consts::OS;
-        let arch = env::consts::ARCH;
-
-        let target = match (os, arch) {
-            ("windows", "x86_64") => "windows-x86_64",
-            ("linux", "x86_64") => {
-                if cfg!(target_env = "musl") {
-                    "musllinux-x86_64"
-                } else {
-                    "linux-x86_64"
-                }
-            }
-            ("linux", "aarch64") => {
-                if cfg!(target_env = "musl") {
-                    "musllinux-aarch64"
-                } else {
-                    "linux-aarch64"
-                }
-            }
-            ("macos", "x86_64") => "macos-x86_64",
-            ("macos", "aarch64") => "macos-aarch64",
-            ("android", "aarch64") => "android-aarch64",
-            _ => {
-                return Err(ClewdrError::AssetError {
-                    msg: format!("Unsupported platform: {os}-{arch}"),
-                });
-            }
-        };
-        info!("Detected platform: {}", target);
-        release
-            .assets
-            .iter()
-            .find(|asset| {
-                asset.name.contains(target)
-                    && std::path::Path::new(&asset.name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-            })
-            .ok_or(ClewdrError::AssetError {
-                msg: format!("No suitable asset found for platform: {target}"),
-            })
+    #[test]
+    fn desktop_release_never_downgrades_or_uses_foreign_assets() {
+        let current = Version::new(0, 14, 0);
+        assert!(fixture().select(&current).unwrap().is_some());
+        for version in ["v0.13.8", "v0.14.0", "v0.15.0-rc.1", "v0.15.0+build"] {
+            let mut r = fixture();
+            r.tag_name = version.into();
+            assert!(r.select(&current).unwrap().is_none());
+        }
+        let mut r = fixture();
+        r.draft = true;
+        assert!(r.select(&current).unwrap().is_none());
+        let mut r = fixture();
+        r.prerelease = true;
+        assert!(r.select(&current).unwrap().is_none());
+        let mut r = fixture();
+        r.assets[0].browser_download_url = "https://github.com/other/clover.exe".into();
+        assert!(r.select(&current).is_err());
+        let mut r = fixture();
+        r.assets[0].digest = None;
+        assert!(r.select(&current).is_err());
+        let mut r = fixture();
+        r.assets[0].size = MAX_SIZE + 1;
+        assert!(r.select(&current).is_err());
+        let mut r = fixture();
+        r.assets.push(fixture().assets.remove(0));
+        assert!(r.select(&current).is_err());
     }
 
-    /// Compares two version strings to determine if an update is needed
-    /// Parses versions in the format major.minor.patch
-    ///
-    /// # Arguments
-    /// * `current` - Current version string
-    /// * `latest` - Latest version string from GitHub
-    ///
-    /// # Returns
-    /// * `Result<bool, ClewdrError>` - True if latest is newer than current, false otherwise
-    fn compare_versions(current: &str, latest: &str) -> Result<bool, ClewdrError> {
-        let parse_version = |v: &str| -> Result<(u32, u32, u32), ClewdrError> {
-            let vec = v.split('.').collect::<Vec<_>>();
-            let [major, minor, patch, ..] = vec.as_slice() else {
-                return Err(ClewdrError::InvalidVersion {
-                    version: v.to_string(),
-                });
-            };
-            Ok((major.parse()?, minor.parse()?, patch.parse()?))
-        };
-        let current = parse_version(current)?;
-        let latest = parse_version(latest)?;
-        Ok(current < latest)
+    #[tokio::test]
+    async fn desktop_release_rejects_truncated_corrupt_and_excess_bytes() {
+        let r = fixture();
+        let asset = &r.assets[0];
+        for (body, ok) in [
+            ("MZ", true),
+            ("M", false),
+            ("MX", false),
+            ("MZextra", false),
+        ] {
+            let mut out = Vec::new();
+            let response = wreq::Response::from(http::Response::new(body));
+            assert_eq!(stream_checked(response, &mut out, asset).await.is_ok(), ok);
+        }
+    }
+
+    // Invoke only on a disposable copy of the test executable. No live install,
+    // remote input, user profile or config is used by this test.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a disposable update test directory"]
+    fn desktop_release_replaces_running_copy_and_keeps_backup() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(exe.file_name().unwrap(), "clover-swap-test.exe");
+        let dir = exe.parent().unwrap();
+        let before = std::fs::read(&exe).unwrap();
+        let candidate = dir.join("tested-release.exe");
+        let expected = std::fs::read(&candidate).unwrap();
+        assert_ne!(before, expected);
+        let backup = install(&candidate).unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), before);
+        assert_eq!(std::fs::read(exe).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    #[ignore = "fetches public GitHub release into a temporary directory, never installs it"]
+    async fn desktop_release_verify_published_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = fetch(&Version::new(0, 0, 0), dir.path())
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = std::fs::read(staged.path()).unwrap();
+        assert!(bytes.starts_with(b"MZ"));
+        println!("downloaded sha256={:x}", Sha256::digest(&bytes));
     }
 }

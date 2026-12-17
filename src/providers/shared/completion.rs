@@ -1,0 +1,322 @@
+//! A bounded response adapter for text sites. A turn is never restarted by the
+//! SSE writer. Only text known to be append-only may cross the socket early.
+use std::{
+    convert::Infallible,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json,
+    http::{HeaderValue, StatusCode},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
+use futures::{Stream, StreamExt};
+use serde_json::{Value, json};
+
+use super::toolbridge::ToolConfig;
+
+pub(crate) enum Piece {
+    Append(String),
+    Snapshot(String),
+    End,
+    Fault(&'static str),
+}
+
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
+#[derive(Default)]
+struct Text {
+    body: String,
+    done: bool,
+}
+impl Text {
+    fn push(&mut self, part: Piece, visible: bool) -> Result<&str, &'static str> {
+        let before = self.body.len();
+        match part {
+            Piece::Fault(e) => return Err(e),
+            Piece::End => self.done = true,
+            Piece::Append(s) => self.body.push_str(&s),
+            Piece::Snapshot(s) => {
+                if visible && !s.starts_with(&self.body) {
+                    return Err("upstream rewrote emitted text");
+                }
+                self.body = s;
+            }
+        }
+        if self.body.len() > MAX_ANSWER {
+            return Err("response exceeded the text limit");
+        }
+        Ok(if visible { &self.body[before..] } else { "" })
+    }
+}
+
+fn estimate(s: &str) -> u32 {
+    u32::try_from(s.chars().count().div_ceil(4)).unwrap_or(u32::MAX)
+}
+fn failure(message: &str) -> Value {
+    json!({"error":{"message":message,"type":"upstream_error","code":"incomplete_response"}})
+}
+
+pub(crate) struct Turn {
+    pub id: String,
+    pub model: String,
+    pub tools: ToolConfig,
+    pub prompt_tokens: u32,
+    pub include_usage: bool,
+    pub streaming: bool,
+    pub continue_header: bool,
+}
+impl Turn {
+    pub fn new(
+        model: &str,
+        tools: ToolConfig,
+        prompt: &str,
+        request: &crate::types::openai::ChatCompletionRequest,
+    ) -> Self {
+        Self {
+            id: format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+            model: model.to_owned(),
+            tools,
+            prompt_tokens: estimate(prompt),
+            include_usage: request.include_usage(),
+            streaming: request.wants_stream(),
+            continue_header: false,
+        }
+    }
+    fn finish(&self, text: Text) -> Result<(Value, &'static str, Value), &'static str> {
+        if !text.done || text.body.trim().is_empty() {
+            return Err("upstream stream ended without a complete answer");
+        }
+        let output = estimate(&text.body);
+        let usage = json!({"prompt_tokens":self.prompt_tokens,"completion_tokens":output,"total_tokens":self.prompt_tokens.saturating_add(output)});
+        let mut msg = json!({"role":"assistant"});
+        if self.tools.disabled() || self.tools.is_empty() {
+            msg["content"] = Value::String(text.body);
+            return Ok((msg, "stop", usage));
+        }
+        let parsed = self.tools.parse(&text.body);
+        if parsed.calls.is_empty() {
+            if self.tools.forces_a_call() {
+                return Err("required tool call missing");
+            }
+            msg["content"] = Value::String(text.body);
+            return Ok((msg, "stop", usage));
+        }
+        if !self.tools.parallel() && parsed.calls.len() > 1 {
+            return Err("unexpected parallel tool calls");
+        }
+        msg["content"] = if parsed.text.is_empty() {
+            Value::Null
+        } else {
+            Value::String(parsed.text)
+        };
+        msg["tool_calls"] = json!(parsed.calls);
+        Ok((msg, "tool_calls", usage))
+    }
+
+    pub async fn reply(
+        self,
+        parts: impl Stream<Item = Piece> + Send + 'static,
+        on_success: impl FnOnce(&str) + Send + 'static,
+    ) -> Response {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let header = self
+            .continue_header
+            .then(|| HeaderValue::from_str(&self.id).ok())
+            .flatten();
+        let mut parts = Box::pin(parts);
+        let mut text = Text::default();
+        let mut response = if self.streaming {
+            let events = async_stream::stream! {
+                let chunk=|choices:Value,usage:Option<Value>|{
+                    let mut data=json!({"id":self.id,"model":self.model,"object":"chat.completion.chunk","created":created,"choices":choices});
+                    if self.include_usage {data["usage"]=usage.unwrap_or(Value::Null);}
+                    Event::default().data(data.to_string())
+                };
+                let delta=|d:Value,reason:Option<&str>|chunk(json!([{"index":0,"delta":d,"finish_reason":reason}]),None);
+                yield Ok::<_,Infallible>(delta(json!({"role":"assistant"}),None));
+                // Tool syntax is not user text. Validate a whole tool turn before emitting any part of it.
+                let visible=self.tools.disabled() || self.tools.is_empty();
+                let mut fault=None;
+                while let Some(part)=parts.next().await {
+                    match text.push(part,visible) {
+                        Ok("")=>{},
+                        Ok(s)=>yield Ok(delta(json!({"content":s}),None)),
+                        Err(e)=>{fault=Some(e);break;}
+                    }
+                    if text.done {break;}
+                }
+                match fault.map_or_else(||self.finish(text),Err) {
+                    Err(e)=>yield Ok(Event::default().data(failure(e).to_string())),
+                    Ok((mut msg,reason,usage))=>{
+                        if !visible {
+                            if let Some(obj)=msg.as_object_mut(){obj.remove("role");}
+                            yield Ok(delta(msg,None));
+                        }
+                        on_success(&self.id);
+                        yield Ok(delta(json!({}),Some(reason)));
+                        if self.include_usage {yield Ok(chunk(json!([]),Some(usage)));}
+                    }
+                }
+                yield Ok(Event::default().data("[DONE]"));
+            };
+            Sse::new(events)
+                .keep_alive(KeepAlive::default())
+                .into_response()
+        } else {
+            while let Some(part) = parts.next().await {
+                if let Err(e) = text.push(part, false) {
+                    return (StatusCode::BAD_GATEWAY, Json(failure(e))).into_response();
+                }
+                if text.done {
+                    break;
+                }
+            }
+            let (mut message, reason, usage) = match self.finish(text) {
+                Ok(x) => x,
+                Err(e) => return (StatusCode::BAD_GATEWAY, Json(failure(e))).into_response(),
+            };
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    if let Some(obj) = call.as_object_mut() {
+                        obj.remove("index");
+                    }
+                }
+            }
+            on_success(&self.id);
+            Json(json!({"id":self.id,"model":self.model,"created":created,"object":"chat.completion","usage":usage,"choices":[{"index":0,"message":message,"finish_reason":reason}]})).into_response()
+        };
+        if let Some(h) = header {
+            response.headers_mut().insert("x-clover-conversation", h);
+        }
+        response
+            .headers_mut()
+            .insert("x-clover-usage", HeaderValue::from_static("estimated"));
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_turn() -> Turn {
+        Turn {
+            id: "test".into(),
+            model: "fixture".into(),
+            tools: ToolConfig::from_request(None, None, None).unwrap(),
+            streaming: true,
+            prompt_tokens: 8,
+            include_usage: true,
+            continue_header: false,
+        }
+    }
+    async fn frames(items: Vec<Piece>) -> String {
+        let r = test_turn()
+            .reply(futures::stream::iter(items), |_| {})
+            .await;
+        String::from_utf8(
+            axum::body::to_bytes(r.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn stream_contract_unicode_one_finish_one_usage_one_done() {
+        let raw = frames(vec![
+            Piece::Snapshot("ко".into()),
+            Piece::Snapshot("кот".into()),
+            Piece::Append("🍀".into()),
+            Piece::End,
+        ])
+        .await;
+        let events: Vec<Value> = raw
+            .lines()
+            .filter_map(|s| serde_json::from_str(s.strip_prefix("data: ")?).ok())
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|v| v.pointer("/choices/0/delta/content")?.as_str())
+                .collect::<String>(),
+            "кот🍀"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|v| v["choices"][0]["finish_reason"] == "stop")
+                .count(),
+            1
+        );
+        assert_eq!(events.last().unwrap()["choices"], json!([]));
+        assert_eq!(events.last().unwrap()["usage"]["total_tokens"], 9);
+        assert_eq!(raw.matches("[DONE]").count(), 1);
+    }
+    #[tokio::test]
+    async fn no_false_finish_after_failure_or_truncation() {
+        for parts in [
+            vec![Piece::Append("a".into())],
+            vec![
+                Piece::Snapshot("a".into()),
+                Piece::Snapshot("b".into()),
+                Piece::End,
+            ],
+            vec![Piece::Fault("upstream error")],
+        ] {
+            let raw = frames(parts).await;
+            assert!(raw.contains("incomplete_response"));
+            assert!(!raw.contains("\"stop\""));
+        }
+    }
+    #[tokio::test]
+    async fn agent_call_is_structured_without_copying_json_into_content() {
+        let req:crate::types::openai::ChatCompletionRequest=serde_json::from_value(json!({"model":"fixture","messages":[{"role":"user","content":"test"}],"tools":[{"type":"function","function":{"name":"temperature","parameters":{"type":"object"}}}],"tool_choice":"required"})).unwrap();
+        let tools =
+            ToolConfig::from_request(req.tools.as_ref(), req.tool_choice.as_ref(), None).unwrap();
+        let turn = Turn::new("fixture", tools, "test", &req);
+        let input = r#"<tool_calls><tool_call><tool_name>temperature</tool_name><parameters>{"city":"Kazan"}</parameters></tool_call></tool_calls>"#;
+        let reply = turn
+            .reply(
+                futures::stream::iter([Piece::Append(input.into()), Piece::End]),
+                |_| {},
+            )
+            .await;
+        let v: Value =
+            serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 8192).await.unwrap())
+                .unwrap();
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{v}");
+        let call = &choice["message"]["tool_calls"][0];
+        assert!(call.get("index").is_none());
+        assert_eq!(call["function"]["name"], "temperature");
+        assert_eq!(
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap()
+                ["city"],
+            "Kazan"
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_receives_text_before_upstream_finishes() {
+        let source = futures::stream::iter([Piece::Append("early".into())])
+            .chain(futures::stream::pending());
+        let mut out = test_turn()
+            .reply(source, |_| panic!("unfinished"))
+            .await
+            .into_body()
+            .into_data_stream();
+        let _role = out.next().await;
+        let data = tokio::time::timeout(std::time::Duration::from_secs(2), out.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&data).unwrap().contains("early"));
+    }
+}

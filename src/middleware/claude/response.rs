@@ -16,7 +16,7 @@ async fn parse_response<T>(resp: Response) -> Result<T, Box<Response>>
 where
     T: serde::de::DeserializeOwned,
 {
-    let body = body::to_bytes(resp.into_body(), usize::MAX)
+    let body = body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
         .await
         .inspect_err(|err| {
             warn!("Failed to read response body: {}", err);
@@ -25,7 +25,10 @@ where
     let Ok(parsed) = serde_json::from_slice::<T>(&body) else {
         return Err(Response::builder()
             .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
+            .status(http::StatusCode::BAD_GATEWAY)
+            .body(Body::from(
+                r#"{"error":{"message":"invalid Claude response"}}"#,
+            ))
             .unwrap()
             .into());
     };
@@ -51,6 +54,9 @@ where
 ///
 /// The original or transformed response as appropriate
 pub async fn to_oai(resp: Response) -> impl IntoResponse {
+    if !resp.status().is_success() {
+        return resp;
+    }
     let Some(cx) = resp.extensions().get::<ClaudeContext>() else {
         return resp;
     };
@@ -63,8 +69,13 @@ pub async fn to_oai(resp: Response) -> impl IntoResponse {
             Err(resp) => return *resp,
         }
     }
+    let (model, usage) = resp
+        .extensions()
+        .get::<(String, bool)>()
+        .cloned()
+        .unwrap_or_default();
     let stream = resp.into_body().into_data_stream().eventsource();
-    let stream = transform_stream(stream);
+    let stream = transform_stream(stream, model, usage);
     Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
@@ -79,6 +90,9 @@ pub async fn to_oai(resp: Response) -> impl IntoResponse {
 /// were just deserialized from the same shape, so this cannot happen in
 /// practice.
 pub async fn add_usage_info(resp: Response) -> impl IntoResponse {
+    if !resp.status().is_success() {
+        return resp;
+    }
     let Some(cx) = resp.extensions().get::<ClaudeContext>() else {
         return resp;
     };
@@ -135,6 +149,9 @@ pub async fn add_usage_info(resp: Response) -> impl IntoResponse {
 }
 
 pub async fn check_overloaded(mut resp: Response) -> Response {
+    if !resp.status().is_success() {
+        return resp;
+    }
     let Some(cx) = resp.extensions().get::<ClaudeContext>() else {
         return resp;
     };

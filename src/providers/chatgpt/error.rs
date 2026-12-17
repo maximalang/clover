@@ -29,6 +29,8 @@ pub enum ChatgptError {
     /// token and does the handshake once more before calling the cookie dead, so
     /// this never reaches a client: it is the internal half of that retry.
     SessionRefused { detail: String },
+    /// Local admission refused a turn before it was submitted.
+    Capacity { wait: Duration },
     /// The site asked us to slow down, with its own wait when it says so.
     RateLimit { retry_after: Option<Duration> },
     /// The site is under load for everyone.
@@ -47,7 +49,8 @@ impl ChatgptError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::RateLimit { .. }
+            Self::Capacity { .. }
+                | Self::RateLimit { .. }
                 | Self::Congestion { .. }
                 | Self::Upstream { .. }
                 | Self::Challenge { .. }
@@ -66,7 +69,7 @@ impl ChatgptError {
             | Self::Congestion { .. }
             | Self::Challenge { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unauthorized { .. } | Self::SessionRefused { .. } => StatusCode::UNAUTHORIZED,
-            Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::Capacity { .. } | Self::RateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Protocol { .. } | Self::Upstream { .. } => StatusCode::BAD_GATEWAY,
         }
     }
@@ -80,6 +83,7 @@ impl ChatgptError {
             Self::KillSwitch { .. } => "kill_switch_blocked",
             Self::Unauthorized { .. } => "invalid_account",
             Self::SessionRefused { .. } => "session_refused",
+            Self::Capacity { .. } => "account_cooldown",
             Self::RateLimit { .. } => "upstream_rate_limited",
             Self::Congestion { .. } => "upstream_congested",
             Self::Challenge { .. } => "challenge_unsupported",
@@ -97,8 +101,11 @@ impl ChatgptError {
             | Self::KillSwitch { detail }
             | Self::SessionRefused { detail } => detail.clone(),
             Self::Unauthorized { detail } => {
-                format!("chatgpt account refused: {detail}; refresh the cookie with POST /api/accounts")
+                format!(
+                    "chatgpt account refused: {detail}; refresh the cookie with POST /api/accounts"
+                )
             }
+            Self::Capacity { wait } => format!("No eligible slot; retry in {}s", wait.as_secs()),
             Self::RateLimit { retry_after } => match retry_after {
                 Some(wait) => format!("chatgpt.com asked to retry in {}s", wait.as_secs().max(1)),
                 None => "chatgpt.com asked to retry later".to_string(),
@@ -129,6 +136,7 @@ impl IntoResponse for ChatgptError {
         });
         let mut response = (status, Json(body)).into_response();
         let wait = match &self {
+            ChatgptError::Capacity { wait } => Some(*wait),
             ChatgptError::RateLimit { retry_after } | ChatgptError::Congestion { retry_after } => {
                 *retry_after
             }
@@ -148,8 +156,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_capacity_has_a_retry_header_but_does_not_blame_the_site() {
+        let error = ChatgptError::Capacity {
+            wait: Duration::from_secs(2),
+        };
+        assert_eq!(error.code(), "account_cooldown");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+    }
+
+    #[test]
     fn a_dead_cookie_and_a_busy_site_are_different_answers() {
-        let dead = ChatgptError::Unauthorized { detail: "no session".into() };
+        let dead = ChatgptError::Unauthorized {
+            detail: "no session".into(),
+        };
         let busy = ChatgptError::Congestion { retry_after: None };
         assert_eq!(dead.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -159,7 +180,9 @@ mod tests {
 
     #[test]
     fn the_message_never_invents_a_token() {
-        let error = ChatgptError::Unauthorized { detail: "cookie expired".into() };
+        let error = ChatgptError::Unauthorized {
+            detail: "cookie expired".into(),
+        };
         let text = error.message();
         assert!(text.contains("cookie expired"), "{text}");
         assert!(text.contains("POST /api/accounts"), "{text}");

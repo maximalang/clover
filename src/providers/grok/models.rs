@@ -15,7 +15,9 @@
 /// Kept because selection is not entirely ours: a request for `heavy` from a
 /// Basic account is rejected upstream, and saying so up front beats forwarding
 /// a call that can only 403.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum GrokTier {
     /// Free / Basic web account.

@@ -245,117 +245,95 @@ pub async fn api_auth(AuthBearer(t): AuthBearer) -> StatusCode {
     StatusCode::OK
 }
 
-/// API endpoint to get the list of available models
-/// Retrieves the list of models from the configuration
-pub async fn api_get_models() -> Json<Value> {
-    // Claude-модели отдаются только когда есть хотя бы один claude-аккаунт: без
-    // аккаунта каждый такой id — гарантированный отказ, а не «модель этого сервера».
-    let claude_configured = CookiePool::global().is_some_and(|pool| {
-        let status = pool.status();
-        !(status.valid.is_empty() && status.exhausted.is_empty())
-    });
-    let mut data: Vec<Value> = if claude_configured {
-        crate::types::model::advertised_models()
-            .map(|model| {
-                json!({
-                    "id": model,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "clewdr",
-                })
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
+/// The explicit candidates view bootstraps a first request. It is not the
+/// normal models feed: a configured plan alone is never evidence of access.
+#[derive(Deserialize, Default)]
+pub struct ModelQuery {
+    #[serde(default)]
+    candidates: bool,
+}
+
+pub async fn api_get_models(
+    State(pool): State<CookiePool>,
+    Query(query): Query<ModelQuery>,
+) -> Json<Value> {
+    catalog(&pool, query.candidates, false)
+}
+pub async fn api_get_code_models(
+    State(pool): State<CookiePool>,
+    Query(query): Query<ModelQuery>,
+) -> Json<Value> {
+    catalog(&pool, query.candidates, true)
+}
+
+fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
+    use crate::providers::{chatgpt, gemini, grok, shared::availability as health};
+    let cfg = CLEWDR_CONFIG.load();
+    let mut data = Vec::new();
+    let mut add = |id: &str, owner: &str, created: i64| {
+        data.push(json!({"id":id,"object":"model","created":created,"owned_by":owner}));
     };
-    // Models served by the Grok leaf are listed from its own catalogue, so a
-    // model the engine cannot actually route is never advertised.
-    let best_plan = crate::config::CLEWDR_CONFIG
-        .load()
-        .grok_accounts
-        .iter()
-        .map(|account| account.tier)
-        .max()
-        .unwrap_or_default();
-    let grok_ready = crate::providers::grok::chat::accounts_ready().unwrap_or(true);
-    data.extend(
-        crate::providers::grok::models::CHAT_MODELS
-            .iter()
-            // A model no configured account can call is not a model this engine
-            // serves; listing it would only teach a client to ask for a refusal.
-            .filter(|model| grok_ready && model.tier <= best_plan)
-            .map(|model| {
-                json!({
-                    "id": model.id,
-                    "object": "model",
-                    "created": model.created,
-                    "owned_by": "grok",
-                })
-            }),
-    );
-    // Models served by the Gemini leaf, on the same principle: none when no
-    // account of that leaf is configured, and no advanced model on a free account.
-    // Models served by the ChatGPT leaf: none until an account exists, and no paid
-    // model on a free account.
-    let chatgpt = {
-        let config = crate::config::CLEWDR_CONFIG.load();
-        let configured = !config.chatgpt_accounts.is_empty();
-        let paid = config.chatgpt_accounts.iter().any(|account| account.advanced);
-        configured.then(|| {
-            crate::providers::chatgpt::models::MODELS
-                .iter()
-                .filter(move |model| !model.advanced || paid)
-                .map(|model| {
-                    json!({
-                        "id": model.id,
-                        "object": "model",
-                        "created": 0,
-                        "owned_by": "chatgpt",
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-    };
-    let gemini = {
-        let config = crate::config::CLEWDR_CONFIG.load();
-        let configured =
-            !config.gemini_accounts.is_empty() && !crate::providers::gemini::chat::last_auth_failed();
-        let paid = config.gemini_accounts.iter().any(|account| account.advanced);
-        configured.then(|| {
-            crate::providers::gemini::models::MODELS
-                .iter()
-                .filter(move |model| !model.advanced || paid)
-                .map(|model| {
-                    json!({
-                        "id": model.id,
-                        "object": "model",
-                        "created": 0,
-                        "owned_by": "gemini",
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-    };
-    if let Some(models) = chatgpt {
-        data.extend(models);
-    }
-    if let Some(models) = gemini {
-        data.extend(models);
-    }
-    // Лист, выключенный в окне clover, не отдаёт моделей: клиент не должен
-    // видеть id, на которые движок ответит leaf_disabled.
+    if health::wait_for("claude").is_none()
+        && !cfg.disabled_off("claude")
+        && (!cfg.kill_switch_on("claude") || cfg.wreq_proxy.is_some())
     {
-        let config = crate::config::CLEWDR_CONFIG.load();
-        data.retain(|entry| {
-            let Some(id) = entry.get("id").and_then(|v| v.as_str()) else { return true };
-            let leaf = crate::providers::leaf_for(id).map_or("claude", |spec| spec.name);
-            !config.disabled_off(leaf)
-        });
+        let keys = pool.active_keys(if code { "code" } else { "claude" });
+        for model in crate::types::model::advertised_models() {
+            if keys
+                .iter()
+                .any(|id| candidates || health::confirmed(id, &model))
+            {
+                add(&model, "clewdr", 0);
+            }
+        }
     }
-    Json(json!({
-        "object": "list",
-        "data": data,
-    }))
+    if !code {
+        if health::wait_for("grok").is_none()
+            && !cfg.disabled_off("grok")
+            && let Some(tier) = grok::chat::ready_plan()
+        {
+            for m in grok::models::CHAT_MODELS {
+                if m.tier <= tier && (candidates || grok::chat::verified(m)) {
+                    add(m.id, "grok", i64::try_from(m.created).unwrap_or_default());
+                }
+            }
+        }
+        let eligible = |leaf: &str, proxy: bool, cookie: &str, advanced: bool| {
+            (!cfg.kill_switch_on(leaf) || proxy)
+                .then(|| (health::key(leaf, cookie), advanced))
+                .filter(|(k, _)| health::ready(k))
+        };
+        let serves = |accounts: &[(String, bool)], model: &str, paid: bool| {
+            accounts.iter().any(|(key, advanced)| {
+                (!paid || *advanced) && (candidates || health::confirmed(key, model))
+            })
+        };
+        if health::wait_for("chatgpt").is_none() && !cfg.disabled_off("chatgpt") {
+            let accounts = cfg
+                .chatgpt_accounts
+                .iter()
+                .filter_map(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie, a.advanced))
+                .collect::<Vec<_>>();
+            for m in chatgpt::models::MODELS {
+                if serves(&accounts, m.id, m.advanced) {
+                    add(m.id, "chatgpt", 0);
+                }
+            }
+        }
+        if health::wait_for("gemini").is_none() && !cfg.disabled_off("gemini") {
+            let accounts = cfg
+                .gemini_accounts
+                .iter()
+                .filter_map(|a| eligible("gemini", a.egress.is_some(), &a.cookie, a.advanced))
+                .collect::<Vec<_>>();
+            for m in gemini::models::MODELS {
+                if serves(&accounts, m.id, m.advanced) {
+                    add(m.id, "gemini", 0);
+                }
+            }
+        }
+    }
+    Json(json!({"object":"list","data":data}))
 }
 
 // ------------------------------
@@ -472,7 +450,10 @@ async fn try_oauth_usage(
     handle: &CookiePool,
 ) -> Result<serde_json::Value, ()> {
     let Ok(mut state) = ClaudeCodeState::from_cookie(handle.clone(), cookie.clone()) else {
-        warn!("try_oauth_usage: from_cookie failed for {}", cookie.cookie.redacted());
+        warn!(
+            "try_oauth_usage: from_cookie failed for {}",
+            cookie.cookie.redacted()
+        );
         return Err(());
     };
     let result = state.fetch_usage_metrics().await;
