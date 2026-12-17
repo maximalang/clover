@@ -3083,11 +3083,11 @@ fn spawn_update_check() {
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> eframe::Result<()> {
-    // Set process-wide graphics choices before any worker thread exists.
-    // DX12 + DirectComposition: прозрачность окна и быстрый вывод (Vulkan на Windows даёт ~15 fps)
+    // OpenGL (glow) renders the petal: the wgpu/DX12 device cost ~310 MB of the
+    // process working set (341 MB before, 120 MB after, measured 2026-12-18).
+    // mimalloc: give freed arenas back to the OS at once instead of holding them.
     unsafe {
-        std::env::set_var("WGPU_BACKEND", "dx12");
-        std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
+        std::env::set_var("MIMALLOC_PURGE_DELAY", "0");
     }
     ensure_engine();
     let st = load_state();
@@ -3112,6 +3112,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: vb,
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     let result = eframe::run_native(
