@@ -12,40 +12,33 @@ use crate::{
 };
 
 impl ClaudeWebState {
-    /// Submit, switching account only for an account-scoped refusal that
-    /// happened before anything was sent to the consumer. A site-wide wait,
-    /// a partial stream or an exhausted pool ends the attempt without replay.
+    /// Admit one account per client turn. Only a later independent request
+    /// can select a different account; never replay a refused submission.
+    ///
     /// # Errors
-    /// Returns the upstream error once no eligible account may be tried.
+    /// Returns the original admission, upstream or response error.
     pub async fn try_chat(
         &mut self,
         p: CreateMessageParams,
     ) -> Result<axum::response::Response, ClewdrError> {
         let model = p.model.clone();
-        for _ in 0..=CLEWDR_CONFIG.load().max_retries {
-            let mut state = self.to_owned();
-            let cookie = state.request_cookie().await?;
-            let res = async {
-                state.bootstrap().await?;
-                let r = state.send_chat(p.clone()).await?;
-                state.transform_response(r).await
-            }
-            .instrument(info_span!("claude_web"))
-            .await;
-            let retry = crate::providers::shared::availability::observe_claude(
-                "claude",
-                &cookie,
-                &model,
-                &res,
-                &state.cookie_pool,
-            );
-            match res {
-                Ok(response) => return Ok(response),
-                Err(_) if retry => {}
-                Err(error) => return Err(error),
-            }
+        let mut state = self.to_owned();
+        let cookie = state.request_cookie().await?;
+        let result = async {
+            state.bootstrap().await?;
+            let r = state.send_chat(p).await?;
+            state.transform_response(r).await
         }
-        Err(ClewdrError::TooManyRetries)
+        .instrument(info_span!("claude_web"))
+        .await;
+        crate::providers::shared::availability::observe_claude(
+            "claude",
+            &cookie,
+            &model,
+            &result,
+            &state.cookie_pool,
+        );
+        result
     }
 
     /// Sends a message to the Claude API by creating a new conversation and processing the request
@@ -131,11 +124,15 @@ impl ClaudeWebState {
                 message: format!("Parse URL error: {e}"),
                 source: Some(Box::new(e)),
             })?;
-        let _ = self
-            .build_request(Method::PUT, &endpoint)
+        self.build_request(Method::PUT, &endpoint)
             .json(&body)
             .send()
-            .await;
+            .await
+            .context(WreqSnafu {
+                msg: "Failed to configure conversation",
+            })?
+            .check_claude()
+            .await?;
         // generate the request body
         // check if the request is empty
         let mut body = self.transform_request(p).ok_or(ClewdrError::BadRequest {

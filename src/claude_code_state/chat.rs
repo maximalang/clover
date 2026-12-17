@@ -39,84 +39,54 @@ fn claude_beta_header(client_beta: Option<&str>) -> String {
 }
 
 impl ClaudeCodeState {
-    /// Attempts to send a chat message to Claude API with retry mechanism
-    ///
-    /// This method handles the complete chat flow including:
-    /// - Request preparation and logging
-    /// - Cookie management for authentication
-    /// - Executing the chat request with automatic retries on failure
-    /// - Response transformation according to the specified API format
-    /// - Error handling and cleanup
-    ///
-    /// The method implements a sophisticated retry mechanism to handle transient failures,
-    /// and manages conversation cleanup to prevent resource leaks. It also includes
-    /// performance tracking to measure response times.
-    ///
-    /// # Arguments
-    /// * `p` - The client request body containing messages and configuration
-    ///
-    /// # Returns
-    /// * `Result<axum::response::Response, ClewdrError>` - Formatted response or error
+    /// Admit one account per client turn. Only a later independent request
+    /// can select a different account; never replay a refused submission.
     ///
     /// # Errors
-    /// [`ClewdrError::TooManyRetries`] once `max_retries` attempts have all
-    /// failed, or any non-retryable error from the attempt itself.
-    ///
-    /// # Panics
-    /// If an attempt fails before a cookie was acquired. Every retry path
-    /// requests a cookie first, so this cannot happen in practice.
+    /// Returns the original admission, upstream or response error.
     pub async fn try_chat(
         &mut self,
         p: CreateMessageParams,
     ) -> Result<axum::response::Response, ClewdrError> {
         let model = p.model.clone();
-        for _ in 0..=CLEWDR_CONFIG.load().max_retries {
-            let mut state = self.to_owned();
-            let cookie = state.request_cookie().await?;
-            let retry = async {
-                match state.check_token() {
-                    TokenStatus::None => {
-                        info!("No token found, requesting new token");
-                        let org = state.get_organization().await?;
-                        let code_res = state.exchange_code(&org).await?;
-                        state.exchange_token(code_res).await?;
-                    }
-                    TokenStatus::Expired => {
-                        info!("Token expired, refreshing token");
-                        state.refresh_token().await?;
-                    }
-                    TokenStatus::Valid => {
-                        info!("Token is valid, proceeding with request");
-                    }
+        let mut state = self.to_owned();
+        let cookie = state.request_cookie().await?;
+        let result = async {
+            match state.check_token() {
+                TokenStatus::None => {
+                    info!("No token found, requesting new token");
+                    let org = state.get_organization().await?;
+                    let code_res = state.exchange_code(&org).await?;
+                    state.exchange_token(code_res).await?;
                 }
-                let Some(access_token) = state.cookie.as_ref().and_then(|c| c.token.clone()) else {
-                    return Err(ClewdrError::UnexpectedNone {
-                        msg: "No access token found in cookie",
-                    });
-                };
-                state
-                    .send_chat(access_token.access_token.clone(), p.clone())
-                    .await
+                TokenStatus::Expired => {
+                    info!("Token expired, refreshing token");
+                    state.refresh_token().await?;
+                }
+                TokenStatus::Valid => {
+                    info!("Token is valid, proceeding with request");
+                }
             }
-            .instrument(tracing::info_span!(
-                "claude_code",
-                "cookie" = cookie.cookie.mask()
-            ));
-            let result = retry.await;
-            let may_retry = crate::providers::shared::availability::observe_claude(
-                "code",
-                &cookie,
-                &model,
-                &result,
-                &state.cookie_pool,
-            );
-            match result {
-                Ok(response) => return Ok(response),
-                Err(_) if may_retry => {}
-                Err(error) => return Err(error),
-            }
+            let Some(access_token) = state.cookie.as_ref().and_then(|c| c.token.clone()) else {
+                return Err(ClewdrError::UnexpectedNone {
+                    msg: "No access token found in cookie",
+                });
+            };
+            state.send_chat(access_token.access_token.clone(), p).await
         }
-        Err(ClewdrError::TooManyRetries)
+        .instrument(tracing::info_span!(
+            "claude_code",
+            "cookie" = cookie.cookie.mask()
+        ))
+        .await;
+        crate::providers::shared::availability::observe_claude(
+            "code",
+            &cookie,
+            &model,
+            &result,
+            &state.cookie_pool,
+        );
+        result
     }
 
     /// Perform a single (non-retrying) chat request against the Code backend.
@@ -223,15 +193,10 @@ impl ClaudeCodeState {
             })
     }
 
-    /// Count tokens for `p`, retrying on cookie-level failures.
+    /// Count tokens on one account, with a local estimate where permitted.
     ///
     /// # Errors
-    /// [`ClewdrError::TooManyRetries`] once `max_retries` attempts have all
-    /// failed, or any non-retryable error from the attempt itself.
-    ///
-    /// # Panics
-    /// If an attempt fails before a cookie was acquired. Every retry path
-    /// requests a cookie first, so this cannot happen in practice.
+    /// Returns admission or upstream failures when no estimate is available.
     pub async fn try_count_tokens(
         &mut self,
         p: CreateMessageParams,
@@ -361,8 +326,8 @@ impl ClaudeCodeState {
                     Ok(event) => event,
                     Err(error) => { yield Err(error); break; }
                 };
-                if crate::error::claude_stream_limit(&event.data).is_some() {
-                    yield Ok(SseEvent::default().event("error").data(crate::error::CLAUDE_LIMIT_FRAME));
+                if let Some(frame) = crate::error::claude_terminal_frame(&event.data, &handle, cookie.as_ref()) {
+                    yield Ok(SseEvent::default().event("error").data(frame));
                     break;
                 }
                 // accumulate output tokens from message_delta usage if present

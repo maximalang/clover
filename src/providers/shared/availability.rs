@@ -258,15 +258,14 @@ pub(crate) fn confirm_claude(endpoint: &str, cookie: &crate::config::CookieStatu
         confirm(&key(endpoint, &cookie.cookie), model);
     }
 }
-/// Returns true when this failed attempt parked its account and the caller may
-/// try one more eligible account. A paused site is never retried here.
+/// Update future admission only. A refusal never authorizes a replay.
 pub(crate) fn observe_claude(
     endpoint: &str,
     cookie: &crate::config::CookieStatus,
     model: &str,
     result: &Result<axum::response::Response, crate::error::ClewdrError>,
     pool: &crate::services::cookie_pool::CookiePool,
-) -> bool {
+) {
     use crate::error::ClewdrError;
     let id = key(endpoint, &cookie.cookie);
     match result {
@@ -278,11 +277,9 @@ pub(crate) fn observe_claude(
             {
                 confirm_claude(endpoint, cookie, model);
             }
-            false
         }
         Err(ClewdrError::InvalidCookie { reason }) => {
             pool.return_cookie(cookie.clone(), Some(reason.clone()));
-            wait_for("claude").is_none()
         }
         Err(ClewdrError::ClaudeHttpError { code, .. }) if code.is_client_error() => {
             invalidate(&id, model);
@@ -293,12 +290,11 @@ pub(crate) fn observe_claude(
                 http::StatusCode::FORBIDDEN => {
                     crate::config::Reason::Restricted(chrono::Utc::now().timestamp() + 60)
                 }
-                _ => return false,
+                _ => return,
             };
             pool.return_cookie(cookie.clone(), Some(reason));
-            wait_for("claude").is_none()
         }
-        _ => false,
+        _ => {}
     }
 }
 
@@ -383,7 +379,7 @@ mod tests {
             book().pauses.remove(site);
         }
         assert!(
-            crate::error::claude_stream_limit(r#"{"completion":"rate_limit_error"}"#).is_none()
+            crate::error::claude_stream_error(r#"{"completion":"rate_limit_error"}"#).is_none()
         );
         assert!(wait_for("claude").is_none());
         // A 200 stream can end with an upstream 429 after partial content.

@@ -41,7 +41,7 @@ pub async fn merge_sse(
     futures::pin_mut!(stream);
     let mut text = String::new();
     while let Some(event) = stream.try_next().await? {
-        if let Some(error) = crate::error::claude_stream_limit(&event.data) {
+        if let Some(error) = crate::error::claude_stream_error(&event.data) {
             return Err(error);
         }
         if let Ok(data) = serde_json::from_str::<Data>(&event.data) {
@@ -105,8 +105,8 @@ impl ClaudeWebState {
             // Retain only that frame while accounting; preceding text stays live.
             let terminal = loop {
                 let Some(event) = stream.try_next().await? else { break None };
-                if crate::error::claude_stream_limit(&event.data).is_some() {
-                    yield SseEvent::default().event("error").data(crate::error::CLAUDE_LIMIT_FRAME);
+                if let Some(frame) = crate::error::claude_terminal_frame(&event.data, &handle, cookie.as_ref()) {
+                    yield SseEvent::default().event("error").data(frame);
                     return;
                 }
                 let mut finished = event.event == "message_stop";

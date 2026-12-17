@@ -329,7 +329,14 @@ impl CheckClaudeErr for Response {
             });
         }
         if status == 401 {
-            return Err(Reason::Null.into());
+            return Err(ClewdrError::ClaudeHttpError {
+                code: status,
+                inner: ClaudeErrorBody {
+                    message: json!("Claude requires sign-in"),
+                    r#type: "authentication_error".into(),
+                    code: Some(401),
+                },
+            });
         }
         if status == 429 {
             return Err(claude_wait(self).await);
@@ -348,6 +355,22 @@ impl CheckClaudeErr for Response {
                 });
             }
         };
+        if status == 403 {
+            // Never proxy a verification page or its query parameters.
+            if text.to_ascii_lowercase().contains(OAUTH_403_PHRASE)
+                || text.contains("portal.anthropic.com/verify")
+            {
+                return Err(Reason::Null.into());
+            }
+            return Err(ClewdrError::ClaudeHttpError {
+                code: status,
+                inner: ClaudeErrorBody {
+                    message: json!("Claude denied access"),
+                    r#type: "permission_error".into(),
+                    code: Some(403),
+                },
+            });
+        }
         let Ok(err) = serde_json::from_str::<ClaudeError>(&text) else {
             let error = ClaudeErrorBody {
                 message: format!("Unknown error: {text}").into(),
@@ -363,25 +386,6 @@ impl CheckClaudeErr for Response {
             // account disabled
             return Err(Reason::Disabled.into());
         }
-        if status == 403
-            && err
-                .error
-                .message
-                .to_string()
-                .to_ascii_lowercase()
-                .contains(OAUTH_403_PHRASE)
-        {
-            return Err(Reason::Null.into());
-        }
-        if status == 403
-            && err
-                .error
-                .message
-                .to_string()
-                .contains("portal.anthropic.com/verify")
-        {
-            return Err(Reason::Null.into());
-        }
         let inner_error = err.error;
         Err(ClewdrError::ClaudeHttpError {
             code: status,
@@ -392,13 +396,48 @@ impl CheckClaudeErr for Response {
 pub(crate) const CLAUDE_LIMIT_FRAME: &str =
     r#"{"type":"error","error":{"type":"rate_limit_error","message":"Claude is on cooldown"}}"#;
 
+/// Retire or cool the account *before* yielding the terminal frame. Clients
+/// can drop the stream immediately; upstream verification details stay local.
+pub(crate) fn claude_terminal_frame(
+    data: &str,
+    pool: &crate::services::cookie_pool::CookiePool,
+    cookie: Option<&crate::config::CookieStatus>,
+) -> Option<&'static str> {
+    let ClewdrError::InvalidCookie { reason } = claude_stream_error(data)? else {
+        return None;
+    };
+    let frame = if matches!(reason, Reason::TooManyRequest(_)) {
+        CLAUDE_LIMIT_FRAME
+    } else {
+        r#"{"type":"error","error":{"type":"permission_error","message":"Claude denied access"}}"#
+    };
+    if let Some(cookie) = cookie {
+        pool.return_cookie(cookie.clone(), Some(reason));
+    }
+    Some(frame)
+}
+
 /// Only an upstream error envelope, never completion text, can set a pause.
-pub(crate) fn claude_stream_limit(data: &str) -> Option<ClewdrError> {
+pub(crate) fn claude_stream_error(data: &str) -> Option<ClewdrError> {
     if !data.contains("\"error\"") {
         return None;
     }
     let event: Value = serde_json::from_str(data).ok()?;
     let error = event.get("error")?;
+    if error["type"] == "authentication_error" || error["code"] == 401 {
+        return Some(Reason::Null.into());
+    }
+    if error["type"] == "permission_error" || error["code"] == 403 {
+        let verify = error["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("portal.anthropic.com/verify"));
+        let reason = if verify {
+            Reason::Null
+        } else {
+            Reason::Restricted(Utc::now().timestamp() + 60)
+        };
+        return Some(reason.into());
+    }
     if error["type"] != "rate_limit_error" && error["code"] != 429 {
         return None;
     }
@@ -431,26 +470,19 @@ async fn claude_wait(response: wreq::Response) -> ClewdrError {
         .await
         .ok()
         .and_then(|err| err.error.message["resetsAt"].as_i64());
-    let account_reset = [header, body]
+    // A reset time is a deadline, not proof that this quota is private.
+    // Web and Code must both respect the longest upstream wait.
+    let until = [delay, header, body]
         .into_iter()
         .flatten()
         .filter(|t| *t > now)
-        .max();
-    let until = [delay, account_reset]
-        .into_iter()
-        .flatten()
         .max()
         .unwrap_or(now + 60);
-    // `resetsAt` or the unified rate-limit reset name this account's own
-    // window: park it, and let an independent turn choose another account.
-    // Any other 429 is unattributed and keeps the whole leaf paused.
-    if account_reset.is_none() {
-        let delay = u64::try_from(until.saturating_sub(now)).unwrap_or(60);
-        crate::providers::shared::availability::pause_site(
-            "claude",
-            Some(std::time::Duration::from_secs(delay)),
-        );
-    }
+    let seconds = u64::try_from(until.saturating_sub(now)).unwrap_or(60);
+    crate::providers::shared::availability::pause_site(
+        "claude",
+        Some(std::time::Duration::from_secs(seconds)),
+    );
     ClewdrError::InvalidCookie {
         reason: Reason::TooManyRequest(until),
     }

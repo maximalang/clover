@@ -619,7 +619,22 @@ mod sticky_tests {
     }
 
     #[tokio::test]
-    async fn account_reset_429_parks_one_account_and_switches_the_next_turn() {
+    async fn local_account_cooldown_allows_a_different_independent_turn() {
+        use crate::providers::shared::availability as av;
+        let _isolation = av::CLAUDE_WAIT_TEST.lock().await;
+        av::clear_site_for_test("claude");
+        let pool = two_accounts();
+        let first = pool.request_paced(None).await.unwrap();
+        pool.return_cookie(
+            first.clone(),
+            Some(Reason::TooManyRequest(Utc::now().timestamp() + 900)),
+        );
+        assert_eq!(pool.request_paced(None).await.unwrap(), cookie('b'));
+        assert_ne!(first, cookie('b'));
+    }
+
+    #[tokio::test]
+    async fn reset_timestamp_does_not_identify_a_private_quota() {
         use crate::{error::CheckClaudeErr, providers::shared::availability as av};
         let _isolation = av::CLAUDE_WAIT_TEST.lock().await;
         av::clear_site_for_test("claude");
@@ -634,17 +649,10 @@ mod sticky_tests {
             ))
             .unwrap();
         let error = wreq::Response::from(raw).check_claude().await.unwrap_err();
-        assert!(av::observe_claude(
-            "claude",
-            &first,
-            "test-model",
-            &Err(error),
-            &pool
-        ));
-        // Only the refusing account is parked; the leaf itself stays ready.
-        assert!(av::wait_for("claude").is_none());
-        let next = pool.request_paced(None).await.unwrap();
-        assert_ne!(next, first);
+        av::observe_claude("claude", &first, "test-model", &Err(error), &pool);
+        assert!(av::wait_for("claude").is_some_and(|s| s.as_secs() >= 899));
+        assert!(pool.request(None).is_err());
+        av::clear_site_for_test("claude");
     }
 
     #[tokio::test]
@@ -660,13 +668,7 @@ mod sticky_tests {
             .body("{}")
             .unwrap();
         let error = wreq::Response::from(raw).check_claude().await.unwrap_err();
-        assert!(!av::observe_claude(
-            "claude",
-            &first,
-            "test-model",
-            &Err(error),
-            &pool
-        ));
+        av::observe_claude("claude", &first, "test-model", &Err(error), &pool);
         assert!(av::wait_for("claude").is_some());
         av::clear_site_for_test("claude");
     }
@@ -751,7 +753,7 @@ mod sticky_tests {
                 .body("refused")
                 .unwrap();
             let error = wreq::Response::from(raw).check_claude().await.unwrap_err();
-            let _ = crate::providers::shared::availability::observe_claude(
+            crate::providers::shared::availability::observe_claude(
                 "claude",
                 &cookie('a'),
                 "test-model",
