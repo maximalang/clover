@@ -329,14 +329,7 @@ impl CheckClaudeErr for Response {
             });
         }
         if status == 401 {
-            return Err(ClewdrError::ClaudeHttpError {
-                code: status,
-                inner: ClaudeErrorBody {
-                    message: json!("Claude requires sign-in"),
-                    r#type: "authentication_error".into(),
-                    code: Some(401),
-                },
-            });
+            return Err(claude_denied(StatusCode::UNAUTHORIZED));
         }
         if status == 429 {
             return Err(claude_wait(self).await);
@@ -362,14 +355,7 @@ impl CheckClaudeErr for Response {
             {
                 return Err(Reason::Null.into());
             }
-            return Err(ClewdrError::ClaudeHttpError {
-                code: status,
-                inner: ClaudeErrorBody {
-                    message: json!("Claude denied access"),
-                    r#type: "permission_error".into(),
-                    code: Some(403),
-                },
-            });
+            return Err(claude_denied(StatusCode::FORBIDDEN));
         }
         let Ok(err) = serde_json::from_str::<ClaudeError>(&text) else {
             let error = ClaudeErrorBody {
@@ -393,6 +379,22 @@ impl CheckClaudeErr for Response {
         })
     }
 }
+fn claude_denied(code: StatusCode) -> ClewdrError {
+    let (kind, message) = if code == StatusCode::UNAUTHORIZED {
+        ("authentication_error", "Claude requires sign-in")
+    } else {
+        ("permission_error", "Claude denied access")
+    };
+    ClewdrError::ClaudeHttpError {
+        code,
+        inner: ClaudeErrorBody {
+            message: json!(message),
+            r#type: kind.into(),
+            code: Some(code.as_u16()),
+        },
+    }
+}
+
 pub(crate) const CLAUDE_LIMIT_FRAME: &str =
     r#"{"type":"error","error":{"type":"rate_limit_error","message":"Claude is on cooldown"}}"#;
 
@@ -403,13 +405,31 @@ pub(crate) fn claude_terminal_frame(
     pool: &crate::services::cookie_pool::CookiePool,
     cookie: Option<&crate::config::CookieStatus>,
 ) -> Option<&'static str> {
-    let ClewdrError::InvalidCookie { reason } = claude_stream_error(data)? else {
-        return None;
-    };
-    let frame = if matches!(reason, Reason::TooManyRequest(_)) {
-        CLAUDE_LIMIT_FRAME
-    } else {
-        r#"{"type":"error","error":{"type":"permission_error","message":"Claude denied access"}}"#
+    let (reason, frame) = match claude_stream_error(data)? {
+        ClewdrError::InvalidCookie {
+            reason: reason @ Reason::TooManyRequest(_),
+        } => (reason, CLAUDE_LIMIT_FRAME),
+        ClewdrError::ClaudeHttpError {
+            code: StatusCode::UNAUTHORIZED,
+            ..
+        } => (
+            Reason::Null,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"Claude requires sign-in"}}"#,
+        ),
+        error => {
+            let reason = match error {
+                ClewdrError::InvalidCookie { reason } => reason,
+                ClewdrError::ClaudeHttpError {
+                    code: StatusCode::FORBIDDEN,
+                    ..
+                } => Reason::Restricted(Utc::now().timestamp() + 60),
+                _ => return None,
+            };
+            (
+                reason,
+                r#"{"type":"error","error":{"type":"permission_error","message":"Claude denied access"}}"#,
+            )
+        }
     };
     if let Some(cookie) = cookie {
         pool.return_cookie(cookie.clone(), Some(reason));
@@ -425,18 +445,17 @@ pub(crate) fn claude_stream_error(data: &str) -> Option<ClewdrError> {
     let event: Value = serde_json::from_str(data).ok()?;
     let error = event.get("error")?;
     if error["type"] == "authentication_error" || error["code"] == 401 {
-        return Some(Reason::Null.into());
+        return Some(claude_denied(StatusCode::UNAUTHORIZED));
     }
     if error["type"] == "permission_error" || error["code"] == 403 {
         let verify = error["message"]
             .as_str()
             .is_some_and(|msg| msg.contains("portal.anthropic.com/verify"));
-        let reason = if verify {
-            Reason::Null
+        return Some(if verify {
+            Reason::Null.into()
         } else {
-            Reason::Restricted(Utc::now().timestamp() + 60)
-        };
-        return Some(reason.into());
+            claude_denied(StatusCode::FORBIDDEN)
+        });
     }
     if error["type"] != "rate_limit_error" && error["code"] != 429 {
         return None;

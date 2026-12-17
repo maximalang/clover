@@ -2880,7 +2880,13 @@ fn ensure_engine() {
         else {
             return;
         };
-        let _ = rt.block_on(clover::serve());
+        let _ = rt.block_on(async {
+            // Reading the lazy configuration schedules its first save on Tokio.
+            // Never race that initialization from the synchronous window thread.
+            #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+            spawn_update_check();
+            clover::serve().await
+        });
     });
 }
 
@@ -3054,8 +3060,6 @@ fn main() -> eframe::Result<()> {
         std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
     }
     ensure_engine();
-    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
-    spawn_update_check();
     let st = load_state();
     let scale = st.scale.unwrap_or(1.0).clamp(SCALE_MIN, SCALE_MAX);
     let mut vb = egui::ViewportBuilder::default()
