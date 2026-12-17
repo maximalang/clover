@@ -199,21 +199,30 @@ async fn serve(
             detail: crate::config::ClewdrConfig::kill_switch_message("chatgpt"),
         });
     }
-    // A paid model is only offered by an account that is marked paid: the free ones
-    // are skipped rather than asked and refused.
+    // A model is served by accounts of its own class: a free-plan model goes to free
+    // accounts only, a paid one to paid accounts only. The site's free models must
+    // never draw on a subscription's limits.
     let eligible: Vec<ChatgptAccount> = configured
         .into_iter()
         .filter(|account| {
-            (!model.advanced || account.advanced) && (!kill_switch || account.egress.is_some())
+            account.advanced == model.advanced && (!kill_switch || account.egress.is_some())
         })
         .collect();
     if eligible.is_empty() {
         return Err(ChatgptError::BadRequest {
-            detail: format!(
-                "{} needs a paid ChatGPT plan and every configured account is marked \
-                 free; set `advanced: true` on the account once its plan is upgraded",
-                model.id
-            ),
+            detail: if model.advanced {
+                format!(
+                    "{} needs a paid ChatGPT plan and every configured account is marked \
+                     free; set `advanced: true` on the account once its plan is upgraded",
+                    model.id
+                )
+            } else {
+                format!(
+                    "{} is a free-plan model and no configured account is marked free: \
+                     a subscription account is not used for it",
+                    model.id
+                )
+            },
         });
     }
 
@@ -292,10 +301,11 @@ mod tests {
     }
 
     #[test]
-    fn a_paid_model_on_a_free_account_is_refused_before_the_round_trip() {
+    fn free_models_are_served_by_free_accounts_only() {
         let model = models::resolve("gpt-6").expect("model");
-        assert!(model.advanced);
-        let account = ChatgptAccount::default();
-        assert!(!account.advanced);
+        assert!(!model.advanced);
+        let free = ChatgptAccount::default();
+        assert!(!free.advanced);
+        assert_eq!(free.advanced, model.advanced);
     }
 }

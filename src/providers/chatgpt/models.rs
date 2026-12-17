@@ -2,11 +2,14 @@
 //!
 //! The ids here are our names; the slugs are what the site's own picker sends in the
 //! `model` field of a turn. They were read from `GET /backend-api/models` on a live
-//! account on 2026-12-15, not remembered — the site renames them often, and a wrong
-//! slug is a `400` on every request.
+//! free account on 2026-12-17, not remembered — the site renames them often, and a
+//! wrong slug is a `400` on every request.
 //!
-//! `advanced` marks the models a free plan does not get, so the caller is told why
-//! instead of receiving an opaque refusal from the site.
+//! Only the models the site's picker offers on the free plan are served: Auto,
+//! Instant (`gpt-6`) and Thinking mini (`gpt-6-t-mini`). The `*-wm` work-mode slugs
+//! that also appear in the endpoint's list are not picker models and are left out, as
+//! are the paid-plan models: traffic must come from the site's free limits, never
+//! from a subscription.
 
 /// One model this leaf can route to.
 #[derive(Debug, Clone, Copy)]
@@ -22,7 +25,7 @@ pub struct ChatgptModel {
     pub advanced: bool,
 }
 
-/// Every served model.
+/// Every served model — the free picker of chatgpt.com.
 pub static MODELS: &[ChatgptModel] = &[
     ChatgptModel {
         id: "gpt-5-auto",
@@ -31,33 +34,15 @@ pub static MODELS: &[ChatgptModel] = &[
         advanced: false,
     },
     ChatgptModel {
-        id: "gpt-5-6-mini",
-        slug: "gpt-5-6-mini",
-        reasoning: false,
-        advanced: false,
-    },
-    ChatgptModel {
-        id: "gpt-5.6-terra",
-        slug: "gpt-5.6-terra-wm",
-        reasoning: true,
-        advanced: true,
-    },
-    ChatgptModel {
-        id: "gpt-5.6-luna",
-        slug: "gpt-5.6-luna-wm",
-        reasoning: true,
-        advanced: true,
-    },
-    ChatgptModel {
         id: "gpt-6",
         slug: "gpt-6",
         reasoning: true,
-        advanced: true,
+        advanced: false,
     },
     ChatgptModel {
-        id: "gpt-6-mini",
-        slug: "gpt-6-mini",
-        reasoning: false,
+        id: "gpt-6-t-mini",
+        slug: "gpt-6-t-mini",
+        reasoning: true,
         advanced: false,
     },
 ];
@@ -85,11 +70,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn served_ids_resolve_and_paid_ones_are_marked() {
+    fn served_ids_resolve_to_the_site_picker_slugs() {
         assert_eq!(resolve("gpt-5-auto").expect("model").slug, "auto");
-        assert!(resolve("gpt-5.6-terra").expect("model").advanced);
-        assert!(!resolve("gpt-5-6-mini").expect("model").advanced);
+        assert_eq!(resolve("gpt-6").expect("model").slug, "gpt-6");
+        assert_eq!(resolve("gpt-6-t-mini").expect("model").slug, "gpt-6-t-mini");
         assert_eq!(resolve("GPT-6").expect("model").slug, "gpt-6");
+        assert!(resolve("gpt-5.6-terra").is_none(), "paid models are not served");
+    }
+
+    #[test]
+    fn only_the_free_picker_models_are_served() {
+        assert_eq!(MODELS.len(), 3);
+        assert!(MODELS.iter().all(|model| !model.advanced));
     }
 
     #[test]

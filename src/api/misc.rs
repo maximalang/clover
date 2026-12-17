@@ -315,7 +315,12 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
                 .filter_map(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie, a.advanced))
                 .collect::<Vec<_>>();
             for m in chatgpt::models::MODELS {
-                if serves(&accounts, m.id, m.advanced) {
+                // Same rule as the turn path: free models are served by free accounts
+                // only, so a subscription account never hides the fact that none is.
+                if accounts
+                    .iter()
+                    .any(|(key, advanced)| *advanced == m.advanced && (candidates || health::confirmed(key, m.id)))
+                {
                     add(m.id, "chatgpt", 0);
                 }
             }

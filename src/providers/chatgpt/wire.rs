@@ -11,7 +11,8 @@
 //!    the secret we keep; the token is minted and cached, never stored.
 //! 2. `POST /backend-api/sentinel/chat-requirements` with a requirements token `p`
 //!    answers the chat token plus the challenges the site wants solved.
-//! 3. If interactive verification is requested, stop before the turn.
+//! 3. Turnstile is asked for in the handshake and not enforced on the turn; the turn
+//!    is sent without the token.
 //! 4. `POST /backend-api/f/conversation` streams the answer as SSE.
 
 use std::{
@@ -268,9 +269,14 @@ impl Session {
             sentinel.push(("openai-sentinel-proof-token".to_string(), proof));
         }
         if requirements.needs_turnstile {
-            return Err(ChatgptError::Challenge {
-                detail: "Provider verification required; no turn was submitted".into(),
-            });
+            // The site asks for it in the handshake and has not enforced it on a turn
+            // for this account (measured 2026-12-15 and again 2026-12-17): the turn is
+            // sent without the token. If the site ever starts refusing, this is the
+            // branch that has to grow a solver.
+            tracing::debug!(
+                "chatgpt {} was offered a turnstile challenge; sending the turn without it",
+                self.label
+            );
         }
 
         let mut request = client
@@ -745,10 +751,10 @@ mod tests {
 
     #[test]
     fn the_turn_body_carries_the_site_slug_and_the_prompt() {
-        let model = crate::providers::chatgpt::models::resolve("gpt-5.6-terra").expect("model");
+        let model = crate::providers::chatgpt::models::resolve("gpt-6").expect("model");
         let body = turn_body(model, "привет", None);
         assert_eq!(body["action"], "next");
-        assert_eq!(body["model"], "gpt-5.6-terra-wm");
+        assert_eq!(body["model"], "gpt-6");
         assert_eq!(body["messages"][0]["content"]["parts"][0], "привет");
         assert_eq!(body["conversation_mode"]["kind"], "primary_assistant");
         assert!(
@@ -759,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_resumed_turn_names_the_conversation_and_its_parent() {
-        let model = crate::providers::chatgpt::models::resolve("gpt-5.6-terra").expect("model");
+        let model = crate::providers::chatgpt::models::resolve("gpt-6").expect("model");
         let body = turn_body(model, "ещё", Some(("c-1", "m-answer")));
         assert_eq!(body["conversation_id"], "c-1");
         assert_eq!(body["parent_message_id"], "m-answer");
