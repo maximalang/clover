@@ -5,16 +5,20 @@
 //! accounts on 2026-12-17, not remembered — the site renames them often, and a wrong
 //! slug is a `400` on every request.
 //!
-//! Two pickers were read:
-//! * free plan: Auto (`auto`), Instant 6 (`gpt-6`), Thinking mini 6 (`gpt-6-t-mini`);
-//! * plus plan: the paid subscription models — GPT-5.6 Sol / GPT-6 / GPT-6.2, each
-//!   Instant (`*-instant`) and Thinking (`*-thinking`) — plus the free-level models
-//!   the plus picker still shows: Thinking mini 5.6 Luna (`gpt-5-6-t-mini`) and
-//!   Instant 6.2 (`gpt-6-2`), which use the site's own limits, not the subscription.
+//! Only models that draw on the site's own chat quota are served. The site's
+//! "Thinking" lane (gpt-5-6-thinking, gpt-6-thinking, gpt-6-2-thinking and the
+//! plus-picker `gpt-5-6-t-mini`) charges the Codex quota instead — `/backend-api/wham/usage`
+//! showed it used up, and every Thinking turn came back `usage_limit` while Instant
+//! turns kept working on the same account. Those models are deliberately left out:
+//! the Codex quota belongs to other work and is not for this leaf to spend.
 //!
-//! `advanced` means the model is served by plus (advanced) accounts only. The paid
-//! subscription models burn the subscription's limits; the two free-level plus
-//! models do not.
+//! Served models:
+//! * free-plan picker: Auto (`auto`), Instant 6 (`gpt-6`), Thinking mini 6
+//!   (`gpt-6-t-mini` — the free plan has no Codex quota, and this one is live);
+//! * plus-plan Instant models: GPT-5.6 Sol, GPT-6, GPT-6.2 (`*-instant`);
+//! * plus-plan free-level Instant: GPT-6.2 (`gpt-6-2`).
+//!
+//! `advanced` means the model is served by plus (advanced) accounts only.
 
 /// One model this leaf can route to.
 #[derive(Debug, Clone, Copy)]
@@ -59,40 +63,15 @@ pub static MODELS: &[ChatgptModel] = &[
         advanced: true,
     },
     ChatgptModel {
-        id: "gpt-5-6-thinking",
-        slug: "gpt-5-6-thinking",
-        reasoning: true,
-        advanced: true,
-    },
-    ChatgptModel {
         id: "gpt-6-instant",
         slug: "gpt-6-instant",
         reasoning: false,
         advanced: true,
     },
     ChatgptModel {
-        id: "gpt-6-thinking",
-        slug: "gpt-6-thinking",
-        reasoning: true,
-        advanced: true,
-    },
-    ChatgptModel {
         id: "gpt-6-2-instant",
         slug: "gpt-6-2-instant",
         reasoning: false,
-        advanced: true,
-    },
-    ChatgptModel {
-        id: "gpt-6-2-thinking",
-        slug: "gpt-6-2-thinking",
-        reasoning: true,
-        advanced: true,
-    },
-    // --- plus plan: free-level models shown on the plus picker -------------------
-    ChatgptModel {
-        id: "gpt-5-6-t-mini",
-        slug: "gpt-5-6-t-mini",
-        reasoning: true,
         advanced: true,
     },
     ChatgptModel {
@@ -130,7 +109,6 @@ mod tests {
         assert_eq!(resolve("gpt-5-auto").expect("model").slug, "auto");
         assert_eq!(resolve("gpt-6").expect("model").slug, "gpt-6");
         assert_eq!(resolve("gpt-6-t-mini").expect("model").slug, "gpt-6-t-mini");
-        assert_eq!(resolve("gpt-6-2-thinking").expect("model").slug, "gpt-6-2-thinking");
         assert_eq!(resolve("GPT-6").expect("model").slug, "gpt-6");
         assert!(resolve("gpt-5.6-terra").is_none(), "the old wm slugs are gone");
     }
@@ -140,17 +118,16 @@ mod tests {
         for id in ["gpt-5-auto", "gpt-6", "gpt-6-t-mini"] {
             assert!(!resolve(id).expect(id).advanced, "{id}");
         }
-        for id in [
-            "gpt-5-6-instant",
-            "gpt-5-6-thinking",
-            "gpt-6-instant",
-            "gpt-6-thinking",
-            "gpt-6-2-instant",
-            "gpt-6-2-thinking",
-            "gpt-5-6-t-mini",
-            "gpt-6-2",
-        ] {
+        for id in ["gpt-5-6-instant", "gpt-6-instant", "gpt-6-2-instant", "gpt-6-2"] {
             assert!(resolve(id).expect(id).advanced, "{id}");
+        }
+    }
+
+    #[test]
+    fn thinking_lane_models_are_not_served() {
+        // They spend the Codex quota, not the site's chat quota.
+        for id in ["gpt-5-6-thinking", "gpt-6-thinking", "gpt-6-2-thinking", "gpt-5-6-t-mini"] {
+            assert!(resolve(id).is_none(), "{id}");
         }
     }
 
