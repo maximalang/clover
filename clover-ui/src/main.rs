@@ -2896,6 +2896,13 @@ fn ensure_engine() {
         );
         let _ = std::fs::write(&cfg, body);
     }
+    // Ключ — свой у каждой машины и каждого пользователя Windows, а не у файла:
+    // clover.toml, перенесённый на другой компьютер, ключ с собой не приносит.
+    // Ключ живёт в %APPDATA%\clover\api.key (admin.key), заводится здесь при
+    // первом запуске и вписывается в конфиг, если файл пришёл с чужой машины.
+    let key = local_secret("api.key", 24);
+    let adm = local_secret("admin.key", 20);
+    sync_config_secrets(&cfg, &key, &adm);
     let port = read_clover_toml().map(|(p, _)| p).unwrap_or(8484);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
@@ -2918,6 +2925,63 @@ fn ensure_engine() {
             clover::serve().await
         });
     });
+}
+
+/// Ключ, выданный этой машине и этому пользователю Windows: лежит в
+/// %APPDATA%\clover\<name>, при первом запуске — случайный.
+fn local_secret(name: &str, len: usize) -> String {
+    let dir = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("clover");
+    let _ = std::fs::create_dir_all(&dir);
+    let f = dir.join(name);
+    if let Ok(s) = std::fs::read_to_string(&f) {
+        let s = s.trim().to_string();
+        if s.len() >= len {
+            return s;
+        }
+    }
+    let s = random_hex(len);
+    let _ = std::fs::write(&f, &s);
+    s
+}
+
+/// Вписывает key/admin_password машины в clover.toml (только ключи верхнего
+/// уровня — то, что внутри [[...]] таблиц, не трогаем).
+fn sync_config_secrets(path: &std::path::Path, key: &str, adm: &str) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut out = String::with_capacity(text.len() + 96);
+    let (mut has_pw, mut has_adm) = (false, false);
+    let mut in_table = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('[') {
+            in_table = true;
+        }
+        let k = t.split('=').next().map(str::trim).unwrap_or("");
+        if !in_table && k == "password" {
+            out.push_str(&format!("password = \"{key}\"\n"));
+            has_pw = true;
+        } else if !in_table && k == "admin_password" {
+            out.push_str(&format!("admin_password = \"{adm}\"\n"));
+            has_adm = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !has_pw {
+        out.push_str(&format!("password = \"{key}\"\n"));
+    }
+    if !has_adm {
+        out.push_str(&format!("admin_password = \"{adm}\"\n"));
+    }
+    if out != text {
+        let _ = std::fs::write(path, out);
+    }
 }
 
 fn random_hex(n: usize) -> String {
