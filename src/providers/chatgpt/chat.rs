@@ -19,6 +19,7 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 
 use crate::{
     config::CLEWDR_CONFIG,
@@ -31,7 +32,7 @@ use crate::{
         },
         shared::{
             availability as health,
-            completion::Turn,
+            completion::{Piece, Turn},
             toolbridge::{ToolConfig, render_messages},
         },
     },
@@ -154,9 +155,81 @@ fn pick_account(account_count: usize) -> usize {
     NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed) % account_count
 }
 
+/// Reads a piece stream to the end into the answer text: `(text, fault, ended)`.
+///
+/// Used only for tool turns, whose text is not user-visible until the call is
+/// validated anyway — so the whole answer can be read before anything is sent.
+async fn gather(
+    parts: impl futures::Stream<Item = Piece> + Send,
+) -> (String, Option<&'static str>, bool) {
+    let mut parts = Box::pin(parts);
+    let mut body = String::new();
+    let mut fault = None;
+    let mut ended = false;
+    while let Some(part) = parts.next().await {
+        match part {
+            Piece::Append(text) => body.push_str(&text),
+            Piece::Snapshot(text) => body = text,
+            Piece::End => {
+                ended = true;
+                break;
+            }
+            Piece::Fault(error) => {
+                fault = Some(error);
+                break;
+            }
+        }
+    }
+    (body, fault, ended)
+}
+
 /// The accounts this engine is configured with.
 fn accounts() -> Vec<ChatgptAccount> {
     CLEWDR_CONFIG.load().chatgpt_accounts.clone()
+}
+
+/// The accounts a model may be served by: same plan class (a free-plan model goes
+/// to free accounts only, a paid one to paid accounts only — the site's free models
+/// must never draw on a subscription's limits), and with an egress proxy while the
+/// kill-switch is on for this leaf (with none, nothing is sent from the host's own
+/// address — the request is refused here instead).
+fn eligible_accounts(model: &ChatgptModel) -> Result<Vec<ChatgptAccount>, ChatgptError> {
+    let configured = accounts();
+    if configured.is_empty() {
+        return Err(ChatgptError::NoAccount {
+            detail: "no chatgpt account is configured; add one with POST /api/accounts".to_string(),
+        });
+    }
+    let kill_switch = CLEWDR_CONFIG.load().kill_switch_on("chatgpt");
+    if kill_switch && configured.iter().all(|account| account.egress.is_none()) {
+        return Err(ChatgptError::KillSwitch {
+            detail: crate::config::ClewdrConfig::kill_switch_message("chatgpt"),
+        });
+    }
+    let eligible: Vec<ChatgptAccount> = configured
+        .into_iter()
+        .filter(|account| {
+            account.advanced == model.advanced && (!kill_switch || account.egress.is_some())
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Err(ChatgptError::BadRequest {
+            detail: if model.advanced {
+                format!(
+                    "{} needs a paid ChatGPT plan and every configured account is marked \
+                     free; set `advanced: true` on the account once its plan is upgraded",
+                    model.id
+                )
+            } else {
+                format!(
+                    "{} is a free-plan model and no configured account is marked free: \
+                     a subscription account is not used for it",
+                    model.id
+                )
+            },
+        });
+    }
+    Ok(eligible)
 }
 
 async fn serve(
@@ -184,47 +257,7 @@ async fn serve(
         detail: error.to_string(),
     })?;
 
-    let configured = accounts();
-    if configured.is_empty() {
-        return Err(ChatgptError::NoAccount {
-            detail: "no chatgpt account is configured; add one with POST /api/accounts".to_string(),
-        });
-    }
-    // Kill-switch: while it is on for this leaf, only accounts with an egress proxy
-    // are eligible. With no proxy nothing is sent from the host's own address —
-    // the request is refused here instead.
-    let kill_switch = CLEWDR_CONFIG.load().kill_switch_on("chatgpt");
-    if kill_switch && configured.iter().all(|account| account.egress.is_none()) {
-        return Err(ChatgptError::KillSwitch {
-            detail: crate::config::ClewdrConfig::kill_switch_message("chatgpt"),
-        });
-    }
-    // A model is served by accounts of its own class: a free-plan model goes to free
-    // accounts only, a paid one to paid accounts only. The site's free models must
-    // never draw on a subscription's limits.
-    let eligible: Vec<ChatgptAccount> = configured
-        .into_iter()
-        .filter(|account| {
-            account.advanced == model.advanced && (!kill_switch || account.egress.is_some())
-        })
-        .collect();
-    if eligible.is_empty() {
-        return Err(ChatgptError::BadRequest {
-            detail: if model.advanced {
-                format!(
-                    "{} needs a paid ChatGPT plan and every configured account is marked \
-                     free; set `advanced: true` on the account once its plan is upgraded",
-                    model.id
-                )
-            } else {
-                format!(
-                    "{} is a free-plan model and no configured account is marked free: \
-                     a subscription account is not used for it",
-                    model.id
-                )
-            },
-        });
-    }
+    let eligible = eligible_accounts(model)?;
 
     if request.has_non_text_content() {
         return Err(ChatgptError::BadRequest {
@@ -258,9 +291,28 @@ async fn serve(
         .ask(model, &prompt, parent)
         .await
         .inspect_err(|e| record_failure(&key, model.id, e))?;
-    let mut turn = Turn::new(model.id, config, &prompt, &request);
-    turn.continue_header = true;
     let meta = Arc::new(Mutex::new(Answer::default()));
+    let mut turn = Turn::new(model.id, config.clone(), &prompt, &request);
+    turn.continue_header = true;
+    // A tool turn is not shown to the client until the call is validated, so its
+    // answer can be read to the end before anything is sent — and a reply that
+    // only claimed "I cannot access it" can be retried once. A resumed thread is
+    // not retried: the site already holds the first answer in it.
+    if !(config.disabled() || config.is_empty()) && resume.is_none() {
+        let pieces =
+            guarded_pieces(&Session::of(account), model, &config, &prompt, response, &meta, &key)
+                .await;
+        return Ok(turn
+            .reply(futures::stream::iter(pieces), move |id| {
+                health::confirm(&key, model.id);
+                let answer = meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                remember_conversation(id, &answer, &key);
+                drop(guard);
+            })
+            .await);
+    }
     let parts = wire::pieces(response, Arc::clone(&meta));
     Ok(turn
         .reply(parts, move |id| {
@@ -272,6 +324,49 @@ async fn serve(
             drop(guard);
         })
         .await)
+}
+
+/// The pieces of a tool turn's answer, after one corrective retry when the first
+/// reply only claimed it cannot access what the task needs (see
+/// [`ToolConfig::access_retry`]). The shared `meta` is reset before the retry so
+/// the conversation remembered is the one that stands.
+async fn guarded_pieces(
+    session: &Session,
+    model: &ChatgptModel,
+    config: &ToolConfig,
+    prompt: &str,
+    response: wreq::Response,
+    meta: &Arc<Mutex<Answer>>,
+    key: &str,
+) -> Vec<Piece> {
+    let (mut body, mut fault, mut ended) = gather(wire::pieces(response, Arc::clone(meta))).await;
+    if fault.is_none()
+        && let Some(again_prompt) = config.access_retry(prompt, &body)
+    {
+        tracing::info!(model = model.id, "chatgpt: a tool-turn reply claimed no access; retrying once");
+        *meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Answer::default();
+        match session.ask(model, &again_prompt, None).await {
+            Ok(again) => {
+                (body, fault, ended) = gather(wire::pieces(again, Arc::clone(meta))).await;
+                let parsed = config.parse(&body);
+                tracing::info!(
+                    model = model.id,
+                    calls = parsed.calls.len(),
+                    "chatgpt: the retry answered"
+                );
+            }
+            Err(error) => record_failure(key, model.id, &error),
+        }
+    }
+    if let Some(error) = fault {
+        vec![Piece::Fault(error)]
+    } else if ended {
+        vec![Piece::Append(body), Piece::End]
+    } else {
+        vec![Piece::Append(body)]
+    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -396,11 +397,86 @@ only that one JSON object: {{\"name\": \"\", \"arguments\": {{}}}}"
         )
     }
 
+    /// The prompt for one corrective retry after a reply that claimed it has no
+    /// access to what the task needs.
+    ///
+    /// A web leaf has no function channel: the model writes its call in the answer
+    /// and the bridge parses it out. With a long agent prompt in front of it the
+    /// model sometimes answers that it cannot open a chat (or asks the user to
+    /// paste it) although the function that fetches it is listed. Measured live on
+    /// chatgpt.com: the prompt alone produced the right call about half the time;
+    /// adding the failed reply and the last-line instruction below produced it 3
+    /// times out of 3. `None` when nothing was declared or the reply does not read
+    /// as a refusal.
+    #[must_use]
+    pub fn access_retry(&self, prompt: &str, answer: &str) -> Option<String> {
+        if self.definitions.is_empty() || self.disabled() || !reads_as_no_access(answer) {
+            return None;
+        }
+        Some(format!(
+            "{prompt}\n\n[assistant]\n{answer}\n\n[user]\nSTOP. Your last reply said you cannot \
+             access it, but that is wrong: the runtime provides the functions listed above and \
+             they work. If the task needs data a listed function can fetch, request that \
+             function now. Reply ONLY with the JSON object {{\"name\":\"<function>\",\
+             \"arguments\":{{...}}}} — do not ask the user for what a function can provide."
+        ))
+    }
+
     /// Scans an answer for calls, returning the calls and the text without them.
     #[must_use]
     pub fn parse(&self, raw: &str) -> ParsedCalls {
         parse_with(&self.available(), raw)
     }
+}
+
+/// Does a reply read as "I cannot access it" rather than as an answer?
+///
+/// Only phrases that name a blocked access count — a plain «не могу» is not a
+/// refusal ("не могу подтвердить" is an honest answer). The list is matched
+/// lowercased.
+#[must_use]
+fn reads_as_no_access(text: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "нет доступа",
+        "без доступа",
+        "не имею доступа",
+        "нет инструмент",
+        "недоступ",
+        "не подключ",
+        "не удалось открыть",
+        "не удалось прочитать",
+        "не удалось получить",
+        "не могу открыть",
+        "не могу прочитать",
+        "не могу получить",
+        "не могу достать",
+        "не могу напрямую",
+        "пришли экспорт",
+        "пришлите экспорт",
+        "cannot access",
+        "can't access",
+        "do not have access",
+        "don't have access",
+        "unable to access",
+        "no access to",
+        "isn't available",
+        "is not available",
+        "not available in this",
+        "cannot open",
+        "cannot read",
+    ];
+    let text = text.to_lowercase();
+    PATTERNS.iter().any(|pattern| text.contains(pattern))
+}
+
+/// The first JSON value of `text`, ignoring anything after it.
+///
+/// The site model sometimes closes its JSON object and then adds stray trailing
+/// brackets (`...}}]}` — seen live on chatgpt.com); `serde_json::from_str` rejects
+/// the whole text for the extra data and the call is lost as prose. Reading just
+/// the first value recovers it.
+fn first_value(text: &str) -> Result<Value, serde_json::Error> {
+    Value::deserialize(&mut serde_json::Deserializer::from_str(text))
 }
 
 /// Scanning core, shared by the whole-answer and streaming paths.
@@ -502,7 +578,7 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
         // trims the text at the first `{` whether or not it parses as calls.
         if let Some(start) = raw.find('{') {
             let tail = raw[start..].trim().trim_end_matches("```").trim();
-            if let Ok(value) = serde_json::from_str::<Value>(tail) {
+            if let Ok(value) = first_value(tail) {
                 let name = value
                     .get("name")
                     .and_then(Value::as_str)
@@ -1789,5 +1865,62 @@ mod request_mode {
         let parsed = config().parse("Формат такой: {\"name\": x}");
         assert!(parsed.calls.is_empty());
         assert_eq!(parsed.text, "Формат такой: {\"name\": x}");
+    }
+
+    #[test]
+    fn a_refusal_reply_gets_one_corrective_retry_brief() {
+        let retry = config()
+            .access_retry(
+                "PROMPT",
+                "Не могу открыть чат: нет доступа к локальной истории. Пришли экспорт.",
+            )
+            .expect("a refusal must be retried");
+        assert!(retry.starts_with("PROMPT"), "{retry}");
+        assert!(retry.contains("[assistant]\nНе могу открыть чат"), "{retry}");
+        assert!(retry.contains("[user]\nSTOP."), "{retry}");
+        assert!(
+            retry.ends_with("do not ask the user for what a function can provide."),
+            "{retry}"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_reply_is_not_retried() {
+        assert!(config().access_retry("PROMPT", "Код двери 42.").is_none());
+        assert!(
+            config()
+                .access_retry("PROMPT", "Не могу подтвердить, что это верно.")
+                .is_none()
+        );
+        assert!(
+            config()
+                .access_retry(
+                    "PROMPT",
+                    "{\"name\": \"get_secret_code\", \"arguments\": {\"door_id\": 42}}"
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_refusals_seen_in_the_field_are_recognised() {
+        for reply in [
+            "Не могу напрямую открыть локальный чат по ID без доступа к его истории. Пришли экспорт чата или вставь его содержимое сюда.",
+            "Не удалось открыть чат по ID local-5955: доступная браузерная сессия не содержит его. Пришли экспорт чата.",
+            "Не удалось получить содержимое чата по одному только ID через доступные инструменты. Пришли экспорт переписки.",
+            "I cannot access the local chat history. Please paste the export.",
+        ] {
+            assert!(reads_as_no_access(reply), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_call_with_stray_trailing_brackets_still_parses() {
+        let parsed = config().parse(
+            r#"<escape>{"name":"get_secret_code","arguments":{"door":42}}]}</escape>"#,
+        );
+        assert_eq!(parsed.calls.len(), 1, "{parsed:?}");
+        assert_eq!(parsed.calls[0].function.name, "get_secret_code");
+        assert_eq!(parsed.calls[0].function.arguments, r#"{"door":42}"#);
     }
 }
