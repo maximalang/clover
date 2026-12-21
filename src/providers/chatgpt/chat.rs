@@ -299,9 +299,16 @@ async fn serve(
     // only claimed "I cannot access it" can be retried once. A resumed thread is
     // not retried: the site already holds the first answer in it.
     if !(config.disabled() || config.is_empty()) && resume.is_none() {
-        let pieces =
-            guarded_pieces(&Session::of(account), model, &config, &prompt, response, &meta, &key)
-                .await;
+        let pieces = guarded_pieces(
+            &Session::of(account),
+            model,
+            &config,
+            &prompt,
+            response,
+            &meta,
+            &key,
+        )
+        .await;
         return Ok(turn
             .reply(futures::stream::iter(pieces), move |id| {
                 health::confirm(&key, model.id);
@@ -343,7 +350,10 @@ async fn guarded_pieces(
     if fault.is_none()
         && let Some(again_prompt) = config.access_retry(prompt, &body)
     {
-        tracing::info!(model = model.id, "chatgpt: a tool-turn reply claimed no access; retrying once");
+        tracing::info!(
+            model = model.id,
+            "chatgpt: a tool-turn reply claimed no access; retrying once"
+        );
         *meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Answer::default();

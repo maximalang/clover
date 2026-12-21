@@ -317,10 +317,9 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
             for m in chatgpt::models::MODELS {
                 // Same rule as the turn path: free models are served by free accounts
                 // only, so a subscription account never hides the fact that none is.
-                if accounts
-                    .iter()
-                    .any(|(key, advanced)| *advanced == m.advanced && (candidates || health::confirmed(key, m.id)))
-                {
+                if accounts.iter().any(|(key, advanced)| {
+                    *advanced == m.advanced && (candidates || health::confirmed(key, m.id))
+                }) {
                     add(m.id, "chatgpt", 0);
                 }
             }

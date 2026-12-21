@@ -1876,7 +1876,10 @@ mod request_mode {
             )
             .expect("a refusal must be retried");
         assert!(retry.starts_with("PROMPT"), "{retry}");
-        assert!(retry.contains("[assistant]\nНе могу открыть чат"), "{retry}");
+        assert!(
+            retry.contains("[assistant]\nНе могу открыть чат"),
+            "{retry}"
+        );
         assert!(retry.contains("[user]\nSTOP."), "{retry}");
         assert!(
             retry.ends_with("do not ask the user for what a function can provide."),
@@ -1916,9 +1919,8 @@ mod request_mode {
 
     #[test]
     fn a_call_with_stray_trailing_brackets_still_parses() {
-        let parsed = config().parse(
-            r#"<escape>{"name":"get_secret_code","arguments":{"door":42}}]}</escape>"#,
-        );
+        let parsed = config()
+            .parse(r#"<escape>{"name":"get_secret_code","arguments":{"door":42}}]}</escape>"#);
         assert_eq!(parsed.calls.len(), 1, "{parsed:?}");
         assert_eq!(parsed.calls[0].function.name, "get_secret_code");
         assert_eq!(parsed.calls[0].function.arguments, r#"{"door":42}"#);

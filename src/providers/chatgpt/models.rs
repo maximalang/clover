@@ -110,7 +110,10 @@ mod tests {
         assert_eq!(resolve("gpt-6").expect("model").slug, "gpt-6");
         assert_eq!(resolve("gpt-6-t-mini").expect("model").slug, "gpt-6-t-mini");
         assert_eq!(resolve("GPT-6").expect("model").slug, "gpt-6");
-        assert!(resolve("gpt-5.6-terra").is_none(), "the old wm slugs are gone");
+        assert!(
+            resolve("gpt-5.6-terra").is_none(),
+            "the old wm slugs are gone"
+        );
     }
 
     #[test]
@@ -118,7 +121,12 @@ mod tests {
         for id in ["gpt-5-auto", "gpt-6", "gpt-6-t-mini"] {
             assert!(!resolve(id).expect(id).advanced, "{id}");
         }
-        for id in ["gpt-5-6-instant", "gpt-6-instant", "gpt-6-2-instant", "gpt-6-2"] {
+        for id in [
+            "gpt-5-6-instant",
+            "gpt-6-instant",
+            "gpt-6-2-instant",
+            "gpt-6-2",
+        ] {
             assert!(resolve(id).expect(id).advanced, "{id}");
         }
     }
@@ -126,7 +134,12 @@ mod tests {
     #[test]
     fn thinking_lane_models_are_not_served() {
         // They spend the Codex quota, not the site's chat quota.
-        for id in ["gpt-5-6-thinking", "gpt-6-thinking", "gpt-6-2-thinking", "gpt-5-6-t-mini"] {
+        for id in [
+            "gpt-5-6-thinking",
+            "gpt-6-thinking",
+            "gpt-6-2-thinking",
+            "gpt-5-6-t-mini",
+        ] {
             assert!(resolve(id).is_none(), "{id}");
         }
     }
