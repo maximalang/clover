@@ -1,12 +1,12 @@
 [package]
 name = "clover-ui"
-version = "0.14.1"
+version = "0.14.3"
 publish = false
 license = "AGPL-3.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -25,3 +25,6 @@ xdg = ["clover/xdg"]
 
 [build-dependencies]
 embed-resource = "2"
+
+[dev-dependencies]
+toml = "0.8"

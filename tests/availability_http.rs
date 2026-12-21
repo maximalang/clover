@@ -65,7 +65,9 @@ async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
     assert_eq!(status, StatusCode::OK);
     let ids = response["data"].as_array().unwrap();
     assert!(ids.iter().any(|m| m["id"] == "gpt-5-auto"));
-    assert!(!ids.iter().any(|m| m["id"] == "gpt-6"));
+    assert!(ids.iter().any(|m| m["id"] == "gpt-6"));
+    assert!(ids.iter().any(|m| m["id"] == "gpt-6-t-mini"));
+    assert!(!ids.iter().any(|m| m["id"] == "gpt-5.6-terra"));
     for url in ["/v1/models", "/code/v1/models?candidates=true"] {
         let (status, body) = call(&router, url, Some(&key), None).await;
         assert_eq!(status, StatusCode::OK);
@@ -73,7 +75,9 @@ async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
     }
     let chat = "/v1/chat/completions";
     assert_eq!(
-        call(&router, chat, Some(&key), Some("gpt-6")).await.0,
+        call(&router, chat, Some(&key), Some("gpt-5.6-terra"))
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
     config.kill_switch.push("chatgpt".into());

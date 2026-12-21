@@ -1,4 +1,40 @@
-# Release Notes — v0.13.8
+# Release Notes — v0.14.3
+
+## Features
+
+- Route ChatGPT accounts to models available to their subscription tier and
+  site picker; expose site-quota and Thinking-lane model choices accurately.
+- Add copy-to-clipboard controls in the desktop UI and use a per-machine API
+  key for desktop access.
+- Replace the desktop renderer with glow/OpenGL, reduce unused accessibility
+  and graphics dependencies, and improve transparent-window zoom behavior.
+- Improve ChatGPT tool-call parsing and retry handling for tool turns that
+  report no access.
+
+## Fixes and security
+
+- Preserve generated desktop authentication keys at TOML root scope, even when
+  account tables are present.
+- Fail closed when ChatGPT requires a Turnstile challenge; do not send the
+  conversation request without a supported challenge token.
+- Format the release candidate and make the Windows BoringSSL build use the
+  no-assembly static-CRT toolchain in CI.
+
+## 更新内容
+
+- 按账号订阅档位和站点模型选择器路由 ChatGPT 模型，准确呈现站点配额与
+  Thinking 通道可用的模型。
+- 桌面界面增加复制到剪贴板控件，并使用每台机器独立的 API 密钥。
+- 桌面渲染切换到 glow/OpenGL，减少未使用的无障碍和图形依赖，并修复
+  透明窗口缩放时的原生边框与滚动条残留。
+- 改进 ChatGPT 工具调用解析及“无权限”工具轮次的重试处理。
+- 即使配置中存在账号表，也将生成的桌面认证密钥保留在 TOML 根级；
+  上游要求 Turnstile 时安全失败，不发送缺少挑战令牌的对话请求。
+- Windows CI 采用无汇编静态 CRT 的 BoringSSL 工具链构建。
+
+<!-- Previous release notes are retained below. -->
+
+## Previous release: v0.13.8
 
 ## Features
 

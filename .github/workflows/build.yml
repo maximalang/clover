@@ -16,6 +16,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      CMAKE_TOOLCHAIN_FILE: '${{ github.workspace }}/toolchains/boringssl-noasm.cmake'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,9 +27,13 @@ jobs:
           choco install nasm --no-progress -y
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           'C:\Program Files\NASM' >> $env:GITHUB_PATH
-          rustup component add clippy
+          # Pin stable to the locally verified toolchain so future stable
+          # lint/API changes cannot silently break this release lane.
+          rustup toolchain install 1.98.0 --profile minimal --component clippy
+          rustup default 1.98.0
           rustup toolchain install nightly --profile minimal --component rustfmt
           rustup target add wasm32-unknown-unknown
+
       - name: Format, lint and test
         run: cargo xtask ci
       - name: Build portable desktop app
