@@ -16,6 +16,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      CMAKE_TOOLCHAIN_FILE: '${{ github.workspace }}/toolchains/boringssl-noasm.cmake'
     steps:
       - uses: actions/checkout@v6
         with:

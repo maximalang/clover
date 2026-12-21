@@ -5,7 +5,7 @@ From the repository root, install the Rust toolchain, LLVM (including `libclang`
 ```sh
 export PATH="$LLVM_BIN:$PATH"
 export LIBCLANG_PATH="$LLVM_BIN"
-export CMAKE_TOOLCHAIN_FILE="$PWD/toolchains/boringssl-noasm.cmake"
+export CMAKE_TOOLCHAIN_FILE="$(cygpath -m "$PWD/toolchains/boringssl-noasm.cmake")"
 cargo build --locked --release -p clover-ui
 ```
 

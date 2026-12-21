@@ -268,16 +268,7 @@ impl Session {
         if let Some(proof) = requirements.proof {
             sentinel.push(("openai-sentinel-proof-token".to_string(), proof));
         }
-        if requirements.needs_turnstile {
-            // The site asks for it in the handshake and has not enforced it on a turn
-            // for this account (measured 2026-12-15 and again 2026-12-17): the turn is
-            // sent without the token. If the site ever starts refusing, this is the
-            // branch that has to grow a solver.
-            tracing::debug!(
-                "chatgpt {} was offered a turnstile challenge; sending the turn without it",
-                self.label
-            );
-        }
+        ensure_turnstile_supported(requirements.needs_turnstile)?;
 
         let mut request = client
             .post(format!("{SITE}/backend-api/f/conversation"))
@@ -613,6 +604,18 @@ fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
     Ok(answer)
 }
 
+/// Refuse to submit a turn when the site requires an unsupported challenge.
+fn ensure_turnstile_supported(required: bool) -> Result<(), ChatgptError> {
+    if required {
+        return Err(ChatgptError::Challenge {
+            detail:
+                "the site requires a Turnstile token, but no supported challenge flow is available"
+                    .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Map a transport failure.
 fn transport(error: &wreq::Error) -> ChatgptError {
     ChatgptError::Upstream {
@@ -623,6 +626,12 @@ fn transport(error: &wreq::Error) -> ChatgptError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_turnstile_challenge_fails_closed_before_a_conversation_request() {
+        let error = ensure_turnstile_supported(true).expect_err("must not submit without token");
+        assert!(matches!(error, ChatgptError::Challenge { .. }));
+    }
 
     #[test]
     fn a_cookie_without_a_session_token_is_refused_before_any_round_trip() {
