@@ -11,8 +11,7 @@
 //!    the secret we keep; the token is minted and cached, never stored.
 //! 2. `POST /backend-api/sentinel/chat-requirements` with a requirements token `p`
 //!    answers the chat token plus the challenges the site wants solved.
-//! 3. Turnstile is asked for in the handshake and not enforced on the turn; the turn
-//!    is sent without the token.
+//! 3. If Turnstile is required, stop before constructing or sending a turn.
 //! 4. `POST /backend-api/f/conversation` streams the answer as SSE.
 
 use std::{
@@ -261,34 +260,36 @@ impl Session {
             .requirements(&client, &auth, &requirements_token)
             .await?;
 
-        let mut sentinel = vec![(
-            "openai-sentinel-chat-requirements-token".to_string(),
-            requirements.chat_token.clone(),
-        )];
-        if let Some(proof) = requirements.proof {
-            sentinel.push(("openai-sentinel-proof-token".to_string(), proof));
-        }
-        ensure_turnstile_supported(requirements.needs_turnstile)?;
+        let response = send_if_turnstile_supported(requirements.needs_turnstile, || async {
+            let mut sentinel = vec![(
+                "openai-sentinel-chat-requirements-token".to_string(),
+                requirements.chat_token.clone(),
+            )];
+            if let Some(proof) = requirements.proof.clone() {
+                sentinel.push(("openai-sentinel-proof-token".to_string(), proof));
+            }
 
-        let mut request = client
-            .post(format!("{SITE}/backend-api/f/conversation"))
-            .header("user-agent", USER_AGENT)
-            .header("cookie", &self.cookie)
-            .header("oai-device-id", self.device_id())
-            .header("oai-language", "en-US")
-            .header("authorization", &auth)
-            .header("origin", SITE)
-            .header("referer", format!("{SITE}/"))
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json");
-        for (name, value) in &sentinel {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let response = request
-            .json(&turn_body(model, prompt, parent))
-            .send()
-            .await
-            .map_err(|error| transport(&error))?;
+            let mut request = client
+                .post(format!("{SITE}/backend-api/f/conversation"))
+                .header("user-agent", USER_AGENT)
+                .header("cookie", &self.cookie)
+                .header("oai-device-id", self.device_id())
+                .header("oai-language", "en-US")
+                .header("authorization", &auth)
+                .header("origin", SITE)
+                .header("referer", format!("{SITE}/"))
+                .header("accept", "text/event-stream")
+                .header("content-type", "application/json");
+            for (name, value) in &sentinel {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request
+                .json(&turn_body(model, prompt, parent))
+                .send()
+                .await
+                .map_err(|error| transport(&error))
+        })
+        .await?;
 
         let status = response.status().as_u16();
         let wait = availability::retry_after(response.headers());
@@ -616,6 +617,15 @@ fn ensure_turnstile_supported(required: bool) -> Result<(), ChatgptError> {
     Ok(())
 }
 
+async fn send_if_turnstile_supported<T, F, Fut>(required: bool, send: F) -> Result<T, ChatgptError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ChatgptError>>,
+{
+    ensure_turnstile_supported(required)?;
+    send().await
+}
+
 /// Map a transport failure.
 fn transport(error: &wreq::Error) -> ChatgptError {
     ChatgptError::Upstream {
@@ -627,10 +637,27 @@ fn transport(error: &wreq::Error) -> ChatgptError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn required_turnstile_challenge_fails_closed_before_a_conversation_request() {
-        let error = ensure_turnstile_supported(true).expect_err("must not submit without token");
+    #[tokio::test]
+    async fn required_turnstile_stops_before_the_conversation_request_sender() {
+        use std::cell::Cell;
+
+        let sends = Cell::new(0);
+        let error = send_if_turnstile_supported(true, || async {
+            sends.set(sends.get() + 1);
+            Ok(())
+        })
+        .await
+        .expect_err("must not submit without token");
         assert!(matches!(error, ChatgptError::Challenge { .. }));
+        assert_eq!(sends.get(), 0, "conversation sender must not run");
+
+        send_if_turnstile_supported(false, || async {
+            sends.set(sends.get() + 1);
+            Ok(())
+        })
+        .await
+        .expect("non-challenged request is sent");
+        assert_eq!(sends.get(), 1, "normal path should invoke sender");
     }
 
     #[test]
