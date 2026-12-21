@@ -245,6 +245,40 @@ pub async fn api_auth(AuthBearer(t): AuthBearer) -> StatusCode {
     StatusCode::OK
 }
 
+// Curated per provider, using only existing catalogue signals: Grok's sole Basic
+// product, GPT-6's reasoning-capable free entry, and Gemini's first free entry.
+// Keep this explicit: catalogue order/tiers are the deterministic fallback, not
+// a claim of cross-provider benchmark ranking.
+const FREE_MODEL_DEFAULTS: &[(&str, &str)] = &[
+    ("grok", "grok-chat-fast"),
+    ("chatgpt", "gpt-6"),
+    ("gemini", "gemini-4-hydrogen"),
+];
+
+fn is_free_default(provider: &str, model: &str) -> bool {
+    FREE_MODEL_DEFAULTS
+        .iter()
+        .any(|(owner, id)| *owner == provider && *id == model)
+}
+
+fn model_entry(
+    id: &str,
+    owner: &str,
+    created: i64,
+    pricing: Option<&str>,
+    recommended: bool,
+) -> Value {
+    let mut model = json!({"id":id,"object":"model","created":created,"owned_by":owner});
+    if let Some(tier) = pricing {
+        let label = if tier == "free" { "Free" } else { "Paid" };
+        model["pricing"] = json!({"tier":tier,"label":label});
+    }
+    if recommended {
+        model["recommended"] = json!(true);
+    }
+    model
+}
+
 /// The explicit candidates view bootstraps a first request. It is not the
 /// normal models feed: a configured plan alone is never evidence of access.
 #[derive(Deserialize, Default)]
@@ -270,9 +304,10 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
     use crate::providers::{chatgpt, gemini, grok, shared::availability as health};
     let cfg = CLEWDR_CONFIG.load();
     let mut data = Vec::new();
-    let mut add = |id: &str, owner: &str, created: i64| {
-        data.push(json!({"id":id,"object":"model","created":created,"owned_by":owner}));
-    };
+    let mut add =
+        |id: &str, owner: &str, created: i64, pricing: Option<&str>, recommended: bool| {
+            data.push(model_entry(id, owner, created, pricing, recommended));
+        };
     if health::wait_for("claude").is_none()
         && !cfg.disabled_off("claude")
         && (!cfg.kill_switch_on("claude") || cfg.wreq_proxy.is_some())
@@ -283,7 +318,7 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
                 .iter()
                 .any(|id| candidates || health::confirmed(id, &model))
             {
-                add(&model, "clewdr", 0);
+                add(&model, "clewdr", 0, None, false);
             }
         }
     }
@@ -293,8 +328,20 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
             && let Some(tier) = grok::chat::ready_plan()
         {
             for m in grok::models::CHAT_MODELS {
-                if m.tier <= tier && (candidates || grok::chat::verified(m)) {
-                    add(m.id, "grok", i64::try_from(m.created).unwrap_or_default());
+                // The catalogue is ordered by the provider's product list; Basic is
+                // the free tier, and its sole served product is the free default.
+                let free = m.tier == grok::models::GrokTier::Basic;
+                if m.tier <= tier
+                    && (candidates || grok::chat::verified(m))
+                    && (m.tier != grok::models::GrokTier::Basic || is_free_default("grok", m.id))
+                {
+                    add(
+                        m.id,
+                        "grok",
+                        i64::try_from(m.created).unwrap_or_default(),
+                        Some(if free { "free" } else { "paid" }),
+                        free,
+                    );
                 }
             }
         }
@@ -315,12 +362,22 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
                 .filter_map(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie, a.advanced))
                 .collect::<Vec<_>>();
             for m in chatgpt::models::MODELS {
-                // Same rule as the turn path: free models are served by free accounts
-                // only, so a subscription account never hides the fact that none is.
-                if accounts.iter().any(|(key, advanced)| {
-                    *advanced == m.advanced && (candidates || health::confirmed(key, m.id))
-                }) {
-                    add(m.id, "chatgpt", 0);
+                // Prefer GPT-6's reasoning-capable free picker entry. Keep every
+                // subscription-only model, but not the other free choices.
+                let free = !m.advanced;
+                let recommended = is_free_default("chatgpt", m.id);
+                if (m.advanced || recommended)
+                    && accounts.iter().any(|(key, advanced)| {
+                        *advanced == m.advanced && (candidates || health::confirmed(key, m.id))
+                    })
+                {
+                    add(
+                        m.id,
+                        "chatgpt",
+                        0,
+                        Some(if free { "free" } else { "paid" }),
+                        recommended,
+                    );
                 }
             }
         }
@@ -331,8 +388,18 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
                 .filter_map(|a| eligible("gemini", a.egress.is_some(), &a.cookie, a.advanced))
                 .collect::<Vec<_>>();
             for m in gemini::models::MODELS {
-                if serves(&accounts, m.id, m.advanced) {
-                    add(m.id, "gemini", 0);
+                // The first free entry is the deterministic curated default;
+                // catalogue order is the only ranking signal in this repository.
+                let free = !m.advanced;
+                let recommended = is_free_default("gemini", m.id);
+                if (m.advanced || recommended) && serves(&accounts, m.id, m.advanced) {
+                    add(
+                        m.id,
+                        "gemini",
+                        0,
+                        Some(if free { "free" } else { "paid" }),
+                        recommended,
+                    );
                 }
             }
         }
@@ -540,6 +607,53 @@ mod tests {
     use clewdr_types::CookieStatusApi;
 
     use super::*;
+
+    #[test]
+    fn curated_free_defaults_are_one_per_provider_and_match_the_source_catalogues() {
+        assert_eq!(FREE_MODEL_DEFAULTS.len(), 3);
+        assert!(is_free_default("grok", "grok-chat-fast"));
+        assert!(is_free_default("chatgpt", "gpt-6"));
+        assert!(is_free_default("gemini", "gemini-4-hydrogen"));
+        assert!(!is_free_default("chatgpt", "gpt-6-t-mini"));
+
+        let free_chatgpt = crate::providers::chatgpt::models::MODELS
+            .iter()
+            .filter(|model| !model.advanced)
+            .filter(|model| is_free_default("chatgpt", model.id))
+            .count();
+        let free_gemini = crate::providers::gemini::models::MODELS
+            .iter()
+            .filter(|model| !model.advanced)
+            .filter(|model| is_free_default("gemini", model.id))
+            .count();
+        let free_grok = crate::providers::grok::models::CHAT_MODELS
+            .iter()
+            .filter(|model| model.tier == crate::providers::grok::models::GrokTier::Basic)
+            .filter(|model| is_free_default("grok", model.id))
+            .count();
+        assert_eq!((free_chatgpt, free_gemini, free_grok), (1, 1, 1));
+    }
+
+    #[test]
+    fn model_metadata_is_additive_and_claude_stays_unclassified() {
+        let free = model_entry("gpt-6", "chatgpt", 0, Some("free"), true);
+        assert_eq!(free["id"], "gpt-6");
+        assert_eq!(free["object"], "model");
+        assert_eq!(free["created"], 0);
+        assert_eq!(free["owned_by"], "chatgpt");
+        assert_eq!(free["pricing"]["tier"], "free");
+        assert_eq!(free["pricing"]["label"], "Free");
+        assert_eq!(free["recommended"], true);
+
+        let paid = model_entry("gpt-6-2", "chatgpt", 0, Some("paid"), false);
+        assert_eq!(paid["pricing"]["tier"], "paid");
+        assert_eq!(paid["pricing"]["label"], "Paid");
+        assert!(paid.get("recommended").is_none());
+
+        let claude = model_entry("claude-sonnet-5-5", "clewdr", 0, None, false);
+        assert!(claude.get("pricing").is_none());
+        assert!(claude.get("recommended").is_none());
+    }
 
     /// The same cookie, carrying an OAuth token as a live one would.
     fn cookie_with_token() -> CookieStatus {

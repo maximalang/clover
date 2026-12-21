@@ -46,11 +46,19 @@ async fn call(
 async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
     let mut config = ClewdrConfig::default().validate();
     config.no_fs = true;
-    config.chatgpt_accounts = vec![ChatgptAccount {
-        label: Some("fixture".into()),
-        cookie: uuid::Uuid::new_v4().to_string(),
-        ..Default::default()
-    }];
+    config.chatgpt_accounts = vec![
+        ChatgptAccount {
+            label: Some("fixture-free".into()),
+            cookie: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        },
+        ChatgptAccount {
+            label: Some("fixture-paid".into()),
+            cookie: uuid::Uuid::new_v4().to_string(),
+            advanced: true,
+            ..Default::default()
+        },
+    ];
     let key = config.password().to_string();
     CLEWDR_CONFIG.store(Arc::new(config.clone()));
     let router = RouterBuilder::new().with_default_setup().build();
@@ -64,9 +72,17 @@ async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
     let (status, response) = call(&router, candidates, Some(&key), None).await;
     assert_eq!(status, StatusCode::OK);
     let ids = response["data"].as_array().unwrap();
-    assert!(ids.iter().any(|m| m["id"] == "gpt-5-auto"));
-    assert!(ids.iter().any(|m| m["id"] == "gpt-6"));
-    assert!(ids.iter().any(|m| m["id"] == "gpt-6-t-mini"));
+    assert!(ids.iter().any(|m| {
+        m["id"] == "gpt-6"
+            && m["pricing"]["tier"] == "free"
+            && m["pricing"]["label"] == "Free"
+            && m["recommended"] == true
+    }));
+    assert!(!ids.iter().any(|m| m["id"] == "gpt-5-auto"));
+    assert!(!ids.iter().any(|m| m["id"] == "gpt-6-t-mini"));
+    assert!(ids.iter().any(|m| {
+        m["id"] == "gpt-6-2" && m["pricing"]["tier"] == "paid" && m["pricing"]["label"] == "Paid"
+    }));
     assert!(!ids.iter().any(|m| m["id"] == "gpt-5.6-terra"));
     for url in ["/v1/models", "/code/v1/models?candidates=true"] {
         let (status, body) = call(&router, url, Some(&key), None).await;
