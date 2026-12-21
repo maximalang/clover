@@ -25,3 +25,6 @@ xdg = ["clover/xdg"]
 
 [build-dependencies]
 embed-resource = "2"
+
+[dev-dependencies]
+toml = "0.8"

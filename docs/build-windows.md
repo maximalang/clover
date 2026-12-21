@@ -1,30 +1,16 @@
-# Сборка на Windows (как собиралось 2026-12-18)
+# Building Clover on Windows
 
-```
-export PATH="/c/Users/max/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT.LLVM_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin:$PATH"
-export LIBCLANG_PATH="C:/Users/max/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT.LLVM_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin"
-export CMAKE_TOOLCHAIN_FILE="C:/Users/max/Desktop/all/tools/clover/toolchains/boringssl-noasm.cmake"
-cargo build --release -p clover-ui
-```
+From the repository root, install the Rust toolchain, LLVM (including `libclang`), CMake, and NASM. Then configure the native tools and build the portable desktop app:
 
-Пакет WinLibs POSIX UCRT LLVM из winget несёт в `mingw64/bin` сразу
-libclang (bindgen), cmake и nasm.
-
-`CMAKE_TOOLCHAIN_FILE` нужен, потому что btls-sys (BoringSSL) с CMake 3.31+/4.x
-падает на `MSVC_RUNTIME_LIBRARY value 'MultiThreaded' not known for this ASM_NASM
-compiler`, а при заданном toolchain-файле его build.rs не выставляет
-`CMAKE_MSVC_RUNTIME_LIBRARY` глобально. В `toolchains/boringssl-noasm.cmake`:
-
-```cmake
-set(OPENSSL_NO_ASM YES CACHE BOOL "no asm" FORCE)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "static crt" FORCE)
+```sh
+export PATH="$LLVM_BIN:$PATH"
+export LIBCLANG_PATH="$LLVM_BIN"
+export CMAKE_TOOLCHAIN_FILE="$PWD/toolchains/boringssl-noasm.cmake"
+cargo build --locked --release -p clover-ui
 ```
 
-(сборка BoringSSL без NASM-ассемблера; если сборочный каталог btls-sys уже
-существовал — удалить `target/release/build/btls-sys-*/out` перед пересборкой с
-toolchain-файлом, CMake не меняет toolchain в старом кэше).
+Set `LLVM_BIN` to the `bin` directory of your LLVM installation. On Windows, use the equivalent environment-variable syntax for your shell (for example, `%USERPROFILE%` and `%LOCALAPPDATA%` in Command Prompt or `$HOME` in a POSIX-compatible shell).
 
-Cargo registry: `~/.cargo` — symlink на `D:\ZDownloads\fleet-moved\dot-cargo`,
-а `registry` внутри него — junction на `C:\Users\max\cargo-registry`
-(раньше вёл в `D:\ProgramData\Archive-From-C\caches-20261104\cargo-registry`,
-но эту папку снесла чистка диска и её же джанкшн `%LOCALAPPDATA%\Microsoft\WinGet`).
+The toolchain file disables BoringSSL assembly because some CMake/NASM combinations fail while configuring the `btls-sys` build with `MSVC_RUNTIME_LIBRARY`. It also selects the static C runtime. If the `btls-sys` build directory was created with different settings, remove that crate's generated build directory under `target/release/build/` before rebuilding.
+
+The GitHub Actions workflow is the canonical Windows CI path: it installs NASM, runs `cargo xtask ci`, and builds the `clover-ui` release package.

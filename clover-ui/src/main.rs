@@ -2953,12 +2953,27 @@ fn sync_config_secrets(path: &std::path::Path, key: &str, adm: &str) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
+    let out = sync_config_secrets_text(&text, key, adm);
+    if out != text {
+        let _ = std::fs::write(path, out);
+    }
+}
+
+fn sync_config_secrets_text(text: &str, key: &str, adm: &str) -> String {
     let mut out = String::with_capacity(text.len() + 96);
     let (mut has_pw, mut has_adm) = (false, false);
     let mut in_table = false;
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with('[') {
+        if t.starts_with('[') && !in_table {
+            if !has_pw {
+                out.push_str(&format!("password = \"{key}\"\n"));
+                has_pw = true;
+            }
+            if !has_adm {
+                out.push_str(&format!("admin_password = \"{adm}\"\n"));
+                has_adm = true;
+            }
             in_table = true;
         }
         let k = t.split('=').next().map(str::trim).unwrap_or("");
@@ -2979,9 +2994,7 @@ fn sync_config_secrets(path: &std::path::Path, key: &str, adm: &str) {
     if !has_adm {
         out.push_str(&format!("admin_password = \"{adm}\"\n"));
     }
-    if out != text {
-        let _ = std::fs::write(path, out);
-    }
+    out
 }
 
 fn random_hex(n: usize) -> String {
@@ -3241,5 +3254,22 @@ mod tests {
         assert_eq!(a.len(), 24);
         assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(a, random_hex(24));
+    }
+
+    #[test]
+    fn sync_config_secrets_keeps_generated_keys_at_root_before_tables() {
+        for input in [
+            "port = 8484\n[[chatgpt_accounts]]\nemail = \"x\"\n",
+            "port = 8484\npassword = \"old-key\"\n[[chatgpt_accounts]]\nemail = \"x\"\n",
+            "port = 8484\nadmin_password = \"old-admin\"\n[[chatgpt_accounts]]\nemail = \"x\"\n",
+        ] {
+            let output = sync_config_secrets_text(input, "machine-key", "machine-admin");
+            let parsed: toml::Value = toml::from_str(&output).expect("valid TOML");
+            assert_eq!(parsed["password"].as_str(), Some("machine-key"));
+            assert_eq!(parsed["admin_password"].as_str(), Some("machine-admin"));
+            assert_eq!(parsed["chatgpt_accounts"][0]["email"].as_str(), Some("x"));
+            assert_eq!(parsed["chatgpt_accounts"][0].get("password"), None);
+            assert_eq!(parsed["chatgpt_accounts"][0].get("admin_password"), None);
+        }
     }
 }
