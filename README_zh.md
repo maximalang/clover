@@ -1,8 +1,9 @@
-# Clover
+<p align="center"><img src="clover-ui/assets/icon.png" width="72" height="72" alt="Clover"></p>
+<h1 align="center">Clover</h1>
 
 在 Windows 上使用一个便携应用连接 Claude、ChatGPT、Gemini 和 Grok。Clover 内置本地 HTTP 服务，只列出已确认当前账户可用的模型。
 
-[下载 Windows x64 版 clover.exe](https://github.com/maximalang/clover/releases/latest/download/clover.exe) · [Русский](README.md)
+[下载 Windows x64 版 clover.exe](https://github.com/maximalang/clover/releases/latest/download/clover.exe) · [Русский](README.md) · [English](README.en.md)
 
 1. 将 `clover.exe` 放到可写的独立文件夹并启动，无需单独安装服务。
 2. 选择对应的服务并连接自己的账户。在 `[set]` 里复制地址和 API 密钥。默认地址为 `http://127.0.0.1:8484/v1`。
