@@ -13,4 +13,6 @@
 
 程序启动时以及每六小时会检查稳定版本。点击 `[обн]` 可以立即检查。下载后会核对文件大小和 GitHub 提供的 SHA-256。绿色 `[нов]` 表示新版本已安装，下次启动时生效。请勿分享包含账户信息的 `clover.toml`。
 
-Clover 基于 [ClewdR](https://github.com/Xerxes-2/clewdr)，遵循 [AGPL-3.0](LICENSE) 许可。
+Clover 是一款独立的 Windows 应用，并非上述服务的官方客户端。
+
+[许可证：AGPL-3.0](LICENSE) · [作者与本地引擎的来源（ClewdR 0.13.8）](NOTICE)
