@@ -204,6 +204,28 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
+/// Check only the no-write policy; never clone or parse provider account records here.
+#[cfg(all(windows, feature = "portable", target_arch = "x86_64"))]
+pub(super) fn desktop_no_fs(
+    text: &str,
+    legacy: Option<&std::ffi::OsStr>,
+    current: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Ok(table) = text.parse::<Table>() else {
+        return true;
+    };
+    let from_file = table
+        .get("no_fs")
+        .is_some_and(|v| v.as_bool().unwrap_or(true));
+    let Some(raw) = current.or(legacy) else {
+        return from_file;
+    };
+    raw.to_str()
+        .and_then(|s| coerce(s, &Value::Boolean(false)))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
 /// Parses `entries` one at a time, dropping those that fail.
 ///
 /// A cookie is rejected for being expired or malformed, which is a routine
@@ -228,6 +250,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "portable", target_arch = "x86_64"))]
+    #[test]
+    fn updater_uses_read_only_policy_with_the_same_env_precedence() {
+        use std::ffi::OsStr;
+        assert!(!desktop_no_fs("port=8484", None, None));
+        assert!(desktop_no_fs("no_fs=true", None, None));
+        assert!(desktop_no_fs("no_fs='invalid'", None, None));
+        assert!(desktop_no_fs("bad=", None, Some(OsStr::new("false"))));
+        assert!(desktop_no_fs("no_fs=false", None, Some(OsStr::new("TRUE"))));
+        assert!(!desktop_no_fs(
+            "no_fs=true",
+            Some(OsStr::new("1")),
+            Some(OsStr::new("off"))
+        ));
+        assert!(desktop_no_fs("", Some(OsStr::new("invalid")), None));
+    }
 
     /// The type template the real loader passes in, kept small so the
     /// expectations below are readable.

@@ -1,8 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! clover — окно без рамки и фона: символьные лепестки, подложка ровно под символами.
+mod contours;
 #[allow(dead_code)] // generated artwork includes unused reference metrics
 mod data;
-
+mod native_host;
+mod native_raster;
+mod native_surface;
+#[cfg_attr(
+    not(all(feature = "portable", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+mod update_control;
 use std::{
     os::windows::ffi::OsStrExt,
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
@@ -11,18 +19,20 @@ use std::{
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
+use update_control::UpdateStatus;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
+        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, GetWindowRgn, OffsetRgn, RGN_OR,
+        SetWindowRgn, WINDING,
     },
     UI::WindowsAndMessaging::{
         GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
         HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSENDCHANGING,
-        SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_HSCROLL,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE,
+        SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_HSCROLL, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_VSCROLL,
     },
 };
 use winit::platform::windows::WindowExtWindows as _;
@@ -30,10 +40,20 @@ use winit::platform::windows::WindowExtWindows as _;
 const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const WM_TRAY_CB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
-/// Последний режим анимации контура — «нет».
+/// Стабильный сохранённый индекс «нет», не менять при добавлении режимов.
 const ANIM_NONE: u8 = 4;
-const ANIM_NAMES: [&str; 5] = ["волна", "пульс", "искры", "дождь", "нет"];
-const CONTOUR_NAMES: [&str; 6] = ["символы", "точки", "линии", "блоки", "кресты", "звёзды"];
+const ANIM_NAMES: [&str; 6] = ["волна", "пульс", "искры", "дождь", "нет", "отклик"];
+const CONTOUR_NAMES: [&str; 9] = [
+    "символы",
+    "точки",
+    "линии",
+    "блоки",
+    "кресты",
+    "звёзды",
+    "нить",
+    "бисер",
+    "огранка",
+];
 const GAP_MIN: f32 = 0.85;
 const GAP_MAX: f32 = 1.20;
 const ALPHA_MIN: f32 = 0.35;
@@ -110,6 +130,26 @@ fn tray_styles(style: u32, ex: u32) -> (u32, u32) {
 
 // The entire shaped window is client area. Never let the default non-client
 // painter write into the transparent surface, even while winit restores styles.
+/// Only static hit rectangles cross into this window's native procedure. No
+/// hook, timer, other window or global mouse state; keep the existing HRGN.
+#[derive(Default)]
+struct CaptionMap {
+    enabled: bool,
+    ppp: f32,
+    controls: Vec<Rect>,
+}
+impl CaptionMap {
+    fn is_caption(&self, x: f32, y: f32) -> bool {
+        self.enabled
+            && self.ppp > 0.
+            && !self
+                .controls
+                .iter()
+                .any(|r| r.contains(Pos2::new(x / self.ppp, y / self.ppp)))
+    }
+}
+thread_local! {static CAPTION:std::cell::RefCell<CaptionMap>=std::cell::RefCell::new(CaptionMap::default());
+static MOVING:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 unsafe extern "system" fn borderless_proc(
     hwnd: HWND,
     msg: u32,
@@ -126,6 +166,41 @@ unsafe extern "system" fn borderless_proc(
         },
     };
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST => {
+            let px = (lp.0 as u16 as i16) as i32;
+            let py = ((lp.0 >> 16) as u16 as i16) as i32;
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
+                && CAPTION.with(|z| {
+                    z.borrow()
+                        .is_caption((px - r.left) as f32, (py - r.top) as f32)
+                })
+            {
+                return LRESULT(windows::Win32::UI::WindowsAndMessaging::HTCAPTION as isize);
+            }
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE => {
+            MOVING.with(|v| v.set(true));
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => {
+            MOVING.with(|v| v.set(false));
+            if let Some(c) = TRAY_LINK.lock().unwrap().1.clone() {
+                c.request_repaint();
+            }
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_NCLBUTTONDBLCLK
+            if wp.0 == windows::Win32::UI::WindowsAndMessaging::HTCAPTION as usize =>
+        {
+            return LRESULT(0);
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_NCRBUTTONUP
+            if wp.0 == windows::Win32::UI::WindowsAndMessaging::HTCAPTION as usize =>
+        {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return LRESULT(0);
+        }
         WM_NCPAINT => return LRESULT(0),
         WM_NCACTIVATE => return unsafe { DefSubclassProc(hwnd, msg, wp, LPARAM(-1)) },
         WM_NCDESTROY => unsafe {
@@ -223,7 +298,9 @@ unsafe extern "system" fn tray_wndproc(
         match msg {
             WM_TRAY_CB => {
                 let ev = (lp.0 & 0xFFFF) as u32;
-                tray_log(&format!("callback ev={ev:#x} main={}", tray_main()));
+                if ev == wm::WM_LBUTTONUP || ev == wm::WM_RBUTTONUP {
+                    tray_log(&format!("callback ev={ev:#x} main={}", tray_main()));
+                }
                 if ev == wm::WM_LBUTTONUP {
                     tray_show_main();
                 } else if ev == wm::WM_RBUTTONUP {
@@ -455,7 +532,6 @@ const CARD_FONT: f32 = 13.0;
 const CARD_LH: f32 = 18.0;
 const CARD_CH: f32 = 26.0;
 const CARD_ROWS: usize = 9;
-const DOTS: [&str; 4] = ["·", "∙", "•", "●"];
 const MARGIN: f32 = 16.0;
 /// Сдвиги лепестков из раскладки data.rs: все четыре просвета между соседними
 /// лепестками равны (70 px), и каждый лепесток равноудалён от центра клевера (66 px).
@@ -694,7 +770,9 @@ struct Site {
     share: u32,
     rps: f64,
     hist: [u8; 9],
+    observations: Option<u64>,
     busy_until: Option<f64>,
+    activity: contours::Activity,
     view: View,
     accs: Vec<Acc>,
     acc: usize,
@@ -751,12 +829,15 @@ struct Clover {
     _tray: Option<Tray>,
     last: Persist,
     saved_at: f64,
-    drag_anchor: Option<Vec2>,
-    rebase_drag: bool,
+    pending_drag: bool,
     scale_target: f32,
-    prev_t: f64,
+    zoom: contours::ZoomTween,
+    canvas_scale: f32,
+    canvas_ack: Option<[i32; 2]>,
     sys_vpn: Option<String>,
     sys_t: f64,
+    last_net_probe: Option<f64>,
+    motion_start: Option<f64>,
     servers: Vec<String>,
     edit: Option<Edit>,
     del_confirm: Option<(usize, usize)>,
@@ -772,8 +853,11 @@ struct Clover {
     pending_until: f64,
     slider_rects: Vec<(Rect, u8)>,
     line_map: Vec<std::collections::HashMap<(u16, u16), char>>,
+    rims: Vec<contours::Rim>,
+    limits: Vec<Vec<[f32; 2]>>,
+    heat: Vec<f32>,
     copied: Option<(u8, f64)>,
-    filled_region: Option<(u32, bool, u32)>,
+    filled_region: Option<(u32, bool, u32, u32, u32, u32)>,
     fitted: bool,
     /// сколько кадров подряд дорисовать после старта/показа (гасит белый первый кадр)
     warm: u8,
@@ -867,6 +951,7 @@ fn point_in_poly(p: Pos2, poly: &[Pos2]) -> bool {
 
 /// Заливка внутри контура лепестка: полигон по клеткам пути, 2× суперсэмплинг.
 struct Fill {
+    hit: Vec<[f32; 2]>,
     tex: egui::TextureHandle,
     x0: f32,
     y0: f32,
@@ -909,18 +994,154 @@ fn petal_poly(meta: &data::Petal, expand: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn make_fill(ctx: &egui::Context, meta: &data::Petal) -> Fill {
-    let n = meta.path.len();
-    let poly = petal_poly(meta, 5.0);
+// Paint only: the native region, masks, provider controls and hit areas never move.
+#[allow(clippy::too_many_arguments)]
+fn paint_rim(
+    p: &egui::Painter,
+    xf: &Xf,
+    i: usize,
+    rim: &contours::Rim,
+    style: u8,
+    anim: u8,
+    color: [u8; 3],
+    on: bool,
+    t: f64,
+    phase: Option<f32>,
+    gain: f32,
+) {
+    let pts = rim.points(style);
+    let rgb = if on { color } else { [112, 118, 128] };
+    let base_alpha = if on { 0.71 } else { 0.43 };
+    // Same contour and width at rest, joined in one egui path rather than
+    // hundreds of individually tessellated line caps. Animated widths stay precise.
+    let still =
+        !on || gain <= 0. || anim == ANIM_NONE || (anim == contours::RESPONSE && phase.is_none());
+    if style == contours::THREAD && still {
+        p.add(egui::Shape::closed_line(
+            pts.iter().map(|&[x, y]| xf.p(i, x, y)).collect(),
+            egui::Stroke::new(xf.s(2.).max(0.85), c(rgb, base_alpha)),
+        ));
+        return;
+    }
+    for (j, &[x, y]) in pts.iter().enumerate() {
+        let at = xf.p(i, x, y);
+        let h = if on && gain > 0. {
+            gain * contours::light(anim, j as f32 / pts.len() as f32, y, t, i, phase)
+        } else {
+            0.
+        };
+        let col = c(contours::lit_rgb(rgb, h), base_alpha + 0.40 * h);
+        let next = pts[(j + 1) % pts.len()];
+        match style {
+            contours::PEARLS => {
+                // Even physical spacing, independent of font and glyph width.
+                p.circle_filled(at, xf.s(1.75 + 1.75 * h).max(0.82), col);
+            }
+            contours::FACETS => {
+                p.line_segment(
+                    [at, xf.p(i, next[0], next[1])],
+                    egui::Stroke::new(xf.s(1.35 + 1.15 * h).max(0.70), col),
+                );
+                let d = xf.s(2.4 + 1.9 * h).max(1.0);
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        at + Vec2::new(0., -d),
+                        at + Vec2::new(d, 0.),
+                        at + Vec2::new(0., d),
+                        at + Vec2::new(-d, 0.),
+                    ],
+                    col,
+                    egui::Stroke::NONE,
+                ));
+            }
+            _ => {
+                p.line_segment(
+                    [at, xf.p(i, next[0], next[1])],
+                    egui::Stroke::new(xf.s(2.0 + 2.4 * h).max(0.85), col),
+                );
+            }
+        }
+    }
+}
+
+fn settings_step(act: Act, primary: bool, secondary: bool, inside_settings: bool) -> Option<i8> {
+    match (primary, secondary) {
+        (true, false) => Some(-1),
+        (false, true)
+            if inside_settings
+                && matches!(
+                    act,
+                    Act::Anim
+                        | Act::Contour
+                        | Act::Alpha
+                        | Act::Gap
+                        | Act::ResetZoom
+                        | Act::TopMost
+                ) =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+fn cycle_id(current: u8, step: i8, count: usize) -> u8 {
+    (current as i16 + step as i16).rem_euclid(count as i16) as u8
+}
+fn dismiss_on_release(
+    panel: Option<Rect>,
+    point: Option<Pos2>,
+    clicked: bool,
+    slider_used: bool,
+) -> bool {
+    clicked && !slider_used && panel.zip(point).is_some_and(|(r, p)| !r.contains(p))
+}
+
+// Each transparent surface present can wake the desktop compositor. Keep the
+// chosen visual effect, but give decoration a finite attack and release.
+fn motion_gain(t: f64, start: Option<f64>) -> f32 {
+    let Some(start) = start else { return 0. };
+    let d = t - start;
+    if !(0.0..1.45).contains(&d) {
+        return 0.;
+    }
+    let smooth = |x: f64| {
+        let v = x.clamp(0., 1.);
+        v * v * (3. - 2. * v)
+    };
+    (smooth(d / 0.11) * smooth((1.45 - d) / 0.28)) as f32
+}
+fn recent_motion(t: f64, start: Option<f64>) -> bool {
+    start.is_some_and(|s| (0.0..1.45).contains(&(t - s)))
+}
+
+fn repaint_delay(interpolating: bool, animating: bool, waiting: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(if interpolating {
+        16
+    } else if animating {
+        50
+    } else if waiting {
+        100
+    } else {
+        2050
+    })
+}
+
+fn make_fill(
+    ctx: &egui::Context,
+    meta: &data::Petal,
+    poly: &[[f32; 2]],
+    hit: Vec<[f32; 2]>,
+) -> Fill {
+    let n = poly.len();
     let (mut mx, mut my) = (0.0f32, 0.0f32);
-    for p in &poly {
+    for p in poly {
         mx += p[0];
         my += p[1];
     }
     mx /= n as f32;
     my /= n as f32;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in &poly {
+    for p in poly {
         x0 = x0.min(p[0]);
         y0 = y0.min(p[1]);
         x1 = x1.max(p[0]);
@@ -985,6 +1206,7 @@ fn make_fill(ctx: &egui::Context, meta: &data::Petal) -> Fill {
         egui::TextureOptions::LINEAR,
     );
     Fill {
+        hit,
         tex,
         x0,
         y0,
@@ -995,34 +1217,42 @@ fn make_fill(ctx: &egui::Context, meta: &data::Petal) -> Fill {
 
 impl Clover {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut hwnd = None;
-        if let Ok(h) = cc.window_handle()
-            && let RawWindowHandle::Win32(w) = h.as_raw()
-        {
-            let h = HWND(w.hwnd.get() as *mut core::ffi::c_void);
-            hwnd = Some(h);
+        let hwnd = cc.window_handle().ok().and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(w) => Some(HWND(w.hwnd.get() as *mut core::ffi::c_void)),
+            _ => None,
+        });
+        if let Some(win) = cc.winit_window() {
+            win.set_undecorated_shadow(false);
+        }
+        Self::for_window(&cc.egui_ctx, hwnd)
+    }
+    fn for_window(ctx: &egui::Context, hwnd: Option<HWND>) -> Self {
+        // A single updater wakes whichever desktop renderer created this context.
+        // Tests never start a network-backed release check.
+        #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+        if !cfg!(test) {
+            spawn_update_check(ctx.clone());
+        }
+        #[cfg(not(all(feature = "portable", target_arch = "x86_64")))]
+        update_guard().unavailable();
+        if let Some(h) = hwnd {
             unsafe {
-                // без фоновой кисти: Windows не заливает окно белым до первого кадра
                 SetClassLongPtrW(h, GCLP_HBRBACKGROUND, 0);
                 let _ =
                     windows::Win32::UI::Shell::SetWindowSubclass(h, Some(borderless_proc), 1, 0);
             }
-            if let Some(win) = cc.winit_window() {
-                win.set_undecorated_shadow(false);
-            }
             sync_tray_window(h);
         }
-
         // Свой трей: Shell_NotifyIconW на скрытом окне. Левая кнопка открывает
         // окно, правая — меню; за такую развязку tray_icon не умеет.
-        let tray = hwnd.and_then(|h| Tray::new(&cc.egui_ctx, h));
+        let tray = hwnd.and_then(|h| Tray::new(ctx, h));
 
         let st = load_state();
         let sc = st.scale.unwrap_or(1.0).clamp(SCALE_MIN, SCALE_MAX);
         let mut alpha = st.alpha.unwrap_or(0.80).clamp(0.4, 0.95);
         let mut gap = st.gap.unwrap_or(1.0).clamp(GAP_MIN, GAP_MAX);
-        let mut anim = st.anim.unwrap_or(0).min(ANIM_NONE);
-        let mut contour = st.contour.unwrap_or(0).min(CONTOUR_NAMES.len() as u8 - 1);
+        let mut anim = st.anim.unwrap_or(0);
+        let mut contour = st.contour.unwrap_or(0);
         let mut api = st
             .api
             .clone()
@@ -1048,9 +1278,28 @@ impl Clover {
                 }
             }
         }
+        if usize::from(anim) >= ANIM_NAMES.len() {
+            anim = ANIM_NONE;
+        }
+        if usize::from(contour) >= CONTOUR_NAMES.len() {
+            contour = 0;
+        }
+        let limits: Vec<_> = data::PETALS.iter().map(|p| petal_poly(p, 5.)).collect();
+        let rims: Vec<_> = data::PETALS
+            .iter()
+            .map(|p| contours::Rim::new(petal_poly(p, 0.)))
+            .collect();
         let fills = data::PETALS
             .iter()
-            .map(|p| make_fill(&cc.egui_ctx, p))
+            .enumerate()
+            .map(|(i, p)| {
+                make_fill(
+                    ctx,
+                    p,
+                    &contours::backdrop(&rims[i], &limits[i], contour),
+                    contours::hit_envelope(&rims[i], &limits[i], contour),
+                )
+            })
             .collect();
         let sites = data::PETALS
             .iter()
@@ -1063,7 +1312,9 @@ impl Clover {
                     share: 0,
                     rps: 0.,
                     hist: [0; 9],
+                    observations: None,
                     busy_until: None,
+                    activity: contours::Activity::default(),
                     view: View::Main,
                     accs,
                     acc: 0,
@@ -1085,9 +1336,13 @@ impl Clover {
             hwnd,
             scale: sc,
             scale_target: sc,
-            prev_t: 0.0,
+            zoom: contours::ZoomTween::new(sc),
+            canvas_scale: contours::capacity(sc, SCALE_MAX),
+            canvas_ack: None,
             sys_vpn: None,
             sys_t: -10.0,
+            last_net_probe: None,
+            motion_start: None,
             servers: Vec::new(),
             edit: None,
             del_confirm: None,
@@ -1103,17 +1358,19 @@ impl Clover {
             pending_until: 0.,
             slider_rects: Vec::new(),
             line_map: build_line_maps(),
+            heat: vec![0.; data::ROWS * data::COLS],
+            rims,
+            limits,
             copied: None,
             cfg_open: cfg_open0,
             topmost: true,
             _tray: tray,
             last: st,
             saved_at: 0.0,
-            drag_anchor: None,
-            rebase_drag: false,
+            pending_drag: false,
             filled_region: None,
             fitted: false,
-            warm: 8,
+            warm: 2,
             was_visible: false,
         }
     }
@@ -1185,7 +1442,7 @@ impl Clover {
         }
     }
 
-    fn refresh(&mut self, v: &serde_json::Value) {
+    fn refresh(&mut self, v: &serde_json::Value, t: f64) {
         for (i, s) in self.sites.iter_mut().enumerate() {
             let key = provider_name(i);
             let leaf = &v["leaves"][key];
@@ -1212,6 +1469,8 @@ impl Clover {
                 s.notice = Some("не сохранено");
             }
             let stats = &v["stats"][key];
+            s.observations = stats["requests"].as_u64();
+            s.activity.observe(s.observations, t);
             s.ms = stats["latency_ms"].as_f64().unwrap_or_default() as f32;
             s.rps = stats["rps"].as_f64().unwrap_or_default();
             s.share = stats["share"].as_u64().unwrap_or_default().min(100) as u32;
@@ -1263,10 +1522,10 @@ impl Clover {
 
     /// Масштаб окна с сохранением центра на экране (SetWindowPos — работает и для
     /// окна без рамки, которому winit не даёт менять размер через ViewportCommand).
-    fn set_scale(&mut self, ctx: &egui::Context, new: f32) {
+    fn resize_canvas(&mut self, ctx: &egui::Context, new: f32) {
         let new = new.clamp(SCALE_MIN, SCALE_MAX);
         let now = stage_size(&petal_deltas(self.gap)) * new;
-        self.scale = new;
+        self.canvas_scale = new;
         let Some(h) = self.hwnd else { return };
         let ppp = ctx.pixels_per_point();
         // центр — из живого окна (GetWindowRect): egui outer_rect приходит на кадр позже,
@@ -1279,28 +1538,52 @@ impl Clover {
         let hgt = (now.y * ppp).round() as i32;
         let x = zoom_origin(r.left, r.right - r.left, w);
         let y = zoom_origin(r.top, r.bottom - r.top, hgt);
+        let dx = r.left - x;
+        let dy = r.top - y;
+        if r.right - r.left == w && r.bottom - r.top == hgt {
+            return;
+        }
         unsafe {
-            let _ = SetWindowPos(
+            // Moving a shaped top-level window moves its old client-coordinate mask too.
+            // Translate the previous *visible* mask in the SAME native operation rather
+            // than letting DWM present it 1-3 frames at a new screen position.
+            let previous = CreateRectRgn(0, 0, 0, 0);
+            let have = !previous.is_invalid() && GetWindowRgn(h, previous).0 > 0;
+            if have {
+                let _ = OffsetRgn(previous, dx, dy);
+            }
+            let resized = SetWindowPos(
                 h,
                 None,
                 x,
                 y,
                 w,
                 hgt,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOCOPYBITS,
-            );
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOREDRAW,
+            )
+            .is_ok();
+            if resized {
+                self.canvas_ack = Some([w, hgt]);
+                self.filled_region = None;
+                ctx.request_repaint();
+            }
+            if !(resized && have && SetWindowRgn(h, Some(previous), false) != 0)
+                && !previous.is_invalid()
+            {
+                let _ = DeleteObject(previous.into());
+            }
         }
     }
 
     /// Рабочая зона окна: объединение залитых лепестков и переданных прямоугольников
     /// (центральные кнопки, панель настроек). Остальное окно пропускает клики сквозь себя.
-    fn apply_region(&self, ctx: &egui::Context, xf: &Xf, rects: &[Rect]) {
+    fn apply_region(&self, ctx: &egui::Context, xf: &Xf, rects: &[Rect], redraw: bool) {
         let Some(h) = self.hwnd else { return };
         let ppp = ctx.pixels_per_point();
         unsafe {
             let total = CreateRectRgn(0, 0, 0, 0);
-            for (i, meta) in data::PETALS.iter().enumerate() {
-                let pts: Vec<POINT> = petal_poly(meta, 5.0) // рабочая область строго по фону лепестка
+            for (i, outline) in self.fills.iter().map(|f| &f.hit).enumerate() {
+                let pts: Vec<POINT> = outline // рабочая область строго по фону лепестка
                     .iter()
                     .map(|p| {
                         let q = xf.p(i, p[0], p[1]);
@@ -1324,7 +1607,7 @@ impl Clover {
                 let _ = CombineRgn(Some(total), Some(total), Some(rr), RGN_OR);
                 let _ = DeleteObject(rr.into());
             }
-            let _ = SetWindowRgn(h, Some(total), true);
+            let _ = SetWindowRgn(h, Some(total), redraw);
         }
     }
 
@@ -1333,9 +1616,11 @@ impl Clover {
             return;
         }
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+            let reserve = (r.size() - stage_size(&petal_deltas(self.gap)) * self.scale) * 0.5;
+            let visual_origin = r.min + reserve;
             let p = Persist {
-                x: Some(r.left()),
-                y: Some(r.top()),
+                x: Some(visual_origin.x),
+                y: Some(visual_origin.y),
                 scale: Some(self.scale),
                 alpha: Some(self.alpha),
                 gap: Some(self.gap),
@@ -1346,12 +1631,12 @@ impl Clover {
             let changed = self
                 .last
                 .x
-                .map(|x| (x - r.left()).abs() > 1.5)
+                .map(|x| (x - visual_origin.x).abs() > 1.5)
                 .unwrap_or(true)
                 || self
                     .last
                     .y
-                    .map(|y| (y - r.top()).abs() > 1.5)
+                    .map(|y| (y - visual_origin.y).abs() > 1.5)
                     .unwrap_or(true)
                 || self
                     .last
@@ -1377,6 +1662,34 @@ struct NetView<'a> {
     sys_name: Option<&'a str>,
 }
 
+fn concise_decimal(x: f64, places: usize) -> String {
+    if !x.is_finite() || x < 0. {
+        return "—".into();
+    }
+    let mut s = format!("{x:.places$}");
+    if places > 0 {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s.replace('.', ",")
+}
+fn latency_value(ms: f32) -> (String, &'static str) {
+    if !ms.is_finite() || ms <= 0. {
+        ("—".into(), "")
+    } else if ms < 1000. {
+        (format!("{ms:.0}"), "мс")
+    } else {
+        (concise_decimal(ms as f64 / 1000., 1), "с")
+    }
+}
+fn history_tail(hist: &[u8; 9], n: Option<u64>) -> &[u8] {
+    let valid = n.unwrap_or(0).min(9) as usize;
+    &hist[9 - valid..]
+}
 #[expect(
     clippy::too_many_arguments,
     reason = "Borrow the existing paint and hit-test buffers; avoid allocation or mutable application state in rendering"
@@ -1412,7 +1725,7 @@ fn draw_card(
     let f_big = mon(xf.s(15.5));
     let f_sm = mon(xf.s(10.5));
     let f_lbl = mon(fs);
-    let f_bar = mon(xf.s(11.5));
+
     let on = s.on;
     let vpn_on = if s.net_sys {
         net.sys_name.is_some()
@@ -1443,29 +1756,26 @@ fn draw_card(
                col: Color32,
                align: i8,
                act: Act| {
-        let txt = format!("[ {} ]", label);
-        let wt = tw(p, &txt, &f_lbl);
+        let mut job = egui::text::LayoutJob::default();
+        for (text, color) in [("[ ", FAINT), (label, col), (" ]", FAINT)] {
+            job.append(
+                text,
+                0.,
+                egui::TextFormat {
+                    font_id: f_lbl.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        let galley = p.layout_job(job);
+        let wt = galley.size().x;
         let x0 = match align {
             0 => x,
             1 => x - wt * 0.5,
             _ => x - wt,
         };
-        let yy = y(row) + xf.s(1.0);
-        p.text(
-            Pos2::new(x0, yy),
-            Align2::LEFT_TOP,
-            &txt,
-            f_lbl.clone(),
-            FAINT,
-        );
-        let wl = tw(p, label, &f_lbl);
-        p.text(
-            Pos2::new(x0 + (wt - wl) * 0.5, yy),
-            Align2::LEFT_TOP,
-            label,
-            f_lbl.clone(),
-            col,
-        );
+        p.galley(Pos2::new(x0, y(row) + xf.s(1.)), galley, Color32::WHITE);
         hits.push((
             Rect::from_min_size(Pos2::new(x0 - 2.0, y(row)), Vec2::new(wt + 4.0, lh)),
             act,
@@ -1538,8 +1848,9 @@ fn draw_card(
         let an: String = s
             .accs
             .get(s.acc)
-            .map(|a| a.name.chars().take(10).collect())
-            .unwrap_or_default();
+            .map(|a| a.name.chars().take(10).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "—".into());
         let vpn_t = if s.net_sys {
             net.sys_name
                 .map(|x| x.chars().take(11).collect::<String>())
@@ -1589,155 +1900,104 @@ fn draw_card(
 
     match s.view {
         View::Main => {
-            // строки метрик: метка слева, точечный лидер, крупное значение + единица справа
-            let metric = |r: usize, label: &str, val: &str, unit: &str, col: Color32| {
-                strip(r, left, right);
+            // Two aligned columns: responsiveness & output, then actual usage.
+            // No fake gauges, dotted leaders or placeholder "pulse" before a measurement.
+            let gutter = xf.s(12.);
+            let col = (w - gutter) * 0.5;
+            let x2 = left + col + gutter;
+            let mt = mon(xf.s(11.));
+            let caption = c([0x9b, 0xa9, 0xb9], if on { 0.93 } else { 0.65 });
+            let value_col = c([0xe6, 0xec, 0xf6], if on { 1. } else { 0.69 });
+            let metric = |x: f32, row: f32, label: &str, val: &str, unit: &str| {
+                let yy = top + lh * row;
                 p.text(
-                    Pos2::new(left, y(r) + xf.s(1.0)),
+                    Pos2::new(x, yy),
                     Align2::LEFT_TOP,
                     label,
-                    f_lbl.clone(),
-                    dim,
+                    mt.clone(),
+                    caption,
                 );
-                let wv = tw(p, val, &f_big);
-                let wu = tw(p, unit, &f_sm);
-                let vx = right - wu;
-                p.text(
-                    Pos2::new(vx, y(r) - xf.s(1.5)),
-                    Align2::RIGHT_TOP,
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
                     val,
-                    f_big.clone(),
-                    col,
+                    0.,
+                    egui::TextFormat {
+                        font_id: f_big.clone(),
+                        color: if val == "—" { dim2 } else { value_col },
+                        ..Default::default()
+                    },
                 );
                 if !unit.is_empty() {
-                    p.text(
-                        Pos2::new(right, y(r) + xf.s(4.5)),
-                        Align2::RIGHT_TOP,
-                        unit,
-                        f_sm.clone(),
-                        dim2,
+                    job.append(
+                        &format!(" {unit}"),
+                        0.,
+                        egui::TextFormat {
+                            font_id: f_sm.clone(),
+                            color: caption,
+                            ..Default::default()
+                        },
                     );
                 }
-                let lx0 = left + tw(p, label, &f_lbl) + xf.s(6.0);
-                let lx1 = vx - wv - xf.s(6.0);
-                let dw = tw(p, "·", &f_lbl).max(1.0);
-                let n = ((lx1 - lx0) / dw) as usize;
-                if lx1 > lx0 && n > 0 {
-                    p.text(
-                        Pos2::new(lx0, y(r) + xf.s(1.0)),
-                        Align2::LEFT_TOP,
-                        "·".repeat(n),
-                        f_lbl.clone(),
-                        faint,
-                    );
-                }
+                let galley = p.layout_job(job);
+                p.galley(Pos2::new(x, yy + xf.s(12.)), galley, Color32::WHITE);
             };
-
-            let lat_col = if !on {
-                dim2
-            } else if s.ms < 420.0 {
-                GREEN
-            } else if s.ms < 480.0 {
-                AMBER
+            let (lat, unit) = latency_value(s.ms);
+            metric(left, 1.98, "Отклик", &lat, unit);
+            let tokens = if s.tok == "-" || s.tok.is_empty() {
+                "—"
             } else {
-                RED
+                &s.tok
             };
-            let latency = if s.ms > 0.0 {
-                format!("{:.0}", s.ms)
+            metric(
+                x2,
+                1.98,
+                "Выдача ≈",
+                tokens,
+                if tokens == "—" { "" } else { "ток/с" },
+            );
+            let rate = if s.observations.is_some() {
+                concise_decimal(s.rps, 2)
             } else {
-                "—".to_owned()
+                "—".into()
             };
-            metric(2, "отклик", &latency, "мс", lat_col);
-            metric(3, "выдача", &s.tok, "т/с", ink);
-            metric(4, "запросы", &format!("{}", s.rps), "/с", ink);
-
-            // r5: доля — метка, лидер, крупный процент, сегментная шкала у правого края
-            strip(5, left, right);
-            p.text(
-                Pos2::new(left, y(5) + xf.s(1.0)),
-                Align2::LEFT_TOP,
-                "доля",
-                f_lbl.clone(),
-                dim,
+            metric(left, 4.27, "Запросы/с", &rate, "");
+            let share = if s.observations.is_some() {
+                s.share.to_string()
+            } else {
+                "—".into()
+            };
+            metric(
+                x2,
+                4.27,
+                "Доля · 1 мин",
+                &share,
+                if share == "—" { "" } else { "%" },
             );
-            let n = ((s.share as f32 / 20.0).round() as usize).min(5);
-            let adv_bar = tw(p, "M", &f_bar).max(1.0);
-            let bar_w = adv_bar * 7.0;
-            let bx = right - bar_w;
-            let bar_y = y(5) + xf.s(2.0);
-            p.text(
-                Pos2::new(bx, bar_y),
-                Align2::LEFT_TOP,
-                "[",
-                f_bar.clone(),
-                FAINT,
-            );
-            p.text(
-                Pos2::new(bx + adv_bar, bar_y),
-                Align2::LEFT_TOP,
-                "●".repeat(n),
-                f_bar.clone(),
-                acc,
-            );
-            p.text(
-                Pos2::new(bx + adv_bar * (1.0 + n as f32), bar_y),
-                Align2::LEFT_TOP,
-                "·".repeat(5 - n),
-                f_bar.clone(),
-                faint,
-            );
-            p.text(
-                Pos2::new(bx + adv_bar * 6.0, bar_y),
-                Align2::LEFT_TOP,
-                "]",
-                f_bar,
-                FAINT,
-            );
-            hits.push((
-                Rect::from_min_size(
-                    Pos2::new(bx - xf.s(4.0), y(5)),
-                    Vec2::new(bar_w + xf.s(8.0), lh),
-                ),
-                Act::Share(i),
-            ));
-            let pct = format!("{}%", s.share);
-            let wpct = tw(p, &pct, &f_big);
-            let px = bx - xf.s(6.0);
-            p.text(
-                Pos2::new(px, y(5) - xf.s(1.5)),
-                Align2::RIGHT_TOP,
-                &pct,
-                f_big.clone(),
-                ink,
-            );
-            let lx0 = left + tw(p, "доля", &f_lbl) + xf.s(6.0);
-            let lx1 = px - wpct - xf.s(6.0);
-            let dw = tw(p, "·", &f_lbl).max(1.0);
-            let nn = ((lx1 - lx0) / dw) as usize;
-            if lx1 > lx0 && nn > 0 {
-                p.text(
-                    Pos2::new(lx0, y(5) + xf.s(1.0)),
-                    Align2::LEFT_TOP,
-                    "·".repeat(nn),
-                    f_lbl.clone(),
-                    faint,
-                );
-            }
-
-            // r6: пульс — точка-график по центру
-            let step = cell * 1.5;
-            let hist_w = (s.hist.len() - 1) as f32 * step + cell;
-            let hx0 = mid - hist_w / 2.0;
-            strip(6, hx0, hx0 + hist_w);
-            for (k, v) in s.hist.iter().enumerate() {
-                let idx = ((*v).saturating_sub(2)).min(3) as usize;
-                p.text(
-                    Pos2::new(hx0 + k as f32 * step, y(6) + xf.s(1.0)),
-                    Align2::LEFT_TOP,
-                    DOTS[idx],
-                    mon(xf.s(12.0)),
-                    c(meta.color, [0.3, 0.5, 0.75, 1.0][idx] * a_text),
-                );
+            let share_box =
+                Rect::from_min_size(Pos2::new(x2, top + lh * 4.27), Vec2::new(col, lh * 1.65));
+            hits.push((share_box, Act::Share(i)));
+            // A tiny latency trace belongs with latency, not between navigation buttons.
+            let h = history_tail(&s.hist, s.observations);
+            if h.len() >= 2 {
+                let ey = top + lh * 3.86;
+                let dx = (col - xf.s(2.)) / (h.len() - 1) as f32;
+                let path = h
+                    .iter()
+                    .enumerate()
+                    .map(|(j, n)| {
+                        Pos2::new(
+                            left + j as f32 * dx,
+                            ey - xf.s(4.) * n.saturating_sub(2).min(7) as f32 / 7.,
+                        )
+                    })
+                    .collect();
+                p.add(egui::Shape::line(
+                    path,
+                    egui::Stroke::new(
+                        xf.s(0.85).max(0.55),
+                        c(meta.color, if on { 0.49 } else { 0.28 }),
+                    ),
+                ));
             }
 
             // r7: [ вкл/выкл ] слева, [ пинг ] справа
@@ -1755,7 +2015,7 @@ fn draw_card(
                 hits,
                 right,
                 7,
-                if busy { "···" } else { "пинг" },
+                if busy { "···" } else { "обновить" },
                 if busy {
                     AMBER
                 } else if on {
@@ -2026,53 +2286,75 @@ impl eframe::App for Clover {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_ui(ui);
+    }
+}
+impl Clover {
+    fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let Some(hwnd) = self.hwnd else { return };
-        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        // The native surface is prepared once while hidden; on subsequent hides no
+        // rendering, polling, or synthetic wake is required.
+        if self.shown && unsafe { !IsWindowVisible(hwnd).as_bool() } {
             self.was_visible = false;
             return; // скрыто в трей — кадры не нужны
         }
         let ctx = ui.ctx().clone();
         // после старта и после показа из трея рисуем несколько кадров подряд:
         // первый кадр после показа окно может отдать белым, пока не придёт раскраска
-        if !self.was_visible {
+        let t = ctx.input(|i| i.time);
+        let reopened = SHOW_PING.swap(false, Ordering::Relaxed);
+        if !self.was_visible || reopened {
             self.was_visible = true;
-            self.warm = 8;
+            self.warm = 2;
+            // Showing a HUD is not activity: present its complete, selected
+            // contour immediately. Actual gestures and new replies still animate.
+            self.motion_start = None;
         }
-        if SHOW_PING.swap(false, Ordering::Relaxed) {
-            self.warm = 8;
+        if ctx.input(|i| {
+            i.pointer.any_pressed()
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        }) {
+            self.motion_start = Some(t);
         }
         if self.warm > 0 {
             self.warm -= 1;
             ctx.request_repaint();
         }
-        let t = ctx.input(|i| i.time);
-        let dt = (t - self.prev_t).clamp(0.0, 0.1) as f32;
-        self.prev_t = t;
         if let Some(state) = clover::api::desktop::take() {
-            self.refresh(&state);
+            self.refresh(&state, t);
+            self.pending_until = 0.;
         }
         if t - self.sys_t > 2.0 {
             self.sys_t = t;
-            self.sys_vpn = sys_vpn();
+            // Windows adapter discovery is independent of request statistics.
+            // Never enumerate adapters on the first presented frame.
+            if self.shown && self.last_net_probe.is_none_or(|last| t - last >= 15.0) {
+                self.last_net_probe = Some(t);
+                self.sys_vpn = sys_vpn();
+            }
             if clover::api::desktop::submit(Command::Refresh) {
                 self.pending_until = t + 0.3;
             }
         }
         ALPHA_F.store(self.alpha.to_bits(), Ordering::Relaxed);
-        let mut zooming = (self.scale_target - self.scale).abs() > 0.0008;
-        let busy_any = self.sites.iter().any(|s| s.busy_until.is_some());
-        let animating = self.anim != ANIM_NONE && self.sites.iter().any(|s| s.on);
-        // Кадры только когда они что-то меняют: ввод, зум, правка, пинг или включённая
-        // анимация. Без анимации окно в простое не перерисовывается вообще — 0% CPU.
-        if ctx.input(|i| i.pointer.any_down()) || zooming || self.edit.is_some() || busy_any {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if animating {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50)); // 20 fps, мягкая волна
-        } else if t < self.pending_until {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(2050));
-        }
+        let zooming = self.scale_target != self.scale;
+        let natively_moving = MOVING.with(|v| v.get());
+        let busy_any = !natively_moving && self.sites.iter().any(|s| s.busy_until.is_some());
+        let animating = !natively_moving
+            && self.anim != ANIM_NONE
+            && self.sites.iter().any(|s| {
+                s.on && (s.activity.phase(t).is_some()
+                    || (self.anim != contours::RESPONSE && recent_motion(t, self.motion_start)))
+            });
+        // Typing and pointer movement already wake egui. An open editor or
+        // motionless pressed button must not create a permanent 60-fps loop.
+        ctx.request_repaint_after(repaint_delay(
+            zooming || busy_any,
+            animating,
+            t < self.pending_until,
+        ));
 
         // первый кадр: окно влезает в экран и встаёт по центру
         if !self.fitted
@@ -2082,10 +2364,12 @@ impl eframe::App for Clover {
             let fit = self.fit(&ctx);
             if self.scale > fit {
                 self.scale_target = fit;
-                self.set_scale(&ctx, fit);
+                self.resize_canvas(&ctx, contours::capacity(fit, SCALE_MAX));
+                self.scale = fit;
+                self.zoom = contours::ZoomTween::new(fit);
             }
             if self.last.x.is_none() || self.last.y.is_none() {
-                let sz = stage_size(&petal_deltas(self.gap)) * self.scale;
+                let sz = stage_size(&petal_deltas(self.gap)) * self.canvas_scale;
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
                     (m.x - sz.x) * 0.5,
                     (m.y - sz.y) * 0.5,
@@ -2094,12 +2378,20 @@ impl eframe::App for Clover {
         }
 
         // плавный зум: масштаб догоняет цель экспоненциально, всегда вокруг центра окна
-        if zooming && dt > 0.0 {
-            let k = 1.0 - (-dt * 12.0).exp();
-            self.set_scale(&ctx, self.scale + (self.scale_target - self.scale) * k);
-            self.rebase_drag = true;
+        // A wheel gesture reserves space once; animate the drawing inside it.
+        // On contraction the native window shrinks only after the tween settles.
+        let desired = self.zoom.sample(t, self.scale, self.scale_target);
+        self.scale = desired;
+        let capacity = contours::next_capacity(
+            self.canvas_scale,
+            self.scale_target,
+            self.scale == self.scale_target,
+            SCALE_MAX,
+        );
+        if capacity != self.canvas_scale {
+            self.resize_canvas(&ctx, capacity);
         }
-        zooming = (self.scale_target - self.scale).abs() > 0.0008;
+        let zooming = self.scale != self.scale_target;
 
         // ── ввод логина / адреса узла ────────────────────────
         let mut esc_edit = false;
@@ -2144,7 +2436,9 @@ impl eframe::App for Clover {
 
         // ── закрытие: Esc, правая кнопка ─────────────────────
         let right_click = ctx.input(|i| i.pointer.secondary_clicked());
-        if (ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !esc_edit) || right_click {
+        if (ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !esc_edit)
+            || (right_click && !self.cfg_open)
+        {
             self.persist(&ctx, t + 10.0);
             self.cfg_open = false;
             self.hide();
@@ -2163,16 +2457,40 @@ impl eframe::App for Clover {
 
         let pd = petal_deltas(self.gap);
         let (bx, by, _, _) = stage_bbox(&pd);
-        let xf = Xf {
-            bx,
-            by,
-            k: self.scale,
+        let canvas = ui.max_rect().size();
+        let base = stage_size(&pd);
+        // Native resize acknowledgement may arrive one frame later. Never
+        // draw outside the acknowledged canvas, even when changing DPI.
+        let visible = self
+            .scale
+            .min(canvas.x / base.x)
+            .min(canvas.y / base.y)
+            .max(0.001);
+        let pad = (canvas - base * visible) * 0.5;
+        let screen_xf = Xf {
+            bx: bx - pad.x / visible,
+            by: by - pad.y / visible,
+            k: visible,
             d: pd,
         };
 
+        let raster = if zooming { self.scale_target } else { visible };
+        let scene_pad = (canvas - base * raster) * 0.5;
+        let xf = Xf {
+            bx: bx - scene_pad.x / raster,
+            by: by - scene_pad.y / raster,
+            k: raster,
+            d: pd,
+        };
+        let ratio = visible / raster;
+        let scene_to_screen = egui::emath::TSTransform::new(canvas * 0.5 * (1. - ratio), ratio);
+
         let cell = data::STAGE / data::COLS as f32;
         let lh = data::STAGE / data::ROWS as f32;
-        let p = ui.painter().clone();
+        let mut p = ui.painter().clone();
+        if zooming {
+            p.set_clip_rect(scene_to_screen.inverse() * ui.clip_rect());
+        }
         let adv10 = p
             .layout_no_wrap("M".to_owned(), mon(10.0), Color32::WHITE)
             .size()
@@ -2183,17 +2501,50 @@ impl eframe::App for Clover {
             .size()
             .x;
         let cont_font = mon(cont_sz);
-        let mut heat = vec![0f32; data::COLS * data::ROWS];
+        // Colored motion must not create one font layout per color per glyph per frame.
+        // Reuse the same neutral galley for outlines and their glow, then tint at paint.
+        let mut glyphs = std::collections::HashMap::<char, std::sync::Arc<egui::Galley>>::new();
+        // This scratch grid used to be allocated anew for every legacy-style frame.
+        let mut heat = std::mem::take(&mut self.heat);
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 
         // ── лепестки: заливка внутри контура + светящиеся символы контура ──
         for (i, meta) in data::PETALS.iter().enumerate() {
             let s = &self.sites[i];
             let f = &self.fills[i];
+            let phase = s.activity.phase(t);
+            let gain = if self.anim == contours::RESPONSE {
+                if phase.is_some() { 1. } else { 0. }
+            } else {
+                let request_gain = phase
+                    .map(|p| {
+                        let rise = (p / 0.10).clamp(0., 1.);
+                        let tail = ((1. - p) / 0.20).clamp(0., 1.);
+                        rise * tail
+                    })
+                    .unwrap_or(0.);
+                motion_gain(t, self.motion_start).max(request_gain)
+            };
             let fill_rect = Rect::from_min_max(xf.p(i, f.x0, f.y0), xf.p(i, f.x1, f.y1));
             p.image(f.tex.id(), fill_rect, uv, bg(0.80));
+            if self.contour >= contours::THREAD {
+                paint_rim(
+                    &p,
+                    &xf,
+                    i,
+                    &self.rims[i],
+                    self.contour,
+                    self.anim,
+                    meta.color,
+                    s.on,
+                    t,
+                    phase,
+                    gain,
+                );
+                continue;
+            }
             let n = meta.path.len() as f32;
-            if s.on && self.anim != ANIM_NONE {
+            if s.on && gain > 0. && self.anim != ANIM_NONE {
                 heat.fill(0.0);
                 match self.anim {
                     0 => {
@@ -2213,11 +2564,8 @@ impl eframe::App for Clover {
                     1 => {
                         // пульс: мягкая синусоида бежит по контуру
                         for (j, &(col, row)) in meta.path.iter().enumerate() {
-                            let ph = std::f64::consts::TAU * (t / 1.4 + i as f64 * 0.13)
-                                - j as f64 * 0.05;
-                            let u = (0.5 + 0.5 * ph.sin()) as f32;
                             heat[row as usize * data::COLS + col as usize] =
-                                u * u * (3.0 - 2.0 * u);
+                                contours::light(1, j as f32 / n, row as f32, t, i, None);
                         }
                     }
                     2 => {
@@ -2234,14 +2582,23 @@ impl eframe::App for Clover {
                                 u * u * (3.0 - 2.0 * u);
                         }
                     }
+                    contours::RESPONSE => {
+                        let phase = s.activity.phase(t);
+                        for (j, &(x, y)) in meta.path.iter().enumerate() {
+                            heat[y as usize * data::COLS + x as usize] =
+                                contours::response_light(phase, j as f32 / n);
+                        }
+                    }
                     _ => {}
                 }
             }
-            let breath = if s.on && self.anim != ANIM_NONE {
-                (0.5 - 0.5 * (std::f64::consts::TAU * (t / 5.5 + i as f64 * 0.21)).cos()) as f32
-            } else {
-                0.0
-            };
+            let breath =
+                if s.on && gain > 0. && self.anim != ANIM_NONE && self.anim != contours::RESPONSE {
+                    gain * (0.5 - 0.5 * (std::f64::consts::TAU * (t / 5.5 + i as f64 * 0.21)).cos())
+                        as f32
+                } else {
+                    0.0
+                };
             for (r, line) in meta.rows.split('\n').enumerate() {
                 if line.trim().is_empty() {
                     continue;
@@ -2250,7 +2607,7 @@ impl eframe::App for Clover {
                     if ch == ' ' {
                         continue;
                     }
-                    let tw = if self.anim == 0 || self.anim == 2 {
+                    let tw = if s.on && gain > 0. && (self.anim == 0 || self.anim == 2) {
                         let (spd, pw, amp) = if self.anim == 2 {
                             (2.1f32, 7.0f32, 0.6f32)
                         } else {
@@ -2264,8 +2621,12 @@ impl eframe::App for Clover {
                     } else {
                         0.0
                     };
-                    let h =
-                        (heat[r * data::COLS + k] + tw * (1.0 - heat[r * data::COLS + k])).min(1.0);
+                    let h = if s.on && gain > 0. && self.anim != ANIM_NONE {
+                        gain * (heat[r * data::COLS + k] + tw * (1.0 - heat[r * data::COLS + k]))
+                            .min(1.0)
+                    } else {
+                        0.
+                    };
                     // выключенный лист рисуется серым, без анимации
                     let (base, a, bright) = if s.on {
                         (
@@ -2280,33 +2641,25 @@ impl eframe::App for Clover {
                     for q in 0..3 {
                         rgb[q] = (base[q] as f32 * bright).min(255.0) as u8;
                     }
+                    let rgb = contours::lit_rgb(rgb, h);
                     let gch = self.contour_glyph(i, r, k, ch);
+                    let glyph = glyphs.entry(gch).or_insert_with(|| {
+                        p.layout_no_wrap(gch.to_string(), cont_font.clone(), Color32::PLACEHOLDER)
+                    });
                     let pos = xf.p(i, k as f32 * cell, r as f32 * lh);
                     if h > 0.10 {
-                        // лёгкое свечение вокруг подсвеченных символов (только в цвете листа)
                         let g = xf.s(1.2);
-                        let ga = 0.04 + 0.08 * h;
-                        for (ox, oy) in [(g, 0.0), (0.0, g)] {
-                            p.text(
-                                Pos2::new(pos.x + ox, pos.y + oy),
-                                Align2::LEFT_TOP,
-                                gch.to_string(),
-                                cont_font.clone(),
-                                c(rgb, ga),
-                            );
+                        let ga = 0.05 + 0.15 * h;
+                        for (ox, oy) in [(g, 0.), (0., g)] {
+                            p.galley(Pos2::new(pos.x + ox, pos.y + oy), glyph.clone(), c(rgb, ga));
                         }
                     }
-                    p.text(
-                        pos,
-                        Align2::LEFT_TOP,
-                        gch.to_string(),
-                        cont_font.clone(),
-                        c(rgb, a),
-                    );
+                    p.galley(pos, glyph.clone(), c(rgb, a));
                 }
             }
         }
 
+        self.heat = heat;
         let mut hits: Vec<(Rect, Act)> = Vec::new();
         let net = NetView {
             servers: &self.servers,
@@ -2336,26 +2689,37 @@ impl eframe::App for Clover {
         let row_h = xf.s(CARD_LH);
         let fs11 = mon(xf.s(11.5));
         let set_txt = "[set]";
-        let (ref_txt, ref_col, tip) = match update_status() {
+        let status = update_status();
+        let ref_col = if status.has_new_version() {
+            GREEN
+        } else if matches!(status, UpdateStatus::Failed | UpdateStatus::RateLimited) {
+            AMBER
+        } else {
+            DIM2
+        };
+        let (ref_txt, tip) = match status {
             UpdateStatus::Idle => (
                 "[обн]",
-                DIM2,
                 concat!(
                     "Clover ",
                     env!("CARGO_PKG_VERSION"),
                     " · Проверить обновления"
                 ),
             ),
-            UpdateStatus::Checking => ("[···]", DIM2, "Проверяем релиз и загружаем обновление"),
-            UpdateStatus::Current => ("[ок]", GREEN, "Установлена актуальная версия"),
+            UpdateStatus::Unavailable => ("[н/д]", "Обновление недоступно в этом режиме запуска"),
+            UpdateStatus::Checking => ("[···]", "Проверяем, есть ли новая версия"),
+            UpdateStatus::Current => ("[ок]", "Установлена актуальная версия"),
+            UpdateStatus::Available => ("[нов]", "Доступно обновление. Скачиваем и проверяем файл"),
             UpdateStatus::Installed => (
                 "[нов]",
-                GREEN,
-                "Обновлено. Новая версия запустится при следующем открытии Clover",
+                "Обновление готово. Новая версия запустится при следующем открытии Clover",
+            ),
+            UpdateStatus::RateLimited => (
+                "[жду]",
+                "Сервер обновлений попросил подождать. Повтор станет доступен после паузы",
             ),
             UpdateStatus::Failed => (
                 "[обн]",
-                AMBER,
                 "Не удалось обновить Clover. Нажмите, чтобы повторить",
             ),
         };
@@ -2370,9 +2734,10 @@ impl eframe::App for Clover {
 
         p.text(p2, Align2::LEFT_TOP, ref_txt, fs11.clone(), ref_col);
         hits.push((Rect::from_min_size(p1, Vec2::new(ws, row_h)), Act::Cfg));
-        let update_rect = Rect::from_min_size(p2, Vec2::new(wr, row_h));
+        // The whole lower button row is clickable, not only its painted letters.
+        let update_rect = Rect::from_min_max(Pos2::new(back.min.x, cc.y), back.max);
         ui.interact(
-            update_rect,
+            scene_to_screen * update_rect,
             ui.scope_id().with("clover-release"),
             egui::Sense::hover(),
         )
@@ -2382,6 +2747,7 @@ impl eframe::App for Clover {
         // ── настройки ────────────────────────────────────────
         let mut solid = vec![back];
         self.slider_rects.clear();
+        let mut settings_panel = None;
         if self.cfg_open {
             let pw = cw12 * 34.0;
             let rh = row_h * 0.95;
@@ -2391,6 +2757,7 @@ impl eframe::App for Clover {
                 Vec2::new(pw, ph),
             );
             solid.push(pan);
+            settings_panel = Some(pan);
             p.rect_filled(pan, xf.s(7.0), bg(0.92));
             let f = mon(xf.s(11.0));
             let f_s = mon(xf.s(9.5));
@@ -2557,24 +2924,80 @@ impl eframe::App for Clover {
                 DIM2,
             );
             phits.push((cr, Act::Cfg));
-            hits.splice(0..0, phits);
+            hits = phits; // Settings owns input; underlying buttons never receive its click.
         }
 
         // рабочая зона окна — только залитые лепестки и кнопки, остальное пропускает клики
-        let rkey = (self.scale.to_bits(), self.cfg_open, self.gap.to_bits());
-        if self.filled_region != Some(rkey) {
+        // A single scene transform AFTER rasterization preserves the complete text,
+        // edge and button layout; glyphs do not get reshaped at every fractional size.
+        // Input and the OS hit mask use that same final geometry.
+        if zooming {
+            ctx.transform_layer_shapes_after_rounding(p.layer_id(), scene_to_screen);
+            for (r, _) in &mut hits {
+                *r = scene_to_screen * *r;
+            }
+            for (r, _) in &mut self.slider_rects {
+                *r = scene_to_screen * *r;
+            }
+            for r in &mut solid {
+                *r = scene_to_screen * *r;
+            }
+            settings_panel = settings_panel.map(|r| scene_to_screen * r);
+            ctx.request_repaint(); // follow native vsync for this transition only
+        }
+        let ppp = ctx.pixels_per_point();
+        let physical = [
+            (canvas.x * ppp).round() as i32,
+            (canvas.y * ppp).round() as i32,
+        ];
+        if self.canvas_ack.is_some_and(|wanted| {
+            wanted
+                .iter()
+                .zip(physical)
+                .all(|(a, b)| (*a - b).abs() <= 1)
+        }) {
+            self.canvas_ack = None;
+        }
+        let rkey = (
+            (visible * base.x * ppp * 2.).round() as u32,
+            self.cfg_open,
+            self.gap.to_bits(),
+            (pad.x * ppp * 2.).round() as u32,
+            (pad.y * ppp * 2.).round() as u32,
+            ctx.pixels_per_point().to_bits(),
+        );
+        if self.canvas_ack.is_none() && self.filled_region != Some(rkey) {
             self.filled_region = Some(rkey);
-            self.apply_region(&ctx, &xf, &solid);
-            self.warm = self.warm.max(4); // регион изменился — дорисовать, чтобы не осталось белых кусков
-            ctx.request_repaint();
+            self.apply_region(&ctx, &screen_xf, &solid, !zooming);
+            if !zooming {
+                self.warm = self.warm.max(1); // регион изменился — дорисовать, чтобы не осталось белых кусков
+                ctx.request_repaint();
+            }
         }
 
         // ── ввод ─────────────────────────────────────────────
         let clicked = ctx.input(|i| i.pointer.primary_clicked());
         let down = ctx.input(|i| i.pointer.primary_down());
         let pos = ctx.input(|i| i.pointer.interact_pos());
-        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let scroll = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                        Some(
+                            delta.y
+                                * match unit {
+                                    egui::MouseWheelUnit::Point => 1.,
+                                    egui::MouseWheelUnit::Line => 40.,
+                                    egui::MouseWheelUnit::Page => ui.max_rect().height(),
+                                },
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .sum::<f32>()
+        });
 
         // слайдеры настроек: тянем по строке (обычный клик по строке по-прежнему работает)
         let hit_slider = pos.and_then(|p| {
@@ -2583,13 +3006,22 @@ impl eframe::App for Clover {
                 .find(|(r, _)| r.contains(p))
                 .map(|(_, k)| *k)
         });
-        if ctx.input(|i| i.pointer.any_pressed())
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
             && let Some(kind) = hit_slider
         {
             self.slider_drag = Some(kind);
             self.slider_used = false;
         }
-        if down && let Some(kind) = self.slider_drag {
+        let dragged = ctx.input(|i| {
+            i.pointer
+                .press_origin()
+                .zip(i.pointer.interact_pos())
+                .is_some_and(|(a, b)| a.distance(b) >= 3.)
+        });
+        if down
+            && (self.slider_used || dragged)
+            && let Some(kind) = self.slider_drag
+        {
             let rect = self
                 .slider_rects
                 .iter()
@@ -2606,8 +3038,8 @@ impl eframe::App for Clover {
                         if (g - self.gap).abs() > 0.003 {
                             self.gap = g;
                             self.filled_region = None;
-                            let sc = self.scale;
-                            self.set_scale(&ctx, sc);
+                            let sc = self.canvas_scale;
+                            self.resize_canvas(&ctx, sc);
                         }
                     }
                 }
@@ -2615,35 +3047,33 @@ impl eframe::App for Clover {
         }
 
         // колесо — цель масштаба; сам масштаб плавно догоняет её (см. анимацию выше)
-        if pos.is_some() && scroll.abs() > 0.01 {
+        if scroll.abs() > 0.01 {
             self.scale_target =
-                (self.scale_target * (1.0 + scroll * 0.0022)).clamp(SCALE_MIN, SCALE_MAX);
-            self.rebase_drag = true;
+                contours::wheel_target(self.scale_target, scroll, SCALE_MIN, SCALE_MAX);
         }
 
         // перетаскивание окна вручную
-        if let (Some(pos), Some(outer)) = (pos, outer) {
-            let over = hits.iter().any(|(r, _)| r.contains(pos));
-            let want_drag = down && !over;
-            if want_drag && ui.input(|i| i.pointer.any_pressed()) {
-                self.drag_anchor = Some(pos.to_vec2());
-            }
-            if !down {
-                self.drag_anchor = None;
-                self.rebase_drag = false;
-            }
-            if !zooming && let Some(anchor) = self.drag_anchor {
-                if self.rebase_drag {
-                    // окно только что отмасштабировано вокруг центра — новая привязка
-                    self.drag_anchor = Some(pos.to_vec2());
-                    self.rebase_drag = false;
-                } else {
-                    let target = outer.min.to_vec2() + pos.to_vec2() - anchor;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target.to_pos2()));
-                }
-            }
+        // A click in a subview still means "back". When that gesture becomes a
+        // real drag, delegate it once to the OS. Never chase OuterPosition on repaint.
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+            self.pending_drag = settings_panel.is_none()
+                && pos.is_some_and(|p| !hits.iter().any(|(r, _)| r.contains(p)));
+        }
+        if !down || zooming {
+            self.pending_drag = false;
+        }
+        if self.pending_drag && dragged && ctx.input(|i| i.focused) {
+            self.pending_drag = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
+        let dismiss_settings = dismiss_on_release(settings_panel, pos, clicked, self.slider_used);
+        if dismiss_settings {
+            self.cfg_open = false;
+            self.edit = None;
+            self.del_confirm = None;
+            ctx.request_repaint();
+        }
         if let Some(pos) = pos {
             let over = hits.iter().any(|(r, _)| r.contains(pos));
             ctx.set_cursor_icon(if over {
@@ -2651,9 +3081,16 @@ impl eframe::App for Clover {
             } else {
                 egui::CursorIcon::Grab
             });
-            if clicked
+            if (clicked || right_click)
+                && !dismiss_settings
                 && !self.slider_used
                 && let Some((_, act)) = hits.iter().find(|(r, _)| r.contains(pos))
+                && let Some(step) = settings_step(
+                    *act,
+                    clicked,
+                    right_click,
+                    settings_panel.is_some_and(|p| p.contains(pos)),
+                )
             {
                 if !matches!(*act, Act::EditOk | Act::EditCancel | Act::EditStart(..)) {
                     self.edit = None;
@@ -2737,26 +3174,39 @@ impl eframe::App for Clover {
                         }
                     }
                     Act::Alpha => {
-                        const P: [f32; 4] = [0.55, 0.65, 0.80, 0.95];
-                        let cur = P
-                            .iter()
-                            .position(|x| (*x - self.alpha).abs() < 0.01)
-                            .unwrap_or(2);
-                        self.alpha = P[(cur + 1) % P.len()];
+                        self.alpha = (self.alpha + 0.05 * step as f32).clamp(ALPHA_MIN, ALPHA_MAX);
                     }
                     Act::Gap => {
-                        const G: [f32; 3] = [GAP_MIN, 1.0, GAP_MAX];
-                        let cur = G
-                            .iter()
-                            .position(|x| (*x - self.gap).abs() < 0.01)
-                            .unwrap_or(1);
-                        self.gap = G[(cur + 1) % G.len()];
+                        self.gap = (self.gap + 0.025 * step as f32).clamp(GAP_MIN, GAP_MAX);
                         self.filled_region = None;
-                        let sc = self.scale;
-                        self.set_scale(&ctx, sc);
+                        self.resize_canvas(&ctx, self.canvas_scale);
                     }
-                    Act::Anim => self.anim = (self.anim + 1) % ANIM_NAMES.len() as u8,
-                    Act::Contour => self.contour = (self.contour + 1) % CONTOUR_NAMES.len() as u8,
+                    Act::Anim => self.anim = cycle_id(self.anim, step, ANIM_NAMES.len()),
+                    Act::Contour => {
+                        self.contour = cycle_id(self.contour, step, CONTOUR_NAMES.len());
+                        self.filled_region = None;
+                        self.fills = data::PETALS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                make_fill(
+                                    &ctx,
+                                    p,
+                                    &contours::backdrop(
+                                        &self.rims[i],
+                                        &self.limits[i],
+                                        self.contour,
+                                    ),
+                                    contours::hit_envelope(
+                                        &self.rims[i],
+                                        &self.limits[i],
+                                        self.contour,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        ctx.request_repaint();
+                    }
                     Act::AccGrab(i) => {
                         self.sites[i].notice = Some(
                             if !self.sites[i].net_sys || self.sites[i].kill || sys_vpn().is_none() {
@@ -2813,7 +3263,8 @@ impl eframe::App for Clover {
                             self.api = format!("http://127.0.0.1:{port}/v1");
                             self.api_key = pw;
                         }
-                        self.sys_t = 0.0;
+                        self.sys_t = -10.0;
+                        ctx.request_repaint();
                     }
                     Act::TopMost => {
                         self.topmost = !self.topmost;
@@ -2834,20 +3285,26 @@ impl eframe::App for Clover {
                         }
                     }
                     Act::ResetZoom => {
-                        let f = self.fit(&ctx);
-                        self.scale_target = f;
+                        self.scale_target = contours::wheel_target(
+                            self.scale_target,
+                            40. * step as f32,
+                            SCALE_MIN,
+                            SCALE_MAX,
+                        );
                     }
                 }
             }
-            if clicked && !self.slider_used && !hits.iter().any(|(r, _)| r.contains(pos)) {
+            if clicked
+                && settings_panel.is_none()
+                && !self.slider_used
+                && !hits.iter().any(|(r, _)| r.contains(pos))
+            {
                 // клик по свободному полю лепестка — этот лепесток возвращается на главный экран;
                 // клик по пустому центру — закрыть настройки и вернуть все лепестки на главный экран
                 let mut inside_petal = false;
-                for (i, meta) in data::PETALS.iter().enumerate() {
-                    let poly: Vec<Pos2> = petal_poly(meta, 5.0)
-                        .iter()
-                        .map(|&[x, y]| xf.p(i, x, y))
-                        .collect();
+                for (i, outline) in self.fills.iter().map(|f| &f.hit).enumerate() {
+                    let poly: Vec<Pos2> =
+                        outline.iter().map(|&[x, y]| screen_xf.p(i, x, y)).collect();
                     if point_in_poly(pos, &poly) {
                         self.sites[i].view = View::Main;
                         inside_petal = true;
@@ -2866,15 +3323,33 @@ impl eframe::App for Clover {
             self.slider_drag = None;
             self.slider_used = false;
         }
+        CAPTION.with(|z| {
+            let mut z = z.borrow_mut();
+            z.enabled = !self.cfg_open
+                && self.edit.is_none()
+                && self.del_confirm.is_none()
+                && self.sites.iter().all(|s| s.view == View::Main);
+            z.ppp = ctx.pixels_per_point();
+            z.controls.clear();
+            if z.enabled {
+                z.controls.extend(hits.iter().map(|(r, _)| *r));
+            }
+        });
         self.hits = hits;
-        self.persist(&ctx, t);
+        if self.scale != self.scale_target {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else {
+            self.persist(&ctx, t);
+        }
 
         // окно создаётся скрытым и показывается после первого кадра с уже готовой формой
         if !self.shown {
             self.shown = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
-        sync_tray_window(hwnd);
+        if self.warm > 0 {
+            sync_tray_window(hwnd);
+        }
     }
 }
 
@@ -2917,13 +3392,7 @@ fn ensure_engine() {
         else {
             return;
         };
-        let _ = rt.block_on(async {
-            // Reading the lazy configuration schedules its first save on Tokio.
-            // Never race that initialization from the synchronous window thread.
-            #[cfg(all(feature = "portable", target_arch = "x86_64"))]
-            spawn_update_check();
-            clover::serve().await
-        });
+        let _ = rt.block_on(async { clover::serve().await });
     });
 }
 
@@ -3068,42 +3537,31 @@ fn provider_name(i: usize) -> &'static str {
     }
 }
 
-#[cfg_attr(
-    not(all(feature = "portable", target_arch = "x86_64")),
-    allow(dead_code)
-)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UpdateStatus {
-    Idle,
-    Checking,
-    Current,
-    Installed,
-    Failed,
-}
-
-static UPDATE: std::sync::Mutex<UpdateStatus> = std::sync::Mutex::new(UpdateStatus::Idle);
+static UPDATE: std::sync::Mutex<update_control::Control> =
+    std::sync::Mutex::new(update_control::Control::new());
 static CHECK: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
 
-fn update_status() -> UpdateStatus {
-    *UPDATE
+fn update_guard() -> std::sync::MutexGuard<'static, update_control::Control> {
+    UPDATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn update_status() -> UpdateStatus {
+    update_guard().status()
+}
+
 fn request_update() {
-    if let Some(tx) = CHECK.get()
-        && !matches!(
-            update_status(),
-            UpdateStatus::Checking | UpdateStatus::Installed
-        )
-    {
-        let _ = tx.try_send(());
+    let mut ctl = update_guard();
+    if ctl.request() && CHECK.get().is_none_or(|tx| tx.try_send(()).is_err()) {
+        ctl.unavailable();
     }
 }
 
 #[cfg(all(feature = "portable", target_arch = "x86_64"))]
-fn spawn_update_check() {
-    if cfg!(debug_assertions) || clover::config::CLEWDR_CONFIG.load().no_fs {
+fn spawn_update_check(ctx: egui::Context) {
+    if cfg!(debug_assertions) {
+        update_guard().unavailable();
         return;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -3114,46 +3572,67 @@ fn spawn_update_check() {
         std::env::var("CLOVER_DESKTOP_UPDATES").as_deref(),
         Ok("0" | "false" | "off")
     );
-    std::thread::spawn(move || {
-        let set = |s| {
-            *UPDATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = s
-        };
-        let mut manual = false;
-        loop {
+    let started = std::thread::Builder::new()
+        .name("clover-updater".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                update_guard().unavailable();
+                return;
+            };
             if !auto && rx.recv().is_err() {
                 return;
             }
-            set(UpdateStatus::Checking);
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| ())
-                .and_then(|rt| {
-                    rt.block_on(clover::services::update::update_desktop())
-                        .map_err(|_| ())
-                });
-            match result {
-                Ok(true) => {
-                    set(UpdateStatus::Installed);
-                    return;
+            let mut automatic = auto;
+            loop {
+                let run = if automatic {
+                    update_guard().begin_auto()
+                } else {
+                    true
+                };
+                if run {
+                    let result = rt.block_on(
+                        clover::services::update::update_desktop_with_progress(|| {
+                            update_guard().available();
+                            ctx.request_repaint();
+                        }),
+                    );
+                    let installed = matches!(result, Ok(true));
+                    match result {
+                        Ok(v) => update_guard().finish(v),
+                        Err(err) => {
+                            let mut state = update_guard();
+                            if let Some(wait) =
+                                err.downcast_ref::<clover::services::update::RetryUpdateAfter>()
+                            {
+                                state.rate_limited(wait.0);
+                            } else {
+                                state.failed();
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                    if installed {
+                        break;
+                    }
                 }
-                Ok(false) if manual || !auto => {
-                    set(UpdateStatus::Current);
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    set(UpdateStatus::Idle);
+                if auto {
+                    let timeout = update_guard().next_check_in();
+                    match rx.recv_timeout(timeout) {
+                        Ok(()) => automatic = false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => automatic = true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if rx.recv().is_err() {
+                    break;
                 }
-                Ok(false) => set(UpdateStatus::Idle),
-                Err(()) => set(UpdateStatus::Failed),
             }
-            if auto {
-                manual = rx
-                    .recv_timeout(std::time::Duration::from_secs(6 * 3600))
-                    .is_ok();
-            }
-        }
-    });
+        });
+    if started.is_err() {
+        update_guard().unavailable();
+    }
 }
 
 #[global_allocator]
@@ -3167,10 +3646,26 @@ fn main() -> eframe::Result<()> {
         std::env::set_var("MIMALLOC_PURGE_DELAY", "0");
     }
     ensure_engine();
+    let vb = main_viewport();
+    // Keep the installed, verified backend as the default until native Windows
+    // input, visual parity and physical-device latency have passed acceptance.
+    let result = if std::env::var("CLOVER_UI_RENDERER").as_deref() == Ok("native") {
+        native_host::run(vb)
+            .map_err(|s| eframe::Error::AppCreation(std::io::Error::other(s).into()))
+    } else {
+        run_gl(vb)
+    };
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    clover::services::update::shutdown();
+    result
+}
+fn main_viewport() -> egui::ViewportBuilder {
     let st = load_state();
     let scale = st.scale.unwrap_or(1.0).clamp(SCALE_MIN, SCALE_MAX);
+    let base = stage_size(&petal_deltas(st.gap.unwrap_or(1.).clamp(GAP_MIN, GAP_MAX)));
+    let cap = contours::capacity(scale, SCALE_MAX);
     let mut vb = egui::ViewportBuilder::default()
-        .with_inner_size(stage_size(&petal_deltas(1.0)) * scale)
+        .with_inner_size(base * cap)
         .with_decorations(false)
         .with_transparent(true)
         .with_taskbar(false)
@@ -3185,26 +3680,159 @@ fn main() -> eframe::Result<()> {
         .with_title("clover")
         .with_app_id("clover");
     if let (Some(x), Some(y)) = (st.x, st.y) {
-        vb = vb.with_position(Pos2::new(x, y));
+        vb = vb.with_position(Pos2::new(x, y) - base * ((cap - scale) * 0.5));
     }
+    vb
+}
+fn run_gl(vb: egui::ViewportBuilder) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: vb,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    let result = eframe::run_native(
+    eframe::run_native(
         "clover",
         options,
         Box::new(|cc| Ok(Box::new(Clover::new(cc)))),
-    );
-    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
-    clover::services::update::shutdown();
-    result
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refresh_button_queues_one_check_and_shows_completion() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        CHECK
+            .set(tx)
+            .expect("only this test initializes the window updater");
+        request_update();
+        request_update();
+        assert_eq!(update_status(), UpdateStatus::Checking);
+        assert!(rx.try_recv().is_ok());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        update_guard().finish(false);
+        assert_eq!(update_status(), UpdateStatus::Current);
+        request_update();
+        assert!(rx.try_recv().is_ok());
+        update_guard().finish(true);
+        assert_eq!(update_status(), UpdateStatus::Installed);
+        request_update();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn legacy_style_ids_and_new_choices_survive_the_same_settings_json() {
+        assert_eq!(
+            &ANIM_NAMES[..5],
+            &["волна", "пульс", "искры", "дождь", "нет"]
+        );
+        assert_eq!(
+            &CONTOUR_NAMES[..6],
+            &["символы", "точки", "линии", "блоки", "кресты", "звёзды"]
+        );
+        let old: Persist = serde_json::from_str(r#"{"anim":4,"contour":2}"#).unwrap();
+        assert_eq!(old.anim, Some(ANIM_NONE));
+        assert_eq!(old.contour, Some(2));
+        for id in [contours::THREAD, contours::PEARLS, contours::FACETS] {
+            let state = Persist {
+                anim: Some(contours::RESPONSE),
+                contour: Some(id),
+                ..Default::default()
+            };
+            let back: Persist =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            assert_eq!(back.anim, state.anim);
+            assert_eq!(back.contour, state.contour);
+        }
+    }
+
+    #[test]
+    fn both_mouse_buttons_cycle_each_direction_but_do_not_duplicate_actions() {
+        for act in [
+            Act::Anim,
+            Act::Contour,
+            Act::ResetZoom,
+            Act::Gap,
+            Act::Alpha,
+            Act::TopMost,
+        ] {
+            assert_eq!(settings_step(act, true, false, true), Some(-1));
+            assert_eq!(settings_step(act, false, true, true), Some(1));
+            assert_eq!(settings_step(act, true, true, true), None);
+            assert_eq!(settings_step(act, false, true, false), None);
+        }
+        for act in [
+            Act::CopyApi,
+            Act::CopyKey,
+            Act::Refresh,
+            Act::Cfg,
+            Act::Ping(0),
+        ] {
+            assert_eq!(settings_step(act, false, true, true), None);
+            assert_eq!(settings_step(act, true, false, true), Some(-1));
+        }
+        assert_eq!(cycle_id(0, -1, 9), 8);
+        assert_eq!(cycle_id(8, 1, 9), 0);
+        assert_eq!(cycle_id(2, 1, 6), 3);
+    }
+    #[test]
+    fn native_caption_excludes_controls_and_honors_dpi() {
+        let mut z = CaptionMap {
+            enabled: true,
+            ppp: 2.,
+            controls: vec![Rect::from_min_max(Pos2::new(10., 10.), Pos2::new(20., 20.))],
+        };
+        assert!(!z.is_caption(25., 25.));
+        assert!(z.is_caption(57., 22.));
+        z.enabled = false;
+        assert!(!z.is_caption(57., 22.));
+    }
+    #[test]
+    fn displayed_stats_distinguish_unknown_zero_and_recent_observations() {
+        assert_eq!(latency_value(0.), ("—".into(), ""));
+        assert_eq!(latency_value(289.), ("289".into(), "мс"));
+        assert_eq!(latency_value(1350.), ("1,4".into(), "с"));
+        assert_eq!(concise_decimal(0., 2), "0");
+        assert_eq!(concise_decimal(0.07, 2), "0,07");
+        assert_eq!(concise_decimal(1.5, 2), "1,5");
+        let h = [2, 2, 2, 2, 2, 2, 7, 3, 5];
+        assert!(history_tail(&h, None).is_empty());
+        assert_eq!(history_tail(&h, Some(3)), &[7, 3, 5]);
+    }
+    #[test]
+    fn settings_dismisses_one_outside_click_never_an_inside_or_slider_gesture() {
+        let panel = Some(Rect::from_min_max(Pos2::new(20., 20.), Pos2::new(90., 90.)));
+        let o = Some(Pos2::new(100., 50.));
+        let i = Some(Pos2::new(30., 40.));
+        assert!(dismiss_on_release(panel, o, true, false));
+        assert!(!dismiss_on_release(panel, i, true, false));
+        assert!(!dismiss_on_release(panel, o, false, false));
+        assert!(!dismiss_on_release(panel, o, true, true));
+        assert!(!dismiss_on_release(None, o, true, false));
+    }
+    #[test]
+    fn decoration_settles_without_starving_input_or_polling() {
+        assert_eq!(motion_gain(8., None), 0.);
+        assert_eq!(motion_gain(8., Some(8.)), 0.);
+        assert!(recent_motion(8., Some(8.)));
+        assert!(motion_gain(8.08, Some(8.)) < motion_gain(8.3, Some(8.)));
+        assert!(motion_gain(9.4, Some(8.)) < 0.2);
+        assert!(!recent_motion(10., Some(8.)));
+        assert_eq!(motion_gain(10., Some(8.)), 0.);
+        assert!(motion_gain(10.3, Some(10.)) > 0.9);
+    }
+    #[test]
+    fn repaint_budget_prefers_real_work_not_open_editors() {
+        assert_eq!(repaint_delay(false, false, false).as_millis(), 2050);
+        assert_eq!(repaint_delay(false, false, true).as_millis(), 100);
+        assert_eq!(repaint_delay(false, true, true).as_millis(), 50);
+        assert_eq!(repaint_delay(true, true, true).as_millis(), 16);
+    }
+
     #[test]
     fn borderless_after_winit_restores_the_caption() {
         use windows::Win32::UI::WindowsAndMessaging::{

@@ -376,97 +376,11 @@ object and nothing else.",
         matches!(self.choice, Some(Choice::Required | Choice::Named(_)))
     }
 
-    /// Appends a louder version of the demand after a reply that ignored it.
-    ///
-    /// `tool_choice: required` is followed only some of the time — measured live on
-    /// both leaves: the model answers the greeting in prose instead of writing the
-    /// request. Repeating the same prompt gives the same prose, so the second try
-    /// names the failure in the last line, which is the position these models weight
-    /// most.
-    #[must_use]
-    pub fn insist(&self, prompt: &str) -> String {
-        let names: Vec<&str> = self.definitions.iter().map(|d| d.name.as_str()).collect();
-        let which = match &self.choice {
-            Some(Choice::Named(name)) => format!("\"{name}\""),
-            _ => format!("one of [{}]", names.join(", ")),
-        };
-        format!(
-            "{prompt}\n\n[system]\nSTOP. Your last reply was plain text, but this turn \
-MUST be the JSON request for {which}. A plain-text reply is invalid here. Reply with \
-only that one JSON object: {{\"name\": \"\", \"arguments\": {{}}}}"
-        )
-    }
-
-    /// The prompt for one corrective retry after a reply that claimed it has no
-    /// access to what the task needs.
-    ///
-    /// A web leaf has no function channel: the model writes its call in the answer
-    /// and the bridge parses it out. With a long agent prompt in front of it the
-    /// model sometimes answers that it cannot open a chat (or asks the user to
-    /// paste it) although the function that fetches it is listed. Measured live on
-    /// chatgpt.com: the prompt alone produced the right call about half the time;
-    /// adding the failed reply and the last-line instruction below produced it 3
-    /// times out of 3. `None` when nothing was declared or the reply does not read
-    /// as a refusal.
-    #[must_use]
-    pub fn access_retry(&self, prompt: &str, answer: &str) -> Option<String> {
-        if self.definitions.is_empty() || self.disabled() || !reads_as_no_access(answer) {
-            return None;
-        }
-        Some(format!(
-            "{prompt}\n\n[assistant]\n{answer}\n\n[user]\nSTOP. Your last reply said you cannot \
-             access it, but that is wrong: the runtime provides the functions listed above and \
-             they work. If the task needs data a listed function can fetch, request that \
-             function now. Reply ONLY with the JSON object {{\"name\":\"<function>\",\
-             \"arguments\":{{...}}}} — do not ask the user for what a function can provide."
-        ))
-    }
-
     /// Scans an answer for calls, returning the calls and the text without them.
     #[must_use]
     pub fn parse(&self, raw: &str) -> ParsedCalls {
         parse_with(&self.available(), raw)
     }
-}
-
-/// Does a reply read as "I cannot access it" rather than as an answer?
-///
-/// Only phrases that name a blocked access count — a plain «не могу» is not a
-/// refusal ("не могу подтвердить" is an honest answer). The list is matched
-/// lowercased.
-#[must_use]
-fn reads_as_no_access(text: &str) -> bool {
-    const PATTERNS: &[&str] = &[
-        "нет доступа",
-        "без доступа",
-        "не имею доступа",
-        "нет инструмент",
-        "недоступ",
-        "не подключ",
-        "не удалось открыть",
-        "не удалось прочитать",
-        "не удалось получить",
-        "не могу открыть",
-        "не могу прочитать",
-        "не могу получить",
-        "не могу достать",
-        "не могу напрямую",
-        "пришли экспорт",
-        "пришлите экспорт",
-        "cannot access",
-        "can't access",
-        "do not have access",
-        "don't have access",
-        "unable to access",
-        "no access to",
-        "isn't available",
-        "is not available",
-        "not available in this",
-        "cannot open",
-        "cannot read",
-    ];
-    let text = text.to_lowercase();
-    PATTERNS.iter().any(|pattern| text.contains(pattern))
 }
 
 /// The first JSON value of `text`, ignoring anything after it.
@@ -720,7 +634,13 @@ pub fn render_calls_xml(calls: &[ToolCall]) -> String {
         if !NAME_OK.is_match(name) {
             continue;
         }
-        out.push_str("\n  <tool_call>\n    <tool_name>");
+        out.push_str("\n  <tool_call>");
+        if let Some(id) = call.id.as_deref().filter(|id| !id.is_empty()) {
+            out.push_str("\n    <tool_call_id>");
+            out.push_str(&escape_html(id));
+            out.push_str("</tool_call_id>");
+        }
+        out.push_str("\n    <tool_name>");
         out.push_str(&escape_html(name));
         out.push_str("</tool_name>\n    <parameters>");
         out.push_str(&normalize_arguments(&call.function.arguments));
@@ -1157,7 +1077,13 @@ pub fn render_messages(messages: &[ChatMessage]) -> String {
         } else {
             role
         };
-        blocks.push(format!("[{role}]\n{text}"));
+        // OpenAI names distinguish participants with the same role. JSON
+        // quoting keeps newlines in a name out of the transcript structure.
+        if let Some(name) = message.name.as_deref().filter(|name| !name.is_empty()) {
+            blocks.push(format!("[{role} name={}]\n{text}", Value::from(name)));
+        } else {
+            blocks.push(format!("[{role}]\n{text}"));
+        }
     }
     blocks.join("\n\n")
 }
@@ -1188,6 +1114,55 @@ mod tests {
             .expect("config must validate")
     }
 
+    #[test]
+    fn replay_keeps_authors_and_parallel_results_bound_to_their_original_calls() {
+        let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"system","content":"Answer using only reported values."},
+            {"role":"user","name":"Alice","content":"Compare A with B."},
+            {"role":"assistant","content":"I'll request both."},
+            {"role":"user","name":"Bob","content":"Then compute B minus A."},
+            {"role":"assistant","tool_calls":[
+                {"id":"a<&","function":{"name":"lookup","arguments":"{\"site\":\"A\"}"}},
+                {"id":"b","function":{"name":"lookup","arguments":"{\"site\":\"B\"}"}}
+            ]},
+            {"role":"tool","tool_call_id":"b","content":"12"},
+            {"role":"tool","tool_call_id":"a<&","content":"7"},
+            {"role":"user","name":"Alice","content":"Which site is larger?"}
+        ]))
+        .unwrap();
+        let text = render_messages(&messages);
+        assert_eq!(text.matches("<tool_call_id>").count(), 2);
+        let mut tail = text.as_str();
+        for piece in [
+            "[system]\nAnswer using only reported values.",
+            "[user name=\"Alice\"]\nCompare A with B.",
+            "[assistant]\nI'll request both.",
+            "[user name=\"Bob\"]\nThen compute B minus A.",
+            "<tool_call_id>a&lt;&amp;</tool_call_id>",
+            r#"<parameters>{"site":"A"}</parameters>"#,
+            "<tool_call_id>b</tool_call_id>",
+            r#"<parameters>{"site":"B"}</parameters>"#,
+            "[tool]\nTool result (b): 12",
+            "[tool]\nTool result (a<&): 7",
+            "[user name=\"Alice\"]\nWhich site is larger?",
+        ] {
+            tail = tail
+                .split_once(piece)
+                .unwrap_or_else(|| panic!("missing or out of order: {piece}"))
+                .1;
+        }
+        assert!(tail.is_empty());
+    }
+    #[test]
+    fn unnamed_transcript_stays_byte_exact_and_named_authors_stay_on_one_line() {
+        assert_eq!(
+            render_messages(&[ChatMessage::text("user", "Hi")]),
+            "[user]\nHi"
+        );
+        let mut named = ChatMessage::text("user", "Hello");
+        named.name = Some("Team\nA".into());
+        assert_eq!(render_messages(&[named]), "[user name=\"Team\\nA\"]\nHello");
+    }
     #[test]
     fn auto_injection_carries_the_contract_and_the_prompt() {
         let injected = config(None, None).inject("what is the weather?");
@@ -1233,17 +1208,9 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_choice_can_be_insisted_on_after_prose() {
+    fn only_required_and_named_choices_require_a_call() {
         let required = config(Some(&ToolChoice::Mode("required".into())), None);
         assert!(required.forces_a_call());
-        let insisted = required.insist("what is the weather?");
-        assert!(
-            insisted.starts_with("what is the weather?"),
-            "the prompt must stay in front"
-        );
-        assert!(insisted.contains("STOP. Your last reply was plain text"));
-        assert!(insisted.contains("one of [get_weather]"));
-
         let named_choice = ToolChoice::Named {
             r#type: "function".into(),
             function: crate::types::openai::NamedFunction {
@@ -1251,13 +1218,7 @@ mod tests {
             },
         };
         let named = config(Some(&named_choice), None);
-        assert!(
-            named
-                .insist("hi")
-                .contains("the JSON request for \"get_weather\"")
-        );
-
-        // Auto never demands a call, so it never insists either.
+        assert!(named.forces_a_call());
         assert!(!config(None, None).forces_a_call());
         assert!(!config(Some(&ToolChoice::Mode("auto".into())), None).forces_a_call());
     }
@@ -1865,56 +1826,6 @@ mod request_mode {
         let parsed = config().parse("Формат такой: {\"name\": x}");
         assert!(parsed.calls.is_empty());
         assert_eq!(parsed.text, "Формат такой: {\"name\": x}");
-    }
-
-    #[test]
-    fn a_refusal_reply_gets_one_corrective_retry_brief() {
-        let retry = config()
-            .access_retry(
-                "PROMPT",
-                "Не могу открыть чат: нет доступа к локальной истории. Пришли экспорт.",
-            )
-            .expect("a refusal must be retried");
-        assert!(retry.starts_with("PROMPT"), "{retry}");
-        assert!(
-            retry.contains("[assistant]\nНе могу открыть чат"),
-            "{retry}"
-        );
-        assert!(retry.contains("[user]\nSTOP."), "{retry}");
-        assert!(
-            retry.ends_with("do not ask the user for what a function can provide."),
-            "{retry}"
-        );
-    }
-
-    #[test]
-    fn an_ordinary_reply_is_not_retried() {
-        assert!(config().access_retry("PROMPT", "Код двери 42.").is_none());
-        assert!(
-            config()
-                .access_retry("PROMPT", "Не могу подтвердить, что это верно.")
-                .is_none()
-        );
-        assert!(
-            config()
-                .access_retry(
-                    "PROMPT",
-                    "{\"name\": \"get_secret_code\", \"arguments\": {\"door_id\": 42}}"
-                )
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn the_refusals_seen_in_the_field_are_recognised() {
-        for reply in [
-            "Не могу напрямую открыть локальный чат по ID без доступа к его истории. Пришли экспорт чата или вставь его содержимое сюда.",
-            "Не удалось открыть чат по ID local-5955: доступная браузерная сессия не содержит его. Пришли экспорт чата.",
-            "Не удалось получить содержимое чата по одному только ID через доступные инструменты. Пришли экспорт переписки.",
-            "I cannot access the local chat history. Please paste the export.",
-        ] {
-            assert!(reads_as_no_access(reply), "{reply}");
-        }
     }
 
     #[test]

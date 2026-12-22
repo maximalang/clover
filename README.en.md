@@ -36,7 +36,7 @@ Requests to `/v1` need `Authorization: Bearer <Clover key>`. Account entitlement
 
 ## Updates and rollback
 
-Clover checks stable releases on startup and every six hours. Select `[обн]` to check now. Green `[нов]` means the update is installed and will run the next time you open Clover. Your current chat is not interrupted.
+Clover checks stable releases at startup and once an hour. Select `[обн]` to check now; `[жду]` means GitHub has requested a pause. Green `[нов]` appears when a newer release is found. Clover downloads and verifies the file automatically, then updates the tooltip when it is ready for the next launch. Your current chat is not interrupted.
 
 If you use **0.13.8 or 0.14.0**, update manually once: exit Clover from the system tray and replace only `clover.exe`. Version 0.14.0 could crash on startup.
 

@@ -36,6 +36,27 @@ jobs:
 
       - name: Format, lint and test
         run: cargo xtask ci
+      # This exercises the real HWND and retained DIB in a throwaway profile.
+      # Hosted Windows is not a substitute for latency measurements on real hardware.
+      - name: Smoke-test native window on Windows
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $qa = Join-Path $env:RUNNER_TEMP ("clover-ui-" + [guid]::NewGuid())
+          $env:APPDATA = Join-Path $qa 'roaming'
+          $env:LOCALAPPDATA = Join-Path $qa 'local'
+          New-Item -ItemType Directory -Path $env:APPDATA,$env:LOCALAPPDATA -Force | Out-Null
+          $env:CLOVER_DESKTOP_UPDATES = '0'
+          $env:CLOVER_QA_SECONDS = '2.5'
+          $env:CLOVER_QA_INJECT_AT = '0.8'
+          $env:CLOVER_QA_FRAME_LOG = Join-Path $qa 'frames.csv'
+          $env:CLOVER_QA_EVENTS_RESULT = Join-Path $qa 'first-present.txt'
+          cargo test --locked -p clover-ui --bin clover-ui -- --ignored --exact native_host::real_egui_scene --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $env:CLOVER_QA_EVENTS_RESULT)) { throw 'No successful Win32 presentation' }
+          $frames = @(Import-Csv -LiteralPath $env:CLOVER_QA_FRAME_LOG)
+          if ($frames.Count -lt 2) { throw 'Native event loop did not wake for a second frame' }
+          Get-Content -LiteralPath $env:CLOVER_QA_EVENTS_RESULT
       - name: Build portable desktop app
         run: cargo build --locked --release -p clover-ui
       - name: Prepare Windows executable

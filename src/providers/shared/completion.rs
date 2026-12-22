@@ -22,14 +22,16 @@ pub(crate) enum Piece {
     Append(String),
     Snapshot(String),
     End,
+    Stopped(&'static str),
     Fault(&'static str),
 }
 
-const MAX_ANSWER: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ANSWER: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 struct Text {
     body: String,
     done: bool,
+    reason: Option<&'static str>,
 }
 impl Text {
     fn push(&mut self, part: Piece, visible: bool) -> Result<&str, &'static str> {
@@ -37,16 +39,25 @@ impl Text {
         match part {
             Piece::Fault(e) => return Err(e),
             Piece::End => self.done = true,
-            Piece::Append(s) => self.body.push_str(&s),
+            Piece::Stopped(reason) => {
+                self.reason = Some(reason);
+                self.done = true;
+            }
+            Piece::Append(s) => {
+                if s.len() > MAX_ANSWER.saturating_sub(before) {
+                    return Err("response exceeded the text limit");
+                }
+                self.body.push_str(&s);
+            }
             Piece::Snapshot(s) => {
+                if s.len() > MAX_ANSWER {
+                    return Err("response exceeded the text limit");
+                }
                 if visible && !s.starts_with(&self.body) {
                     return Err("upstream rewrote emitted text");
                 }
                 self.body = s;
             }
-        }
-        if self.body.len() > MAX_ANSWER {
-            return Err("response exceeded the text limit");
         }
         Ok(if visible { &self.body[before..] } else { "" })
     }
@@ -86,12 +97,24 @@ impl Turn {
         }
     }
     fn finish(&self, text: Text) -> Result<(Value, &'static str, Value), &'static str> {
-        if !text.done || text.body.trim().is_empty() {
+        if !text.done || (text.reason.is_none() && text.body.trim().is_empty()) {
             return Err("upstream stream ended without a complete answer");
         }
         let output = estimate(&text.body);
         let usage = json!({"prompt_tokens":self.prompt_tokens,"completion_tokens":output,"total_tokens":self.prompt_tokens.saturating_add(output)});
         let mut msg = json!({"role":"assistant"});
+        if let Some(reason) = text.reason {
+            // A cutoff is not a request to execute a tool, even if its partial
+            // output looks like one. Keep ordinary text/refusal text visible.
+            if !text.body.is_empty()
+                && (reason == "content_filter" || self.tools.disabled() || self.tools.is_empty())
+            {
+                msg["content"] = Value::String(text.body);
+            } else {
+                msg["content"] = Value::Null;
+            }
+            return Ok((msg, reason, usage));
+        }
         if self.tools.disabled() || self.tools.is_empty() {
             msg["content"] = Value::String(text.body);
             return Ok((msg, "stop", usage));
@@ -101,7 +124,17 @@ impl Turn {
             if self.tools.forces_a_call() {
                 return Err("required tool call missing");
             }
-            msg["content"] = Value::String(text.body);
+            // The parser already removed a complete invalid control block. Preserve
+            // surrounding prose, not protocol markup or an empty success.
+            let cleaned = if parsed.saw_syntax && parsed.text != text.body.trim() {
+                if parsed.text.trim().is_empty() {
+                    return Err("upstream returned no usable text or tool call");
+                }
+                parsed.text
+            } else {
+                text.body
+            };
+            msg["content"] = Value::String(cleaned);
             return Ok((msg, "stop", usage));
         }
         if !self.tools.parallel() && parsed.calls.len() > 1 {
@@ -158,7 +191,7 @@ impl Turn {
                             if let Some(obj)=msg.as_object_mut(){obj.remove("role");}
                             yield Ok(delta(msg,None));
                         }
-                        on_success(&self.id);
+                        if matches!(reason, "stop" | "tool_calls") { on_success(&self.id); }
                         yield Ok(delta(json!({}),Some(reason)));
                         if self.include_usage {yield Ok(chunk(json!([]),Some(usage)));}
                     }
@@ -188,7 +221,9 @@ impl Turn {
                     }
                 }
             }
-            on_success(&self.id);
+            if matches!(reason, "stop" | "tool_calls") {
+                on_success(&self.id);
+            }
             Json(json!({"id":self.id,"model":self.model,"created":created,"object":"chat.completion","usage":usage,"choices":[{"index":0,"message":message,"finish_reason":reason}]})).into_response()
         };
         if let Some(h) = header {
@@ -300,6 +335,63 @@ mod tests {
                 ["city"],
             "Kazan"
         );
+    }
+
+    fn with_optional_tools(streaming: bool) -> Turn {
+        let req: crate::types::openai::ChatCompletionRequest = serde_json::from_value(json!({
+            "model":"fixture","stream":streaming,"messages":[{"role":"user","content":"research"}],
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+        })).unwrap();
+        let tools =
+            ToolConfig::from_request(req.tools.as_ref(), req.tool_choice.as_ref(), None).unwrap();
+        Turn::new("fixture", tools, "research", &req)
+    }
+
+    #[tokio::test]
+    async fn optional_tool_sse_opens_while_report_is_pending() {
+        let (send, recv) = futures::channel::oneshot::channel::<String>();
+        let parts = futures::stream::once(async move { Piece::Append(recv.await.unwrap()) })
+            .chain(futures::stream::iter([Piece::End]));
+        let mut events = with_optional_tools(true)
+            .reply(parts, |_| {})
+            .await
+            .into_body()
+            .into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&first)
+                .unwrap()
+                .contains("\"role\":\"assistant\"")
+        );
+        let report = "The two sources agree; I cannot access the 2021 appendix.";
+        send.send(report.into()).unwrap();
+        let mut rest = Vec::new();
+        while let Some(frame) = events.next().await {
+            rest.extend_from_slice(&frame.unwrap());
+        }
+        let rest = String::from_utf8(rest).unwrap();
+        assert_eq!(rest.matches(report).count(), 1);
+        assert!(rest.contains("\"finish_reason\":\"stop\""));
+    }
+
+    #[test]
+    fn invalid_control_block_does_not_replace_prose_with_markup_or_empty_success() {
+        let turn = with_optional_tools(false);
+        let block = "<tool_calls><tool_call><tool_name>unknown</tool_name><parameters>{}</parameters></tool_call></tool_calls>";
+        let text = |s: String| Text {
+            body: s,
+            done: true,
+            reason: None,
+        };
+        let (msg, _, _) = turn
+            .finish(text(format!("Useful summary.\n{block}")))
+            .unwrap();
+        assert_eq!(msg["content"], "Useful summary.");
+        assert!(turn.finish(text(block.into())).is_err());
     }
 
     #[tokio::test]

@@ -592,7 +592,7 @@ fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
             match part {
                 Piece::Append(s) => answer.text.push_str(&s),
                 Piece::Snapshot(s) => answer.text = s,
-                Piece::End => {}
+                Piece::End | Piece::Stopped(_) => {}
                 Piece::Fault(e) => return Err(ChatgptError::Protocol { detail: e.into() }),
             }
         }

@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "clover"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "anthropic-wire",
  "arc-swap",
@@ -815,10 +815,11 @@ dependencies = [
 
 [[package]]
 name = "clover-ui"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "clover",
  "eframe",
+ "egui-winit",
  "embed-resource",
  "mimalloc",
  "raw-window-handle",

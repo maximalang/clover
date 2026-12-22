@@ -288,6 +288,23 @@ async fn run_once(
     Ok(Attempt::Complete { response, called })
 }
 
+/// A finished transport must not clear the breaker for an incomplete answer.
+fn record_complete(
+    text: &str,
+    called: bool,
+    required: bool,
+    record: impl FnOnce(),
+) -> Result<(), GrokError> {
+    if !called && (text.is_empty() || required) {
+        return Err(GrokError::Upstream {
+            code: None,
+            message: "incomplete response".into(),
+        });
+    }
+    record();
+    Ok(())
+}
+
 /// Runs the turn to completion and answers with one JSON body.
 async fn collect(
     model: &str,
@@ -333,18 +350,13 @@ async fn collect(
         charge_failure(lease.slot(), &error);
         return Err(name_account(error, lease.slot().label()));
     }
-    lease.slot().report_success();
-    persist_breakers();
-
     let text = assembler.text().to_string();
     let called = !calls.is_empty();
-    if !called && (text.is_empty() || tools.forces_a_call()) {
-        return Err(GrokError::Upstream {
-            code: None,
-            message: "incomplete response".into(),
-        });
-    }
-    availability::confirm(&lease.slot().identity(), model);
+    record_complete(&text, called, tools.forces_a_call(), || {
+        lease.slot().report_success();
+        persist_breakers();
+        availability::confirm(&lease.slot().identity(), model);
+    })?;
     let content = (!text.is_empty()).then_some(MessageContent::Text(text.clone()));
     let message = ChatMessage {
         role: "assistant".to_string(),
@@ -836,6 +848,23 @@ pub fn is_grok_body(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::providers::grok::models::{GrokModel, GrokTier};
+
+    #[test]
+    fn incomplete_collected_turn_does_not_record_success() {
+        for (text, called, required, ok) in [
+            ("", false, false, false),
+            ("no tool", false, true, false),
+            ("answer", false, false, true),
+            ("", true, true, true),
+        ] {
+            let mut records = 0;
+            assert_eq!(
+                record_complete(text, called, required, || records += 1).is_ok(),
+                ok
+            );
+            assert_eq!(records, i32::from(ok));
+        }
+    }
 
     fn user(text: &str) -> ChatMessage {
         ChatMessage::text("user", text)
