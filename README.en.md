@@ -55,4 +55,6 @@ Do not publish or send `clover.toml`: this file next to the executable contains 
 
 ---
 
-[Build for Windows](docs/build-windows.md) · [License: AGPL-3.0](LICENSE) · Based on [ClewdR](https://github.com/Xerxes-2/clewdr). Independent project; not an official client of the listed services.
+Clover is an independent Windows app, not an official client of the listed services.
+
+[Build for Windows](docs/build-windows.md) · [License: AGPL-3.0](LICENSE) · [Credits and origin of the local engine (ClewdR 0.13.8)](NOTICE)
