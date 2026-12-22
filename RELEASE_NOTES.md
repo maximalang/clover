@@ -1,3 +1,26 @@
+# Release Notes — v0.14.4
+
+## Features
+
+- Enrich `/v1/models` entries with additive pricing metadata (`pricing.tier` /
+  `pricing.label`) where Clover has a real account-tier signal. The API keeps
+  the standard OpenAI fields, exposes one curated free default per provider,
+  marks subscription-only models as paid, and leaves Claude unclassified.
+- Keep the regular model feed limited to enabled providers, eligible configured
+  accounts, account tier, and confirmed access; `?candidates=true` remains the
+  explicit bootstrap view.
+
+## 更新内容
+
+- `/v1/models` 为有真实账号档位信号的模型添加定价元数据
+  (`pricing.tier` / `pricing.label`)，保留 OpenAI 标准字段；每个可分类的
+  服务商只展示一个精选免费默认模型，付费档模型明确标记为 Paid；Claude
+  因没有套餐信号而不分类。
+- 普通模型列表仍只显示已启用服务商、已配置且符合账号档位的账号以及已
+  确认可用的模型；`?candidates=true` 保留为明确的首次探测候选列表。
+
+<!-- Previous release notes are retained below. -->
+
 # Release Notes — v0.14.3
 
 ## Features
