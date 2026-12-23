@@ -1,3 +1,19 @@
+# Clover v0.14.8 · Windows x64
+
+## Русский
+
+- Колесо мыши: масштаб меняется медленнее (шаг 3,5 % вместо 6,5 % за щелчок) и плавнее — переход длится 0,42 с.
+- Анимации контура снова идут непрерывно, пока выбран любой стиль кроме «нет», и плавнее — 30 кадров в секунду.
+- Центр: подложка стала круглой; надписи кнопки обновления — по-английски (upd, n/a, ok, new, wait).
+- Заливка лепестка точно соответствует выбранному контуру: символьные стили используют общую ленту глифов, «нить», «бисер» и «огранка» — точно до внутреннего края своей линии.
+
+## English
+
+- Mouse wheel: zoom changes slower (3.5% per detent instead of 6.5%) and smoother — the transition now spans 0.42 s.
+- Contour animations run continuously again while any style other than "none" is selected, and smoother — 30 frames per second.
+- Center: the backdrop is round; update button labels are English (upd, n/a, ok, new, wait).
+- The petal fill now matches the selected contour exactly: glyph styles use the shared glyph band, "thread", "beads" and "facets" stop at the inner edge of their own ink.
+
 # Clover v0.14.7 · Windows x64
 
 ## Русский

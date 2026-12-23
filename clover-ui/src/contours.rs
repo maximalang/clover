@@ -123,29 +123,27 @@ pub fn light(anim: u8, position: f32, y: f32, t: f64, leaf: usize, phase: Option
     }
 }
 
-/// Interior follows the selected ink: faceted joins, inset beading, or the
-/// actual legacy glyph path. Only rebuilt when the style changes.
+/// The backdrop is the interior the contour encloses: glyph styles keep the
+/// legacy glyph band (their ink is the same band, only the character changes),
+/// rim styles stop exactly at the inner edge of their own ink.
 pub fn backdrop(r: &Rim, original: &[[f32; 2]], style: u8) -> Vec<[f32; 2]> {
-    if style == 0 {
+    if style < THREAD {
         return original.to_vec();
     }
     let pts = match style {
         FACETS => &r.facets,
-        PEARLS | 1 | 3 | 4 | 5 => &r.beads,
+        PEARLS => &r.beads,
         _ => &r.fine,
     };
     let n = pts.len();
     let cx = pts.iter().map(|p| p[0]).sum::<f32>() / n as f32;
     let cy = pts.iter().map(|p| p[1]).sum::<f32>() / n as f32;
+    // Half the ink width: thread is a 2 px stroke, a bead is a 1.75 px circle,
+    // facet lines are 1.35 px wide.
     let inset = match style {
-        1 => 2.4,
-        2 => 0.9,
-        3 => 3.2,
-        4 => 1.5,
-        5 => 2.0,
-        PEARLS => 2.2,
-        FACETS => 0.15,
-        _ => 0.65,
+        PEARLS => 1.75,
+        FACETS => 0.68,
+        _ => 1.0,
     };
     pts.iter()
         .map(|p| {
@@ -208,7 +206,7 @@ impl ZoomTween {
         }
     }
     pub fn sample(&mut self, now: f64, _displayed: f32, target: f32) -> f32 {
-        const SECS: f32 = 0.24;
+        const SECS: f32 = 0.42;
         let u = ((now - self.at) as f32 / SECS).clamp(0., 1.);
         let delta = self.to - self.from;
         let value = if u >= 1. {
@@ -246,7 +244,7 @@ pub fn next_capacity(current: f32, target: f32, settled: bool, max: f32) -> f32 
 }
 /// Multiplicative zoom must be reversible: a positive and negative notch cancel.
 pub fn wheel_target(scale: f32, points: f32, min: f32, max: f32) -> f32 {
-    (scale * (points.clamp(-480., 480.) * (1.065_f32.ln() / 40.)).exp()).clamp(min, max)
+    (scale * (points.clamp(-480., 480.) * (1.035_f32.ln() / 40.)).exp()).clamp(min, max)
 }
 #[cfg(test)]
 mod tests {
@@ -255,12 +253,12 @@ mod tests {
     fn zoom_has_visible_intermediate_steps_reverses_without_jump_and_stops() {
         let mut z = ZoomTween::new(1.0);
         assert_eq!(z.sample(2., 1., 1.4), 1.);
-        let mid = z.sample(2.12, 1., 1.4);
+        let mid = z.sample(2.21, 1., 1.4);
         assert!((mid - 1.2).abs() < 0.001);
-        assert_eq!(z.sample(2.12, mid, 0.8), mid);
-        let back = z.sample(2.24, mid, 0.8);
+        assert_eq!(z.sample(2.21, mid, 0.8), mid);
+        let back = z.sample(2.42, mid, 0.8);
         assert!(back < mid && back > 0.8);
-        assert_eq!(z.sample(2.37, back, 0.8), 0.8);
+        assert_eq!(z.sample(2.63, back, 0.8), 0.8);
         assert_eq!(z.sample(9., 0.8, 0.8), 0.8);
     }
     #[test]
@@ -293,7 +291,7 @@ mod tests {
             assert!(n <= tgt);
             sc = n;
         }
-        assert!(count >= 13 && sc > 1.10, "{count} steps reaching {sc}");
+        assert!(count >= 13 && sc > 1.05, "{count} steps reaching {sc}");
     }
     #[test]
     fn style_masks_and_ink_are_distinct_but_do_not_pulse_at_rest() {
@@ -308,8 +306,11 @@ mod tests {
             [-5., 60.],
         ];
         let r = Rim::new(poly.clone());
-        for a in 0..9 {
-            for b in 0..a {
+        for a in 1..=5 {
+            assert_eq!(backdrop(&r, &poly, a), poly, "glyph styles share the band");
+        }
+        for a in 6..9 {
+            for b in (0..a).filter(|b| *b == 0 || *b >= 6) {
                 assert_ne!(backdrop(&r, &poly, a), backdrop(&r, &poly, b));
             }
         }

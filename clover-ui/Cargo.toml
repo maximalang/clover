@@ -1,6 +1,6 @@
 [package]
 name = "clover-ui"
-version = "0.14.7"
+version = "0.14.8"
 publish = false
 license = "AGPL-3.0"
 edition = "2024"

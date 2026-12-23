@@ -805,7 +805,6 @@ struct Clover {
     sys_vpn: Option<String>,
     sys_t: f64,
     last_net_probe: Option<f64>,
-    motion_start: Option<f64>,
     servers: Vec<String>,
     edit: Option<Edit>,
     del_confirm: Option<(usize, usize)>,
@@ -1081,29 +1080,11 @@ fn dismiss_on_release(
     clicked && !slider_used && panel.zip(point).is_some_and(|(r, p)| !r.contains(p))
 }
 
-// Each transparent surface present can wake the desktop compositor. Keep the
-// chosen visual effect, but give decoration a finite attack and release.
-fn motion_gain(t: f64, start: Option<f64>) -> f32 {
-    let Some(start) = start else { return 0. };
-    let d = t - start;
-    if !(0.0..1.45).contains(&d) {
-        return 0.;
-    }
-    let smooth = |x: f64| {
-        let v = x.clamp(0., 1.);
-        v * v * (3. - 2. * v)
-    };
-    (smooth(d / 0.11) * smooth((1.45 - d) / 0.28)) as f32
-}
-fn recent_motion(t: f64, start: Option<f64>) -> bool {
-    start.is_some_and(|s| (0.0..1.45).contains(&(t - s)))
-}
-
 fn repaint_delay(interpolating: bool, animating: bool, waiting: bool) -> std::time::Duration {
     std::time::Duration::from_millis(if interpolating {
         16
     } else if animating {
-        50
+        33
     } else if waiting {
         100
     } else {
@@ -1328,7 +1309,6 @@ impl Clover {
             sys_vpn: None,
             sys_t: -10.0,
             last_net_probe: None,
-            motion_start: None,
             servers: Vec::new(),
             edit: None,
             del_confirm: None,
@@ -2324,15 +2304,6 @@ impl Clover {
             self.warm = 2;
             // Showing a HUD is not activity: present its complete, selected
             // contour immediately. Actual gestures and new replies still animate.
-            self.motion_start = None;
-        }
-        if ctx.input(|i| {
-            i.pointer.any_pressed()
-                || i.events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
-        }) {
-            self.motion_start = Some(t);
         }
         if self.warm > 0 {
             self.warm -= 1;
@@ -2358,12 +2329,8 @@ impl Clover {
         let zooming = self.scale_target != self.scale;
         let natively_moving = MOVING.with(|v| v.get());
         let busy_any = !natively_moving && self.sites.iter().any(|s| s.busy_until.is_some());
-        let animating = !natively_moving
-            && self.anim != ANIM_NONE
-            && self.sites.iter().any(|s| {
-                s.on && (s.activity.phase(t).is_some()
-                    || (self.anim != contours::RESPONSE && recent_motion(t, self.motion_start)))
-            });
+        let animating =
+            !natively_moving && self.anim != ANIM_NONE && self.sites.iter().any(|s| s.on);
         // Typing and pointer movement already wake egui. An open editor or
         // motionless pressed button must not create a permanent 60-fps loop.
         ctx.request_repaint_after(repaint_delay(
@@ -2565,14 +2532,7 @@ impl Clover {
             let gain = if self.anim == contours::RESPONSE {
                 if phase.is_some() { 1. } else { 0. }
             } else {
-                let request_gain = phase
-                    .map(|p| {
-                        let rise = (p / 0.10).clamp(0., 1.);
-                        let tail = ((1. - p) / 0.20).clamp(0., 1.);
-                        rise * tail
-                    })
-                    .unwrap_or(0.);
-                motion_gain(t, self.motion_start).max(request_gain)
+                1.0
             };
             let fill_rect = Rect::from_min_max(xf.p(i, f.x0, f.y0), xf.p(i, f.x1, f.y1));
             p.image(f.tex.id(), fill_rect, uv, bg(0.80));
@@ -2748,27 +2708,27 @@ impl Clover {
         };
         let (ref_txt, tip) = match status {
             UpdateStatus::Idle => (
-                "[обн]",
+                "[upd]",
                 concat!(
                     "Clover ",
                     env!("CARGO_PKG_VERSION"),
                     " · Проверить обновления"
                 ),
             ),
-            UpdateStatus::Unavailable => ("[н/д]", "Обновление недоступно в этом режиме запуска"),
+            UpdateStatus::Unavailable => ("[n/a]", "Обновление недоступно в этом режиме запуска"),
             UpdateStatus::Checking => ("[···]", "Проверяем, есть ли новая версия"),
-            UpdateStatus::Current => ("[ок]", "Установлена актуальная версия"),
-            UpdateStatus::Available => ("[нов]", "Доступно обновление. Скачиваем и проверяем файл"),
+            UpdateStatus::Current => ("[ok]", "Установлена актуальная версия"),
+            UpdateStatus::Available => ("[new]", "Доступно обновление. Скачиваем и проверяем файл"),
             UpdateStatus::Installed => (
-                "[нов]",
+                "[new]",
                 "Обновление готово. Новая версия запустится при следующем открытии Clover",
             ),
             UpdateStatus::RateLimited => (
-                "[жду]",
+                "[wait]",
                 "Сервер обновлений попросил подождать. Повтор станет доступен после паузы",
             ),
             UpdateStatus::Failed => (
-                "[обн]",
+                "[upd]",
                 "Не удалось обновить Clover. Нажмите, чтобы повторить",
             ),
         };
@@ -2776,7 +2736,12 @@ impl Clover {
         let wr = tw(&p, ref_txt, &fs11);
         let colw = ws.max(wr);
         let back = Rect::from_center_size(cc, Vec2::new(colw + cw12 * 2.0, row_h * 2.4));
-        p.rect_filled(back, xf.s(5.0), bg(0.86));
+        let radius = back.width().max(back.height()) * 0.5;
+        p.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::filled(
+            cc,
+            Vec2::splat(radius),
+            bg(0.86),
+        )));
         let p1 = Pos2::new(cc.x - ws / 2.0, cc.y - row_h * 1.0);
         let p2 = Pos2::new(cc.x - wr / 2.0, cc.y + row_h * 0.12);
         p.text(p1, Align2::LEFT_TOP, set_txt, fs11.clone(), DIM2);
@@ -3981,20 +3946,13 @@ password = "nested-fixture"
     }
     #[test]
     fn decoration_settles_without_starving_input_or_polling() {
-        assert_eq!(motion_gain(8., None), 0.);
-        assert_eq!(motion_gain(8., Some(8.)), 0.);
-        assert!(recent_motion(8., Some(8.)));
-        assert!(motion_gain(8.08, Some(8.)) < motion_gain(8.3, Some(8.)));
-        assert!(motion_gain(9.4, Some(8.)) < 0.2);
-        assert!(!recent_motion(10., Some(8.)));
-        assert_eq!(motion_gain(10., Some(8.)), 0.);
-        assert!(motion_gain(10.3, Some(10.)) > 0.9);
+        assert_eq!(repaint_delay(false, true, false).as_millis(), 33);
     }
     #[test]
     fn repaint_budget_prefers_real_work_not_open_editors() {
         assert_eq!(repaint_delay(false, false, false).as_millis(), 2050);
         assert_eq!(repaint_delay(false, false, true).as_millis(), 100);
-        assert_eq!(repaint_delay(false, true, true).as_millis(), 50);
+        assert_eq!(repaint_delay(false, true, true).as_millis(), 33);
         assert_eq!(repaint_delay(true, true, true).as_millis(), 16);
     }
 
