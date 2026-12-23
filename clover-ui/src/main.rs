@@ -13,6 +13,7 @@ mod renderer;
     allow(dead_code)
 )]
 mod update_control;
+mod zoom_grip;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
@@ -22,8 +23,8 @@ use update_control::UpdateStatus;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, GetWindowRgn, OffsetRgn, RGN_OR,
-        SetWindowRgn, WINDING,
+        ClientToScreen, CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, GetWindowRgn,
+        OffsetRgn, RGN_OR, SetWindowRgn, WINDING,
     },
     UI::WindowsAndMessaging::{
         GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
@@ -816,6 +817,7 @@ struct Clover {
     api: String,
     api_key: String,
     slider_drag: Option<u8>,
+    zoom_grip: Option<zoom_grip::ZoomGrip>,
     slider_used: bool,
     pending_until: f64,
     slider_rects: Vec<(Rect, u8)>,
@@ -824,11 +826,27 @@ struct Clover {
     limits: Vec<Vec<[f32; 2]>>,
     heat: Vec<f32>,
     copied: Option<(u8, f64)>,
-    filled_region: Option<(u32, bool, u32, u32, u32, u32)>,
+    filled_region: Option<RegionKey>,
     fitted: bool,
     /// сколько кадров подряд дорисовать после старта/показа (гасит белый первый кадр)
     warm: u8,
     was_visible: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RegionKey {
+    width2: u32,
+    gap: u32,
+    pad2: [u32; 2],
+    ppp: u32,
+    panel: Option<[i32; 4]>,
+}
+
+fn client_origin(hwnd: HWND) -> Option<Pos2> {
+    let mut origin = POINT::default();
+    unsafe { ClientToScreen(hwnd, &mut origin) }
+        .as_bool()
+        .then(|| Pos2::new(origin.x as f32, origin.y as f32))
 }
 
 fn tw(p: &egui::Painter, text: &str, font: &FontId) -> f32 {
@@ -1322,6 +1340,7 @@ impl Clover {
             api,
             api_key,
             slider_drag: None,
+            zoom_grip: None,
             slider_used: false,
             pending_until: 0.,
             slider_rects: Vec::new(),
@@ -2280,6 +2299,25 @@ impl Clover {
         // после старта и после показа из трея рисуем несколько кадров подряд:
         // первый кадр после показа окно может отдать белым, пока не придёт раскраска
         let t = ctx.input(|i| i.time);
+        let ppp = ctx.pixels_per_point();
+        if !self.cfg_open {
+            self.zoom_grip = None;
+        }
+        // Input belongs to the client origin at delivery, before this frame's centered SetWindowPos.
+        // Never reinterpret a cached client position as a fresh mouse move on a paint-only frame.
+        let pointer_px = if self.cfg_open {
+            ctx.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerMoved(p) | egui::Event::PointerButton { pos: p, .. } => {
+                        Some(*p)
+                    }
+                    _ => None,
+                })
+            })
+            .and_then(|p| client_origin(hwnd).map(|origin| origin + p.to_vec2() * ppp))
+        } else {
+            None
+        };
         let reopened = SHOW_PING.swap(false, Ordering::Relaxed);
         if !self.was_visible || reopened {
             self.was_visible = true;
@@ -2396,7 +2434,10 @@ impl Clover {
             self.scale == self.scale_target,
             SCALE_MAX,
         );
-        if capacity != self.canvas_scale {
+        // An anchored popover still needs its original surface during a shrinking gesture.
+        if capacity != self.canvas_scale
+            && (capacity > self.canvas_scale || self.zoom_grip.is_none())
+        {
             self.resize_canvas(&ctx, capacity);
         }
         let zooming = self.scale != self.scale_target;
@@ -2756,7 +2797,55 @@ impl Clover {
         let mut solid = vec![back];
         self.slider_rects.clear();
         let mut settings_panel = None;
+        let display_origin = if self.zoom_grip.is_some() || (self.cfg_open && pointer_px.is_some())
+        {
+            client_origin(hwnd)
+        } else {
+            None
+        };
+        let natural_pose = display_origin.map(|origin| {
+            let center = origin + screen_xf.center().to_vec2() * ppp;
+            zoom_grip::Pose {
+                center_px: [center.x, center.y],
+                unit_px: visible * ppp,
+            }
+        });
+        // Keep only the settings on a separate vector layer while the size slider is held.
+        // The four petals still animate/resize live; never stretch a captured window image.
+        let pinned = self.zoom_grip.zip(natural_pose).and_then(|(g, natural)| {
+            let pose = g.pose(t, natural)?;
+            let origin = display_origin?;
+            let center = (Pos2::new(pose.center_px[0], pose.center_px[1]) - origin) / ppp;
+            let ratio = pose.unit_px / g.start.unit_px;
+            Some((
+                g.start.unit_px / ppp,
+                egui::emath::TSTransform::new(center - cc.to_vec2() * ratio, ratio),
+                pose,
+            ))
+        });
+        if self.zoom_grip.is_some() && pinned.is_none() {
+            self.zoom_grip = None;
+            ctx.request_repaint(); // allow the canvas to contract after the popover has returned
+        } else if self.zoom_grip.is_some_and(|g| g.settling()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         if self.cfg_open {
+            let p = if let Some((_, map, _)) = pinned {
+                let mut overlay = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    ui.scope_id().with("zoom-grip"),
+                ));
+                overlay.set_clip_rect(map.inverse() * ui.clip_rect());
+                overlay
+            } else {
+                p.clone()
+            };
+            let xf = Xf {
+                k: pinned.map_or(xf.k, |a| a.0),
+                ..xf
+            };
+            let cw12 = xf.s(cw);
+            let row_h = xf.s(CARD_LH);
             let pw = cw12 * 34.0;
             let rh = row_h * 0.95;
             let ph = rh * 12.2;
@@ -2933,6 +3022,9 @@ impl Clover {
             );
             phits.push((cr, Act::Cfg));
             hits = phits; // Settings owns input; underlying buttons never receive its click.
+            if let Some((_, map, _)) = pinned {
+                ctx.transform_layer_shapes_after_rounding(p.layer_id(), map);
+            }
         }
 
         // рабочая зона окна — только залитые лепестки и кнопки, остальное пропускает клики
@@ -2941,19 +3033,22 @@ impl Clover {
         // Input and the OS hit mask use that same final geometry.
         if zooming {
             ctx.transform_layer_shapes_after_rounding(p.layer_id(), scene_to_screen);
-            for (r, _) in &mut hits {
-                *r = scene_to_screen * *r;
-            }
-            for (r, _) in &mut self.slider_rects {
-                *r = scene_to_screen * *r;
-            }
-            for r in &mut solid {
-                *r = scene_to_screen * *r;
-            }
-            settings_panel = settings_panel.map(|r| scene_to_screen * r);
+            solid[0] = scene_to_screen * solid[0]; // central backplate, not the popover
             ctx.request_repaint(); // follow native vsync for this transition only
         }
-        let ppp = ctx.pixels_per_point();
+        if pinned.is_some() || zooming {
+            let control_map = pinned.map_or(scene_to_screen, |a| a.1);
+            for (r, _) in &mut hits {
+                *r = control_map * *r;
+            }
+            for (r, _) in &mut self.slider_rects {
+                *r = control_map * *r;
+            }
+            for r in &mut solid[1..] {
+                *r = control_map * *r;
+            }
+            settings_panel = settings_panel.map(|r| control_map * r);
+        }
         let physical = [
             (canvas.x * ppp).round() as i32,
             (canvas.y * ppp).round() as i32,
@@ -2966,14 +3061,23 @@ impl Clover {
         }) {
             self.canvas_ack = None;
         }
-        let rkey = (
-            (visible * base.x * ppp * 2.).round() as u32,
-            self.cfg_open,
-            self.gap.to_bits(),
-            (pad.x * ppp * 2.).round() as u32,
-            (pad.y * ppp * 2.).round() as u32,
-            ctx.pixels_per_point().to_bits(),
-        );
+        let rkey = RegionKey {
+            width2: (visible * base.x * ppp * 2.).round() as u32,
+            gap: self.gap.to_bits(),
+            pad2: [
+                (pad.x * ppp * 2.).round() as u32,
+                (pad.y * ppp * 2.).round() as u32,
+            ],
+            ppp: ppp.to_bits(),
+            panel: settings_panel.map(|r| {
+                [
+                    (r.left() * ppp).floor() as i32,
+                    (r.top() * ppp).floor() as i32,
+                    (r.right() * ppp).ceil() as i32,
+                    (r.bottom() * ppp).ceil() as i32,
+                ]
+            }),
+        };
         if self.canvas_ack.is_none() && self.filled_region != Some(rkey) {
             self.filled_region = Some(rkey);
             self.apply_region(&ctx, &screen_xf, &solid, !zooming);
@@ -3000,6 +3104,19 @@ impl Clover {
         {
             self.slider_drag = Some(kind);
             self.slider_used = false;
+            if kind == 0
+                && let (Some(pose), Some(origin), Some((r, _))) = (
+                    pinned.map(|a| a.2).or(natural_pose),
+                    display_origin,
+                    self.slider_rects.iter().find(|(_, k)| *k == 0),
+                )
+            {
+                self.zoom_grip = Some(zoom_grip::ZoomGrip::new(
+                    pose,
+                    origin.x + r.left() * ppp,
+                    r.width() * ppp,
+                ));
+            }
         }
         let dragged = ctx.input(|i| {
             i.pointer
@@ -3007,7 +3124,10 @@ impl Clover {
                 .zip(i.pointer.interact_pos())
                 .is_some_and(|(a, b)| a.distance(b) >= 3.)
         });
-        if down
+        let size_release = self.slider_used
+            && self.slider_drag == Some(0)
+            && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        if (down || size_release)
             && (self.slider_used || dragged)
             && let Some(kind) = self.slider_drag
         {
@@ -3020,7 +3140,27 @@ impl Clover {
                 let t01 = ((pos.x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0);
                 self.slider_used = true;
                 match kind {
-                    0 => self.aim_zoom(&ctx, t, SCALE_MIN + t01 * (SCALE_MAX - SCALE_MIN)),
+                    0 => {
+                        let fraction = match self.zoom_grip {
+                            Some(grip) => pointer_px.map(|p| grip.fraction(p.x)),
+                            // Unusual OS coordinate lookup failure: retain the ordinary client ruler
+                            // for a genuine event rather than disabling the user's slider.
+                            None => ctx
+                                .input(|i| {
+                                    i.events.iter().any(|e| {
+                                        matches!(
+                                            e,
+                                            egui::Event::PointerMoved(_)
+                                                | egui::Event::PointerButton { .. }
+                                        )
+                                    })
+                                })
+                                .then_some(t01),
+                        };
+                        if let Some(value) = fraction {
+                            self.aim_zoom(&ctx, t, SCALE_MIN + value * (SCALE_MAX - SCALE_MIN));
+                        }
+                    }
                     1 => self.alpha = ALPHA_MIN + t01 * (ALPHA_MAX - ALPHA_MIN),
                     _ => {
                         let g = GAP_MIN + t01 * (GAP_MAX - GAP_MIN);
@@ -3307,6 +3447,16 @@ impl Clover {
             }
         }
         if !down {
+            if self.slider_drag == Some(0) {
+                if self.slider_used {
+                    if let Some(g) = self.zoom_grip.as_mut() {
+                        g.release(t);
+                    }
+                } else {
+                    self.zoom_grip = None;
+                } // a click still steps; it never becomes a drag
+                ctx.request_repaint();
+            }
             self.slider_drag = None;
             self.slider_used = false;
         }
