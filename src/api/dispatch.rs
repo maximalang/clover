@@ -188,9 +188,15 @@ pub async fn api_oai_chat(
 /// then answers exactly as it always did, which is what a malformed request
 /// deserves.
 fn claimed_leaf(bytes: &[u8]) -> Option<&'static str> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let model = value.get("model")?.as_str()?;
-    leaf_for(model).map(|leaf| leaf.name)
+    // Routing only looks at the top-level model. Skip the transcript, tool
+    // schemas and attachments here; the selected leaf parses them once.
+    #[derive(serde::Deserialize)]
+    struct ModelHint<'a> {
+        #[serde(borrow)]
+        model: std::borrow::Cow<'a, str>,
+    }
+    let hint = serde_json::from_slice::<ModelHint<'_>>(bytes).ok()?;
+    leaf_for(&hint.model).map(|leaf| leaf.name)
 }
 
 /// OpenAI-shaped `400` for a body this gateway cannot accept.
@@ -261,17 +267,41 @@ fn prepare_claude(bytes: &[u8]) -> Result<Option<(Vec<u8>, Turn)>, String> {
     )))
 }
 
+fn claude_end(reason: &serde_json::Value) -> Piece {
+    match crate::middleware::claude::oai_stop_reason(reason) {
+        r @ ("length" | "content_filter") => Piece::Stopped(r),
+        _ => Piece::End,
+    }
+}
+
 async fn finish_claude_turn(turn: Turn, response: Response) -> Response {
     if !response.status().is_success() {
         return response;
     }
     if !turn.streaming {
+        let invalid = || {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse::new(
+                    "upstream_error",
+                    Some("incomplete_response"),
+                    "Invalid or incomplete upstream response",
+                )),
+            )
+                .into_response()
+        };
         let Ok(raw) = to_bytes(response.into_body(), MAX_BODY).await else {
-            return StatusCode::BAD_GATEWAY.into_response();
+            return invalid();
         };
         let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-            return StatusCode::BAD_GATEWAY.into_response();
+            return invalid();
         };
+        if !msg["stop_reason"].is_string()
+            || msg["type"] == "error"
+            || msg.get("error").is_some_and(|e| !e.is_null())
+        {
+            return invalid();
+        }
         let text = msg["content"]
             .as_array()
             .into_iter()
@@ -280,19 +310,25 @@ async fn finish_claude_turn(turn: Turn, response: Response) -> Response {
             .collect::<String>();
         return turn
             .reply(
-                futures::stream::iter([Piece::Append(text), Piece::End]),
+                futures::stream::iter([Piece::Append(text), claude_end(&msg["stop_reason"])]),
                 |_| {},
             )
             .await;
     }
     let parts = async_stream::stream! {
         let mut source=Box::pin(response.into_body().into_data_stream().eventsource());
+        let mut reason=serde_json::Value::Null;
         while let Some(item)=source.next().await {
             let Ok(event)=item else {yield Piece::Fault("interrupted Claude stream");break;};
             let Ok(frame)=serde_json::from_str::<serde_json::Value>(&event.data)else{yield Piece::Fault("invalid Claude stream");break;};
             if frame["type"]=="error" || frame.get("error").is_some_and(|e|!e.is_null()){yield Piece::Fault("Claude stream error");break;}
-            if let Some(text)=frame["completion"].as_str().or_else(||frame.pointer("/delta/text").and_then(serde_json::Value::as_str)){yield Piece::Append(text.to_owned());}
-            if frame["type"]=="message_stop"||frame["stop_reason"].is_string(){yield Piece::End;break;}
+            if frame["type"]=="content_block_start" && frame["content_block"]["type"]=="text" {
+                if let Some(text)=frame["content_block"]["text"].as_str(){yield Piece::Append(text.to_owned());}
+            } else if let Some(text)=frame["completion"].as_str().or_else(||frame.pointer("/delta/text").and_then(serde_json::Value::as_str)){yield Piece::Append(text.to_owned());}
+            if let Some(stop)=frame.pointer("/delta/stop_reason").filter(|s|s.is_string()){
+                reason=stop.clone();
+            }
+            if frame["type"]=="message_stop"||frame["stop_reason"].is_string(){yield claude_end(if frame["stop_reason"].is_string(){&frame["stop_reason"]}else{&reason});break;}
         }
     };
     turn.reply(parts, |_| {}).await
@@ -317,6 +353,149 @@ fn claude_meta(bytes: &[u8]) -> Result<StreamMeta, Box<Response>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn bridged_http_errors_are_not_reclassified_or_replayed() {
+        for code in [401, 403, 429, 504] {
+            let req: ChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({"model":"fixture","messages":[]}))
+                    .unwrap();
+            let turn = Turn::new(
+                "fixture",
+                ToolConfig::from_request(None, None, None).unwrap(),
+                "",
+                &req,
+            );
+            let mut r = Response::builder().status(code);
+            if code == 429 {
+                r = r.header("retry-after", "73");
+            }
+            let res = finish_claude_turn(turn, r.body(Body::from("fixture")).unwrap()).await;
+            assert_eq!(res.status().as_u16(), code);
+            if code == 429 {
+                assert_eq!(res.headers()["retry-after"], "73");
+            }
+            assert_eq!(
+                to_bytes(res.into_body(), 1024).await.unwrap().as_ref(),
+                b"fixture"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bridged_nonstream_never_invents_a_stop_or_a_call() {
+        let plain = serde_json::json!({"model":"fixture","messages":[]});
+        for (msg, expected) in [
+            (
+                r#"{"type":"error","error":{"type":"test"},"content":[{"type":"text","text":"old"}]}"#,
+                None,
+            ),
+            (r#"{"content":[{"text":"partial"}]}"#, None),
+            ("bad JSON", None),
+            (
+                r#"{"stop_reason":"max_tokens","content":[{"text":"partial"}]}"#,
+                Some("length"),
+            ),
+            (
+                r#"{"stop_reason":"refusal","content":[]}"#,
+                Some("content_filter"),
+            ),
+        ] {
+            let req: ChatCompletionRequest = serde_json::from_value(plain.clone()).unwrap();
+            let turn = Turn::new(
+                "fixture",
+                ToolConfig::from_request(None, None, None).unwrap(),
+                "",
+                &req,
+            );
+            let res = finish_claude_turn(turn, Response::new(Body::from(msg))).await;
+            assert_eq!(
+                res.status(),
+                if expected.is_some() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_GATEWAY
+                }
+            );
+            let out: serde_json::Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 16384).await.unwrap()).unwrap();
+            if let Some(reason) = expected {
+                assert_eq!(out["choices"][0]["finish_reason"], reason);
+                assert!(out["choices"][0]["message"].get("tool_calls").is_none());
+            } else {
+                assert_eq!(out["error"]["code"], "incomplete_response");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bridged_sse_keeps_initial_text_and_waits_for_terminal_frame() {
+        let req: ChatCompletionRequest = serde_json::from_value(
+            serde_json::json!({"model":"fixture","stream":true,"messages":[]}),
+        )
+        .unwrap();
+        let data = concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"first\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"last\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n"
+        );
+        for (suffix, terminal) in [
+            ("data: {\"type\":\"message_stop\"}\n\n", true),
+            ("", false),
+            ("data: garbage\n\n", false),
+        ] {
+            let turn = Turn::new(
+                "fixture",
+                ToolConfig::from_request(None, None, None).unwrap(),
+                "",
+                &req,
+            );
+            let res =
+                finish_claude_turn(turn, Response::new(Body::from(format!("{data}{suffix}"))))
+                    .await;
+            let bytes = to_bytes(res.into_body(), 16384).await.unwrap();
+            let frames: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+                .collect();
+            let text: String = frames
+                .iter()
+                .filter_map(|f| f.pointer("/choices/0/delta/content")?.as_str())
+                .collect();
+            assert_eq!(text, "firstlast");
+            assert_eq!(
+                frames
+                    .iter()
+                    .any(|f| f["choices"][0]["finish_reason"] == "length"),
+                terminal
+            );
+            assert_eq!(frames.iter().any(|f| f.get("error").is_some()), !terminal);
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| f["choices"][0]["finish_reason"] == "stop")
+            );
+        }
+    }
+
+    #[test]
+    fn routing_reads_only_the_top_level_model_in_either_field_order() {
+        for raw in [
+            r#"{"model":"grok-chat-fast","messages":[{"model":"not-the-route"}]}"#,
+            r#"{"messages":[{"model":"not-the-route"}],"model":"grok-chat-fast"}"#,
+            r#"{"model":"grok\u002dchat-fast","messages":[]}"#,
+        ] {
+            assert_eq!(claimed_leaf(raw.as_bytes()), Some("grok"));
+        }
+        for raw in [
+            r#"{"messages":[{"model":"grok-chat-fast"}]}"#,
+            r#"{"model":42}"#,
+            r#"{"model":"grok-chat-fast","messages":[}"#,
+            r#"{"model":"grok-chat-fast"} trailing"#,
+        ] {
+            assert_eq!(claimed_leaf(raw.as_bytes()), None);
+        }
+    }
     #[test]
     fn agent_request_keeps_tools_and_history() {
         let body = serde_json::json!({"model":"fixture","stream":true,"stream_options":{"include_usage":true},

@@ -517,6 +517,20 @@ impl ClewdrConfig {
         config
     }
 
+    /// Read the desktop file-write policy without initializing the engine or scheduling a save.
+    /// A secondary window may share the port with an engine in another process.
+    #[cfg(all(windows, feature = "portable", target_arch = "x86_64"))]
+    pub(crate) fn desktop_no_fs() -> bool {
+        let Ok(text) = std::fs::read_to_string(CONFIG_PATH.as_path()) else {
+            return true;
+        };
+        super::loader::desktop_no_fs(
+            &text,
+            std::env::var_os("CLEWDR_NO_FS").as_deref(),
+            std::env::var_os("CLOVER_NO_FS").as_deref(),
+        )
+    }
+
     /// Loads configuration from the config file and the environment.
     ///
     /// Also loads cookies from a file if one was named on the command line.

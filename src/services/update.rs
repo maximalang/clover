@@ -2,7 +2,7 @@
 //! Git checkout, shell, browser or access token is required.
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read as _, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -19,6 +19,61 @@ const LATEST: &str = "https://api.github.com/repos/maximalang/clover/releases/la
 const DOWNLOAD: &str = "https://github.com/maximalang/clover/releases/download";
 const MAX_SIZE: u64 = 128 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Minimum wait advertised by the release endpoint. The desktop scheduler
+/// observes this for automatic checks and manual clicks alike.
+#[derive(Debug)]
+pub struct RetryUpdateAfter(pub Duration);
+
+impl std::fmt::Display for RetryUpdateAfter {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "release endpoint requested a wait of {}s",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RetryUpdateAfter {}
+
+fn release_wait(code: u16, headers: &http::HeaderMap) -> Option<Duration> {
+    if !matches!(code, 403 | 429 | 503) {
+        return None;
+    }
+    let retry = crate::providers::shared::availability::retry_after(headers);
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v == "0");
+    let reset = remaining
+        .then(|| {
+            headers
+                .get("x-ratelimit-reset")?
+                .to_str()
+                .ok()?
+                .parse::<u64>()
+                .ok()
+        })
+        .flatten()
+        .map(|reset| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            Duration::from_secs(reset.saturating_sub(now).max(1))
+        });
+    // GitHub secondary limits may have no Retry-After header.
+    retry
+        .max(reset)
+        .or_else(|| matches!(code, 403 | 429).then_some(Duration::from_secs(3600)))
+}
+
+fn require_success(response: wreq::Response) -> Result<wreq::Response> {
+    if let Some(wait) = release_wait(response.status().as_u16(), response.headers()) {
+        return Err(Box::new(RetryUpdateAfter(wait)));
+    }
+    Ok(response.error_for_status()?)
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -93,7 +148,11 @@ async fn stream_checked(
     Ok(())
 }
 
-async fn fetch(current: &Version, dir: &Path) -> Result<Option<NamedTempFile>> {
+async fn fetch(
+    current: &Version,
+    dir: &Path,
+    available: impl FnOnce(),
+) -> Result<Option<NamedTempFile>> {
     // Never redirect the trusted metadata request. Only the asset can move to GitHub's CDN.
     let client = Client::builder()
         .https_only(true)
@@ -112,12 +171,7 @@ async fn fetch(current: &Version, dir: &Path) -> Result<Option<NamedTempFile>> {
             }
         }))
         .build()?;
-    let mut stream = client
-        .get(LATEST)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes_stream();
+    let mut stream = require_success(client.get(LATEST).send().await?)?.bytes_stream();
     let mut metadata = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
@@ -130,11 +184,9 @@ async fn fetch(current: &Version, dir: &Path) -> Result<Option<NamedTempFile>> {
     let Some(asset) = release.select(current)? else {
         return Ok(None);
     };
-    let response = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await?
-        .error_for_status()?;
+    // Announce a real update before downloading it; installation still requires an intact file.
+    available();
+    let response = require_success(client.get(&asset.browser_download_url).send().await?)?;
     let mut staged = NamedTempFile::new_in(dir)?;
     stream_checked(response, &mut staged, asset).await?;
     staged.as_file().sync_all()?;
@@ -180,12 +232,35 @@ pub fn shutdown() {
 /// Returns a failure on network, metadata, integrity or filesystem errors.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub async fn update_desktop() -> Result<bool> {
-    if crate::config::CLEWDR_CONFIG.load().no_fs {
-        return Ok(false);
+    update_desktop_with_progress(|| {}).await
+}
+
+/// As `update_desktop`, but notify the window once a newer trusted asset is available.
+/// # Errors
+/// Returns the same network, integrity and filesystem errors as `update_desktop`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub async fn update_desktop_with_progress(available: impl FnOnce()) -> Result<bool> {
+    if crate::config::ClewdrConfig::desktop_no_fs() {
+        return Err("desktop file writes disabled".into());
     }
     let exe = std::env::current_exe()?.canonicalize()?;
+    let lock_path = exe.with_extension("update.lock");
+    let update_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    update_lock
+        .try_lock()
+        .map_err(|_| io::Error::other("another update is active"))?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let Some(staged) = fetch(&current, exe.parent().ok_or("no application directory")?).await?
+    let Some(staged) = fetch(
+        &current,
+        exe.parent().ok_or("no application directory")?,
+        available,
+    )
+    .await?
     else {
         return Ok(false);
     };
@@ -195,6 +270,25 @@ pub async fn update_desktop() -> Result<bool> {
     if *stopping {
         return Ok(false);
     }
+    // Another running window may have already installed this exact release.
+    if fs::metadata(&exe)?.len() == staged.as_file().metadata()?.len() {
+        let hash = |path: &Path| -> io::Result<_> {
+            let mut sha = Sha256::new();
+            let mut input = fs::File::open(path)?;
+            let mut buf = [0; 8192];
+            loop {
+                let read = input.read(&mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                sha.update(&buf[..read]);
+            }
+            Ok(sha.finalize())
+        };
+        if hash(&exe)? == hash(staged.path())? {
+            return Ok(true);
+        }
+    }
     install(staged.path())?;
     Ok(true)
 }
@@ -202,6 +296,35 @@ pub async fn update_desktop() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_observes_github_wait_headers_without_retrying() {
+        let limit = |status, retry: Option<&str>, reset: Option<u64>| {
+            let mut r = http::Response::builder().status(status);
+            if let Some(value) = retry {
+                r = r.header("retry-after", value);
+            }
+            if let Some(value) = reset {
+                r = r
+                    .header("x-ratelimit-remaining", "0")
+                    .header("x-ratelimit-reset", value.to_string());
+            }
+            release_wait(status, r.body(()).unwrap().headers()).map(|v| v.as_secs())
+        };
+        assert_eq!(limit(429, Some("120"), None), Some(120));
+        assert_eq!(limit(503, Some("90"), None), Some(90));
+        assert_eq!(limit(403, None, None), Some(3600));
+        assert_eq!(limit(503, None, None), None);
+        let reset = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 7200;
+        assert!(
+            limit(403, Some("10"), Some(reset)).is_some_and(|sec| (7100..=7200).contains(&sec))
+        );
+        assert_eq!(limit(200, Some("90"), None), None);
+    }
 
     fn fixture() -> Release {
         Release {
@@ -284,7 +407,7 @@ mod tests {
     #[ignore = "fetches public GitHub release into a temporary directory, never installs it"]
     async fn desktop_release_verify_published_asset() {
         let dir = tempfile::tempdir().unwrap();
-        let staged = fetch(&Version::new(0, 0, 0), dir.path())
+        let staged = fetch(&Version::new(0, 0, 0), dir.path(), || {})
             .await
             .unwrap()
             .unwrap();

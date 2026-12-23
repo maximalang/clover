@@ -15,7 +15,7 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn reason(reason: &Value) -> &'static str {
+pub(crate) fn oai_stop_reason(reason: &Value) -> &'static str {
     match reason.as_str() {
         Some("max_tokens" | "model_context_window_exceeded") => "length",
         Some("tool_use") => "tool_calls",
@@ -134,7 +134,7 @@ impl Adapter {
             _ => {}
         }
         if self.done {
-            out.push(self.chunk(&json!({}), Some(reason(&self.stop))));
+            out.push(self.chunk(&json!({}), Some(oai_stop_reason(&self.stop))));
             if self.include_usage && self.tokens.is_object() {
                 let mut tail = self.chunk(&Value::Null, None);
                 tail["choices"] = json!([]);
@@ -188,7 +188,7 @@ pub fn transforms_json(input: &CreateMessageResponse) -> Value {
             msg["content"] = Value::Null;
         }
     }
-    let mut result = json!({"id":input.id,"object":"chat.completion","model":input.model,"created":now(),"choices":[{"index":0,"message":msg,"finish_reason":reason(&data["stop_reason"])}]});
+    let mut result = json!({"id":input.id,"object":"chat.completion","model":input.model,"created":now(),"choices":[{"index":0,"message":msg,"finish_reason":oai_stop_reason(&data["stop_reason"])}]});
     if data["usage"].is_object() {
         result["usage"] = usage(&data["usage"]);
     }

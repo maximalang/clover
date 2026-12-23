@@ -53,6 +53,14 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 /// either a mis-parse or an attack, and either way not something to buffer.
 const MAX_FRAME: usize = 16 << 20;
 
+fn next_io_deadline(overall: Instant, started: Instant, created: bool) -> Instant {
+    if created {
+        overall
+    } else {
+        overall.min(started + ATTACH_TIMEOUT)
+    }
+}
+
 /// The previous turn of a conversation, when continuing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviousTurn {
@@ -229,21 +237,30 @@ impl Turn {
                 self.done = true;
                 return Some(Err(GrokError::Timeout));
             }
-            if !self.created && self.started.elapsed() > ATTACH_TIMEOUT {
+            if !self.created && self.started.elapsed() >= ATTACH_TIMEOUT {
                 self.done = true;
                 return Some(Err(GrokError::Transport {
                     detail: "session was not created before the deadline".to_string(),
                 }));
             }
+            let deadline = next_io_deadline(self.deadline, self.started, self.created);
             if Instant::now() >= self.next_ping {
-                if let Err(error) = self.send_ping().await {
-                    self.done = true;
-                    return Some(Err(error));
+                let left = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left, self.send_ping()).await {
+                    Err(_) => continue, // The loop classifies the expired deadline.
+                    Ok(Err(error)) => {
+                        self.done = true;
+                        return Some(Err(error));
+                    }
+                    Ok(Ok(())) => {}
                 }
                 self.next_ping = Instant::now() + HEARTBEAT;
             }
 
-            let wait = self.next_ping.saturating_duration_since(Instant::now());
+            let wait = self
+                .next_ping
+                .min(deadline)
+                .saturating_duration_since(Instant::now());
             let message = match tokio::time::timeout(wait, self.ws.recv()).await {
                 Err(_elapsed) => continue,
                 Ok(None) => {
@@ -705,6 +722,26 @@ fn millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_socket_wait_never_extends_a_deadline_to_the_next_ping() {
+        let start = Instant::now();
+        let short = start + Duration::from_secs(10);
+        let long = start + Duration::from_secs(90);
+        assert_eq!(
+            next_io_deadline(short, start, false).min(start + HEARTBEAT),
+            short
+        );
+        let second_ping = start + HEARTBEAT + HEARTBEAT;
+        assert_eq!(
+            next_io_deadline(long, start, false).min(second_ping),
+            start + ATTACH_TIMEOUT
+        );
+        assert_eq!(
+            next_io_deadline(long, start, true).min(second_ping),
+            second_ping
+        );
+    }
 
     #[test]
     fn user_id_is_read_from_every_known_shape() {
