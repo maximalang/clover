@@ -1,3 +1,17 @@
+# Clover v0.14.5 · Windows x64
+
+## Русский
+
+- Нативное окно стало основным: OpenGL больше не нужен для обычного запуска. Если первый кадр не удалось показать, Clover один раз пробует OpenGL в новом процессе, не дублируя сервер. Для ручного отката задайте `CLOVER_UI_RENDERER=gl`.
+- Исправлен выбор значка в окне и области уведомлений при изменении DPI. Исполняемый файл и ярлыки используют те же девять кадров значка.
+- Настройки локального API читаются как TOML: учитываются только корневые порт и пароль. Вложенные поля не могут их подменить; без явного порта используется стандартный порт сервера.
+
+## English
+
+- The native renderer is now the Windows default. If it cannot present the first frame, Clover retries OpenGL once in another process after the original exits. `CLOVER_UI_RENDERER=gl` explicitly selects OpenGL.
+- The window and notification area now select the appropriate icon at DPI changes. The executable and shortcuts share the same nine authored frames.
+- Desktop API settings now use the same TOML parser as the server. Nested tables no longer override the root port or password, and an omitted port uses the server default.
+
 # Release Notes — v0.14.4
 
 ## Features

@@ -16,3 +16,5 @@
 Clover 是一款独立的 Windows 应用，并非上述服务的官方客户端。
 
 [许可证：AGPL-3.0](LICENSE) · [作者与本地引擎的来源（ClewdR 0.13.8）](NOTICE)
+
+Windows 默认使用原生渲染。如果首帧无法显示，Clover 会等原进程退出后再用 OpenGL 重试一次。设置 `CLOVER_UI_RENDERER=gl` 可手动使用 OpenGL。

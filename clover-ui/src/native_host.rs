@@ -262,10 +262,13 @@ impl ApplicationHandler<Wake> for Host {
         el.set_control_flow(self.due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
-pub(super) fn run(builder: egui::ViewportBuilder) -> Result<(), String> {
+pub(super) fn run(builder: egui::ViewportBuilder) -> Result<(), super::renderer::NativeError> {
+    use super::renderer::NativeError;
     let mut eb = EventLoop::<Wake>::with_user_event();
     eb.with_any_thread(true);
-    let e = eb.build().map_err(|e| e.to_string())?;
+    let e = eb
+        .build()
+        .map_err(|e| NativeError::Startup(e.to_string()))?;
     let mut h = Host {
         builder,
         proxy: e.create_proxy(),
@@ -276,9 +279,15 @@ pub(super) fn run(builder: egui::ViewportBuilder) -> Result<(), String> {
         #[cfg(test)]
         trial: trial::Trial::from_env(),
     };
-    e.run_app(&mut h).map_err(|e| e.to_string())?;
-    if let Some(e) = h.error {
-        Err(e)
+    let run_error = e.run_app(&mut h).err().map(|e| e.to_string());
+    if let Some(error) = h.error.take().or(run_error) {
+        // first changes only after Surface::present succeeded. Never silently
+        // replace a user's already-running session with a fresh process.
+        if h.ui.as_ref().is_some_and(|u| !u.first) {
+            Err(NativeError::Running(error))
+        } else {
+            Err(NativeError::Startup(error))
+        }
     } else {
         Ok(())
     }

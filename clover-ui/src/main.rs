@@ -7,6 +7,7 @@ mod data;
 mod native_host;
 mod native_raster;
 mod native_surface;
+mod renderer;
 #[cfg_attr(
     not(all(feature = "portable", target_arch = "x86_64")),
     allow(dead_code)
@@ -3606,25 +3607,28 @@ fn spawn_update_check(ctx: egui::Context) {
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> eframe::Result<()> {
-    // OpenGL (glow) renders the petal: the wgpu/DX12 device cost ~310 MB of the
-    // process working set (341 MB before, 120 MB after, measured 2026-12-18).
-    // mimalloc: give freed arenas back to the OS at once instead of holding them.
+    // Before spawning workers, let mimalloc promptly return freed arenas.
     unsafe {
         std::env::set_var("MIMALLOC_PURGE_DELAY", "0");
     }
+    let app_error = |s: String| eframe::Error::AppCreation(std::io::Error::other(s).into());
+    let mode = renderer::Mode::current();
+    // The failed renderer may still own the API. Its child must wait before
+    // touching any config, opening the port or creating an updater/window.
+    renderer::wait_for_previous(mode).map_err(app_error)?;
     ensure_engine();
-    let vb = main_viewport();
-    // Keep the installed, verified backend as the default until native Windows
-    // input, visual parity and physical-device latency have passed acceptance.
-    let result = if std::env::var("CLOVER_UI_RENDERER").as_deref() == Ok("native") {
-        native_host::run(vb)
-            .map_err(|s| eframe::Error::AppCreation(std::io::Error::other(s).into()))
-    } else {
-        run_gl(vb)
-    };
+    let result = renderer::run(
+        mode,
+        || native_host::run(main_viewport()),
+        || run_gl(main_viewport()).map_err(|e| e.to_string()),
+    );
     #[cfg(all(feature = "portable", target_arch = "x86_64"))]
     clover::services::update::shutdown();
-    result
+    match result.map_err(app_error)? {
+        renderer::Next::Exit => Ok(()),
+        renderer::Next::RetryGlow(cause) => renderer::retry_glow()
+            .map_err(|e| app_error(format!("Native startup: {cause}; Glow recovery: {e}"))),
+    }
 }
 fn main_viewport() -> egui::ViewportBuilder {
     let st = load_state();
