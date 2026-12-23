@@ -1478,6 +1478,16 @@ impl Clover {
         }
     }
 
+    /// Controls are hit-tested after painting. Anchor their tween at this input
+    /// frame, not at the following paint (which adds a full frame of dead time).
+    fn aim_zoom(&mut self, ctx: &egui::Context, now: f64, target: f32) {
+        if self.scale_target != target {
+            self.scale_target = target;
+            let _ = self.zoom.sample(now, self.scale, target);
+            ctx.request_repaint();
+        }
+    }
+
     /// Масштаб, при котором окно целиком влезает в экран (с запасом под панель задач).
     fn fit(&self, ctx: &egui::Context) -> f32 {
         ctx.input(|i| i.viewport().monitor_size)
@@ -2368,8 +2378,11 @@ impl Clover {
         });
         // колесо — цель масштаба; сам масштаб плавно догоняет её (см. анимацию выше)
         if scroll.abs() > 0.01 {
-            self.scale_target =
-                contours::wheel_target(self.scale_target, scroll, SCALE_MIN, SCALE_MAX);
+            self.aim_zoom(
+                &ctx,
+                t,
+                contours::wheel_target(self.scale_target, scroll, SCALE_MIN, SCALE_MAX),
+            );
         }
 
         // плавный зум: масштаб догоняет цель экспоненциально, всегда вокруг центра окна
@@ -3007,7 +3020,7 @@ impl Clover {
                 let t01 = ((pos.x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0);
                 self.slider_used = true;
                 match kind {
-                    0 => self.scale_target = SCALE_MIN + t01 * (SCALE_MAX - SCALE_MIN),
+                    0 => self.aim_zoom(&ctx, t, SCALE_MIN + t01 * (SCALE_MAX - SCALE_MIN)),
                     1 => self.alpha = ALPHA_MIN + t01 * (ALPHA_MAX - ALPHA_MIN),
                     _ => {
                         let g = GAP_MIN + t01 * (GAP_MAX - GAP_MIN);
@@ -3255,11 +3268,15 @@ impl Clover {
                         }
                     }
                     Act::ResetZoom => {
-                        self.scale_target = contours::wheel_target(
-                            self.scale_target,
-                            40. * step as f32,
-                            SCALE_MIN,
-                            SCALE_MAX,
+                        self.aim_zoom(
+                            &ctx,
+                            t,
+                            contours::wheel_target(
+                                self.scale_target,
+                                40. * step as f32,
+                                SCALE_MIN,
+                                SCALE_MAX,
+                            ),
                         );
                     }
                 }
