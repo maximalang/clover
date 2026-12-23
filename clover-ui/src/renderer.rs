@@ -14,6 +14,7 @@ use windows::Win32::{
 
 const MODE: &str = "CLOVER_UI_RENDERER";
 const PARENT: &str = "CLOVER_INTERNAL_GLOW_PARENT";
+const RESTART_PARENT: &str = "CLOVER_INTERNAL_RESTART_PARENT";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Mode {
@@ -97,13 +98,40 @@ pub(super) fn retry_glow() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// After an in-place update, launch the freshly installed build and let this
+/// process exit. The child waits for our PID to disappear before it opens the
+/// loopback port, so it starts the new engine right away.
+#[cfg(all(feature = "portable", target_arch = "x86_64"))]
+pub(super) fn restart_after_update() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let identity = format!(
+        "{}:{}",
+        std::process::id(),
+        created(unsafe { GetCurrentProcess() })?
+    );
+    Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env_remove(PARENT)
+        .env(RESTART_PARENT, identity)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn wait_for_previous(mode: Mode) -> Result<(), String> {
+    if let Some(key) = std::env::var_os(RESTART_PARENT) {
+        return wait_for_parent(&key);
+    }
     let Some(key) = std::env::var_os(PARENT) else {
         return Ok(());
     };
     if mode != Mode::Glow {
         return Err("Invalid Clover renderer recovery mode".into());
     }
+    wait_for_parent(&key)
+}
+
+fn wait_for_parent(key: &std::ffi::OsStr) -> Result<(), String> {
     let (pid, birth) = key
         .to_str()
         .and_then(|v| v.split_once(':'))

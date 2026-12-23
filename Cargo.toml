@@ -1,6 +1,6 @@
 [package]
 name = "clover"
-version = "0.14.8"
+version = "0.14.9"
 edition = "2024"
 license = "AGPL-3.0"
 # The binary is not a library anyone installs from the registry, and an

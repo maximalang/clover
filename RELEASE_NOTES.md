@@ -1,3 +1,19 @@
+# Clover v0.14.9 · Windows x64
+
+## Русский
+
+- Центр: круглая подложка залита тем же фоном, что и лепестки (та же плотность и прозрачность), — больше не выделяется на их фоне и меняется вместе с ним.
+- Панель аккаунтов показывает настоящую почту и подписку, которые сообщает сам сайт (ChatGPT, Claude, Gemini, Grok); где сайт не ответил — прочерк.
+- `/v1/models` показывает по одной лучшей бесплатной модели на подключённый лист: `gpt-6`, `gemini-4-hydrogen`, `grok-chat-fast`, `claude-fable-5`. Платные модели из общего списка убраны; запросить их по id по-прежнему можно.
+- Кнопка обновления теперь сама перезапускает Clover: после установки новой версии старый процесс закрывается, и новая версия сразу начинает работать.
+
+## English
+
+- Center: the round backdrop now uses the same fill as the petals (same density and opacity) — it no longer stands out and follows the petal background.
+- The accounts panel shows the real email address and subscription reported by the site itself (ChatGPT, Claude, Gemini, Grok); a dash where the site did not tell.
+- `/v1/models` lists one best free model per connected leaf: `gpt-6`, `gemini-4-hydrogen`, `grok-chat-fast`, `claude-fable-5`. Paid models are no longer printed in the list; requesting them by id still works.
+- The update button now restarts Clover itself: after installing a new build the old process closes and the new version starts right away.
+
 # Clover v0.14.8 · Windows x64
 
 ## Русский

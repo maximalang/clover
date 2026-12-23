@@ -80,14 +80,18 @@ async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
     }));
     assert!(!ids.iter().any(|m| m["id"] == "gpt-5-auto"));
     assert!(!ids.iter().any(|m| m["id"] == "gpt-6-t-mini"));
-    assert!(ids.iter().any(|m| {
-        m["id"] == "gpt-6-2" && m["pricing"]["tier"] == "paid" && m["pricing"]["label"] == "Paid"
-    }));
+    // A connected leaf advertises one best free model, never the paid shelf.
+    assert_eq!(ids.len(), 1);
+    assert!(!ids.iter().any(|m| m["id"] == "gpt-6-2"));
     assert!(!ids.iter().any(|m| m["id"] == "gpt-5.6-terra"));
     for url in ["/v1/models", "/code/v1/models?candidates=true"] {
         let (status, body) = call(&router, url, Some(&key), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["data"], json!([]));
+        if url.starts_with("/code/") {
+            assert_eq!(body["data"], json!([]));
+        } else {
+            assert_eq!(body["data"][0]["id"], "gpt-6");
+        }
     }
     let chat = "/v1/chat/completions";
     assert_eq!(

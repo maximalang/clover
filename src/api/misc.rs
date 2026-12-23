@@ -301,7 +301,7 @@ pub async fn api_get_code_models(
 }
 
 fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
-    use crate::providers::{chatgpt, gemini, grok, shared::availability as health};
+    use crate::providers::{grok, shared::availability as health};
     let cfg = CLEWDR_CONFIG.load();
     let mut data = Vec::new();
     let mut add =
@@ -313,13 +313,25 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
         && (!cfg.kill_switch_on("claude") || cfg.wreq_proxy.is_some())
     {
         let keys = pool.active_keys(if code { "code" } else { "claude" });
-        for model in crate::types::model::advertised_models() {
-            if keys
-                .iter()
-                .any(|id| candidates || health::confirmed(id, &model))
-            {
-                add(&model, "clewdr", 0, None, false);
+        if code {
+            for model in crate::types::model::advertised_models() {
+                if keys
+                    .iter()
+                    .any(|id| candidates || health::confirmed(id, &model))
+                {
+                    add(&model, "clewdr", 0, None, false);
+                }
             }
+        } else if !keys.is_empty() {
+            // The public feed carries one best free model per connected leaf:
+            // the Claude family stays requestable by id, but is not printed.
+            add(
+                crate::types::model::ACTIVE_MODELS[0],
+                "clewdr",
+                0,
+                Some("free"),
+                true,
+            );
         }
     }
     if !code {
@@ -327,80 +339,51 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
             && !cfg.disabled_off("grok")
             && let Some(tier) = grok::chat::ready_plan()
         {
-            for m in grok::models::CHAT_MODELS {
-                // The catalogue is ordered by the provider's product list; Basic is
-                // the free tier, and its sole served product is the free default.
-                let free = m.tier == grok::models::GrokTier::Basic;
-                if m.tier <= tier
-                    && (candidates || grok::chat::verified(m))
-                    && (m.tier != grok::models::GrokTier::Basic || is_free_default("grok", m.id))
-                {
-                    add(
-                        m.id,
-                        "grok",
-                        i64::try_from(m.created).unwrap_or_default(),
-                        Some(if free { "free" } else { "paid" }),
-                        free,
-                    );
-                }
+            // Basic is the free tier: only its curated default is advertised.
+            let default = grok::models::CHAT_MODELS
+                .iter()
+                .find(|m| m.tier == grok::models::GrokTier::Basic && is_free_default("grok", m.id));
+            if let Some(m) = default
+                && tier >= m.tier
+            {
+                add(
+                    m.id,
+                    "grok",
+                    i64::try_from(m.created).unwrap_or_default(),
+                    Some("free"),
+                    true,
+                );
             }
         }
-        let eligible = |leaf: &str, proxy: bool, cookie: &str, advanced: bool| {
+        let eligible = |leaf: &str, proxy: bool, cookie: &str| {
             (!cfg.kill_switch_on(leaf) || proxy)
-                .then(|| (health::key(leaf, cookie), advanced))
-                .filter(|(k, _)| health::ready(k))
-        };
-        let serves = |accounts: &[(String, bool)], model: &str, paid: bool| {
-            accounts.iter().any(|(key, advanced)| {
-                (!paid || *advanced) && (candidates || health::confirmed(key, model))
-            })
+                .then(|| health::key(leaf, cookie))
+                .filter(|k| health::ready(k))
         };
         if health::wait_for("chatgpt").is_none() && !cfg.disabled_off("chatgpt") {
-            let accounts = cfg
+            let connected = cfg
                 .chatgpt_accounts
                 .iter()
-                .filter_map(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie, a.advanced))
-                .collect::<Vec<_>>();
-            for m in chatgpt::models::MODELS {
-                // Prefer GPT-6's reasoning-capable free picker entry. Keep every
-                // subscription-only model, but not the other free choices.
-                let free = !m.advanced;
-                let recommended = is_free_default("chatgpt", m.id);
-                if (m.advanced || recommended)
-                    && accounts.iter().any(|(key, advanced)| {
-                        *advanced == m.advanced && (candidates || health::confirmed(key, m.id))
-                    })
-                {
-                    add(
-                        m.id,
-                        "chatgpt",
-                        0,
-                        Some(if free { "free" } else { "paid" }),
-                        recommended,
-                    );
-                }
+                .any(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie).is_some());
+            if connected
+                && let Some(m) = crate::providers::chatgpt::models::MODELS
+                    .iter()
+                    .find(|m| is_free_default("chatgpt", m.id))
+            {
+                add(m.id, "chatgpt", 0, Some("free"), true);
             }
         }
         if health::wait_for("gemini").is_none() && !cfg.disabled_off("gemini") {
-            let accounts = cfg
+            let connected = cfg
                 .gemini_accounts
                 .iter()
-                .filter_map(|a| eligible("gemini", a.egress.is_some(), &a.cookie, a.advanced))
-                .collect::<Vec<_>>();
-            for m in gemini::models::MODELS {
-                // The first free entry is the deterministic curated default;
-                // catalogue order is the only ranking signal in this repository.
-                let free = !m.advanced;
-                let recommended = is_free_default("gemini", m.id);
-                if (m.advanced || recommended) && serves(&accounts, m.id, m.advanced) {
-                    add(
-                        m.id,
-                        "gemini",
-                        0,
-                        Some(if free { "free" } else { "paid" }),
-                        recommended,
-                    );
-                }
+                .any(|a| eligible("gemini", a.egress.is_some(), &a.cookie).is_some());
+            if connected
+                && let Some(m) = crate::providers::gemini::models::MODELS
+                    .iter()
+                    .find(|m| is_free_default("gemini", m.id))
+            {
+                add(m.id, "gemini", 0, Some("free"), true);
             }
         }
     }

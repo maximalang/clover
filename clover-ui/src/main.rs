@@ -2754,7 +2754,7 @@ impl Clover {
         p.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::filled(
             cc,
             Vec2::splat(radius),
-            bg(0.86),
+            bg(0.80),
         )));
         let p1 = Pos2::new(cc.x - ws / 2.0, cc.y - row_h * 1.0);
         let p2 = Pos2::new(cc.x - wr / 2.0, cc.y + row_h * 0.12);
@@ -3690,6 +3690,22 @@ fn request_update() {
 }
 
 #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+fn request_app_exit() {
+    let main = tray_main();
+    if main == 0 {
+        std::process::exit(0);
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(main as *mut core::ffi::c_void)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+#[cfg(all(feature = "portable", target_arch = "x86_64"))]
 fn spawn_update_check(ctx: egui::Context) {
     if cfg!(debug_assertions) {
         update_guard().unavailable();
@@ -3746,6 +3762,13 @@ fn spawn_update_check(ctx: egui::Context) {
                     }
                     ctx.request_repaint();
                     if installed {
+                        // An installed update restarts the app: start the new
+                        // build, then close this window so its loop exits and
+                        // the child can take the loopback port.
+                        match renderer::restart_after_update() {
+                            Ok(()) => request_app_exit(),
+                            Err(e) => eprintln!("Clover restart after update failed: {e}"),
+                        }
                         break;
                     }
                 }

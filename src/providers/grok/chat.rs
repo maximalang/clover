@@ -831,18 +831,6 @@ pub(crate) fn account_status(credential: &str) -> &'static str {
 pub(crate) fn ready_plan() -> Option<models::GrokTier> {
     provider().ok()?.registry.ready_plan()
 }
-pub(crate) fn verified(model: &models::GrokModel) -> bool {
-    provider().is_ok_and(|state| {
-        state.registry.slots().iter().any(|slot| {
-            slot.account.tier >= model.tier
-                && matches!(
-                    slot.availability(usize::MAX),
-                    super::state::Availability::Ready
-                )
-                && availability::confirmed(&slot.identity(), model.id)
-        })
-    })
-}
 
 /// Hash of everything that requires a rebuilt registry.
 fn fingerprint_of(config: &crate::config::ClewdrConfig) -> u64 {
