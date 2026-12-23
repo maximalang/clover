@@ -174,10 +174,9 @@ impl Host {
                 trace,
                 changed,
                 pixels,
-                size.width,
-                size.height,
+                (size.width, size.height),
                 &mut self.due,
-                (stage_ui, stage_tess, stage_raster, stage_present),
+                [stage_ui, stage_tess, stage_raster, stage_present],
             )
         {
             el.exit();
@@ -309,6 +308,18 @@ pub(super) fn run(builder: egui::ViewportBuilder) -> Result<(), super::renderer:
 #[cfg(test)]
 mod trial {
     use super::*;
+    #[derive(Clone, Copy)]
+    struct Row {
+        t: f64,
+        call_ms: f64,
+        changed: bool,
+        ui_ms: f64,
+        tess_ms: f64,
+        raster_ms: f64,
+        present_ms: f64,
+        w: u32,
+        h: u32,
+    }
     pub struct Trial {
         start: Instant,
         len: f64,
@@ -316,7 +327,7 @@ mod trial {
         file: std::path::PathBuf,
         marker: Option<std::path::PathBuf>,
         wrote: bool,
-        rows: Vec<(f64, f64, bool, f64, f64, f64, f64, u32, u32)>,
+        rows: Vec<Row>,
         wheel: Option<(f64, f64, usize)>,
         wheel_sent: usize,
     }
@@ -397,23 +408,23 @@ mod trial {
             trace: Instant,
             changed: bool,
             pixels: &[u32],
-            w: u32,
-            h: u32,
+            size: (u32, u32),
             due: &mut Option<Instant>,
-            stages: (f64, f64, f64, f64),
+            stages: [f64; 4],
         ) -> bool {
+            let (w, h) = size;
             let t = self.start.elapsed().as_secs_f64();
-            self.rows.push((
+            self.rows.push(Row {
                 t,
-                trace.elapsed().as_secs_f64() * 1000.,
+                call_ms: trace.elapsed().as_secs_f64() * 1000.,
                 changed,
-                stages.0,
-                stages.1,
-                stages.2,
-                stages.3,
+                ui_ms: stages[0],
+                tess_ms: stages[1],
+                raster_ms: stages[2],
+                present_ms: stages[3],
                 w,
                 h,
-            ));
+            });
             if !self.wrote && changed {
                 self.wrote = true;
                 if let Some(path) = &self.marker {
@@ -439,8 +450,19 @@ mod trial {
                 let mut rows = String::from(
                     "elapsed_s,ui_call_ms,presented,ui_ms,tess_ms,raster_ms,present_ms,w,h\n",
                 );
-                for (t, c, v, a, b2, c2, d2, w, h) in &self.rows {
-                    rows += &format!("{t:.6},{c:.6},{v},{a:.3},{b2:.3},{c2:.3},{d2:.3},{w},{h}\n");
+                for r in &self.rows {
+                    rows += &format!(
+                        "{:.6},{:.6},{},{:.3},{:.3},{:.3},{:.3},{},{}\n",
+                        r.t,
+                        r.call_ms,
+                        r.changed,
+                        r.ui_ms,
+                        r.tess_ms,
+                        r.raster_ms,
+                        r.present_ms,
+                        r.w,
+                        r.h
+                    );
                 }
                 let _ = std::fs::write(&self.file, rows);
                 return true;

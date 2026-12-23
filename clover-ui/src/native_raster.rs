@@ -349,6 +349,7 @@ impl Raster {
         Ok(())
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn paint(
     dst: &mut [u32],
     stride: usize,
