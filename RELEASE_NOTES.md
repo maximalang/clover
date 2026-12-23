@@ -1,3 +1,15 @@
+# Clover v0.14.6 · Windows x64
+
+## Русский
+
+- Масштабирование колесом, кнопками и ползунком «размер окна» начинает переход в кадре ввода. Нативный рендерер быстрее рисует длинные участки одинакового цвета. Каждый кадр остаётся отрисованным в исходной геометрии, без растягивания снимка окна.
+- Значок Clover занимает больше места в стандартных размерах Windows, сохраняя исходные цвета, прозрачность и силуэт. Окно и область уведомлений продолжают выбирать вариант под текущий DPI.
+
+## English
+
+- Wheel and window-size controls start the zoom transition in the input frame. The native renderer draws uniform source-color spans more efficiently without stretching a previous frame or changing the artwork.
+- The Clover icon fills more of each standard Windows icon size while retaining the original colors, transparent background and silhouette. The window and notification area still use DPI-aware artwork.
+
 # Clover v0.14.5 · Windows x64
 
 ## Русский
