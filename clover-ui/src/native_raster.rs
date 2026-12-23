@@ -2,11 +2,14 @@
 //! OS handle; output is a top-down premultiplied BGRA DIB (0xAARRGGBB).
 use std::collections::HashMap;
 
+#[path = "native_spans.rs"]
+mod spans;
 use eframe::egui::{
     self, ClippedPrimitive, Color32, TextureFilter, TextureId, TextureOptions, TextureWrapMode,
     TexturesDelta,
 };
 use egui::epaint::{ImageDelta, Mesh, Primitive, Vertex};
+use spans::{Axis, Index};
 
 const LIMIT: usize = 32 * 1024 * 1024;
 
@@ -21,12 +24,7 @@ struct Tex {
     h: usize,
     opt: TextureOptions,
     pixels: Vec<u32>,
-}
-#[derive(Clone, Copy)]
-struct Axis {
-    a: usize,
-    b: usize,
-    f: u32,
+    index: Option<Index>,
 }
 #[derive(Clone, Copy)]
 struct Box2 {
@@ -257,15 +255,20 @@ impl Raster {
                     *d = pack(s)
                 }
             }
+            // A mutable atlas need not compress, and any old index is stale.
+            t.index = None;
             t.opt = p.options;
         } else {
+            let pixels: Vec<u32> = img.pixels.iter().copied().map(pack).collect();
+            let index = Index::new(w, h, &pixels);
             self.textures.insert(
                 id,
                 Tex {
                     w,
                     h,
                     opt: p.options,
-                    pixels: img.pixels.iter().copied().map(pack).collect(),
+                    pixels,
+                    index,
                 },
             );
         }
@@ -383,11 +386,39 @@ fn quad(
             linear,
             tex.opt.wrap_mode,
         );
-        for (d, &ax) in dst[y * stride + b.l..y * stride + b.r]
-            .iter_mut()
-            .zip(scratch.iter())
+        let row = &mut dst[y * stride + b.l..y * stride + b.r];
+        if du > 0.
+            && tex.opt.wrap_mode == TextureWrapMode::ClampToEdge
+            && row.len() >= 64
+            && let Some(index) = &tex.index
         {
-            over(d, tint(col, tex.sample(ax, ay)));
+            index.visit(scratch, ay, |range, colors| {
+                if let Some((top, bottom)) = colors {
+                    let color = tint(col, lerp(top, bottom, ay.f));
+                    solid_span(&mut row[range], color);
+                } else {
+                    for (d, &ax) in row[range.clone()].iter_mut().zip(&scratch[range]) {
+                        over(d, tint(col, tex.sample(ax, ay)));
+                    }
+                }
+            });
+        } else {
+            for (d, &ax) in row.iter_mut().zip(scratch.iter()) {
+                over(d, tint(col, tex.sample(ax, ay)));
+            }
+        }
+    }
+}
+#[inline]
+fn solid_span(dst: &mut [u32], src: u32) {
+    if src == 0 {
+        return;
+    }
+    if src >> 24 == 255 || (dst.len() >= 12 && dst.iter().all(|d| *d == 0)) {
+        dst.fill(src);
+    } else {
+        for d in dst {
+            over(d, src);
         }
     }
 }
@@ -535,6 +566,68 @@ mod tests {
             .unwrap(),
             &[0x80643219; 4]
         );
+    }
+    #[test]
+    fn indexed_and_scalar_rendering_match_for_real_quad_paths_and_atlas_changes() {
+        let id = TextureId::default();
+        let mut fast = Raster::default();
+        let mut plain = Raster::default();
+        let (w, h) = (192, 96);
+        let mut image = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let c = match (x + y / 7) / 28 % 4 {
+                    0 => Color32::TRANSPARENT,
+                    1 => Color32::from_rgba_unmultiplied(235, 114, 52, 98),
+                    2 => Color32::from_rgb(12, 46, 74),
+                    _ => Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+                };
+                image.push(c);
+            }
+        }
+        let full = ImageDelta::full(ColorImage::new([w, h], image), TextureOptions::LINEAR);
+        fast.update(id, &full).unwrap();
+        plain.update(id, &full).unwrap();
+        assert!(fast.textures[&id].index.is_some());
+        plain.textures.get_mut(&id).unwrap().index = None;
+        let compare = |fast: &mut Raster, plain: &mut Raster| {
+            for (scale, reverse) in [(0.8, false), (1.0, false), (1.43, false), (1.16, true)] {
+                let mut m = Mesh::with_texture(id);
+                let dest = Rect::from_min_size(Pos2::new(-8.27, 3.8), Vec2::new(280.4, 116.2));
+                let mut uv = Rect::from_min_max(Pos2::new(-0.15, 0.07), Pos2::new(1.13, 0.93));
+                if reverse {
+                    std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+                }
+                m.add_rect_with_uv(dest, uv, Color32::WHITE);
+                m.add_rect_with_uv(
+                    dest.translate(Vec2::new(45.75, 11.31)),
+                    uv,
+                    Color32::from_rgba_unmultiplied(160, 84, 66, 182),
+                );
+                let scene = [item(
+                    m,
+                    Rect::from_min_max(Pos2::new(4.29, 5.6), Pos2::new(320., 141.)),
+                )];
+                assert_eq!(
+                    fast.render(410, 191, scale, &scene, &mut TexturesDelta::default())
+                        .unwrap(),
+                    plain
+                        .render(410, 191, scale, &scene, &mut TexturesDelta::default())
+                        .unwrap(),
+                    "scale={scale}, reverse={reverse}"
+                );
+            }
+        };
+        compare(&mut fast, &mut plain);
+        let patch = ImageDelta::partial(
+            [43, 22],
+            ColorImage::new([1, 1], vec![Color32::GREEN]),
+            TextureOptions::LINEAR,
+        );
+        fast.update(id, &patch).unwrap();
+        plain.update(id, &patch).unwrap();
+        assert!(fast.textures[&id].index.is_none());
+        compare(&mut fast, &mut plain);
     }
     #[test]
     fn source_over_and_clipping_respect_native_dpi() {

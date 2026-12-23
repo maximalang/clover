@@ -2345,6 +2345,33 @@ impl Clover {
             }
         }
 
+        // Consume this frame's wheel before sampling the tween. The old order rendered
+        // an entire previous-scale frame before even starting a wheel transition.
+        let scroll = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                        Some(
+                            delta.y
+                                * match unit {
+                                    egui::MouseWheelUnit::Point => 1.,
+                                    egui::MouseWheelUnit::Line => 40.,
+                                    egui::MouseWheelUnit::Page => ui.max_rect().height(),
+                                },
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .sum::<f32>()
+        });
+        // колесо — цель масштаба; сам масштаб плавно догоняет её (см. анимацию выше)
+        if scroll.abs() > 0.01 {
+            self.scale_target =
+                contours::wheel_target(self.scale_target, scroll, SCALE_MIN, SCALE_MAX);
+        }
+
         // плавный зум: масштаб догоняет цель экспоненциально, всегда вокруг центра окна
         // A wheel gesture reserves space once; animate the drawing inside it.
         // On contraction the native window shrinks only after the tween settles.
@@ -2947,25 +2974,6 @@ impl Clover {
         let clicked = ctx.input(|i| i.pointer.primary_clicked());
         let down = ctx.input(|i| i.pointer.primary_down());
         let pos = ctx.input(|i| i.pointer.interact_pos());
-        let scroll = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| {
-                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
-                        Some(
-                            delta.y
-                                * match unit {
-                                    egui::MouseWheelUnit::Point => 1.,
-                                    egui::MouseWheelUnit::Line => 40.,
-                                    egui::MouseWheelUnit::Page => ui.max_rect().height(),
-                                },
-                        )
-                    } else {
-                        None
-                    }
-                })
-                .sum::<f32>()
-        });
 
         // слайдеры настроек: тянем по строке (обычный клик по строке по-прежнему работает)
         let hit_slider = pos.and_then(|p| {
@@ -3012,12 +3020,6 @@ impl Clover {
                     }
                 }
             }
-        }
-
-        // колесо — цель масштаба; сам масштаб плавно догоняет её (см. анимацию выше)
-        if scroll.abs() > 0.01 {
-            self.scale_target =
-                contours::wheel_target(self.scale_target, scroll, SCALE_MIN, SCALE_MAX);
         }
 
         // перетаскивание окна вручную
