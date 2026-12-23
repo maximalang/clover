@@ -206,6 +206,9 @@ impl Raster {
         }
         self.pixels.resize(n, 0);
         self.pixels.fill(0);
+        // Resolve and validate every primitive up front so worker threads
+        // cannot fail halfway through a frame.
+        let mut resolved: Vec<(&Tex, &Mesh, Box2)> = Vec::with_capacity(items.len());
         for item in items {
             let Primitive::Mesh(mesh) = &item.primitive else {
                 return Err("unsupported native paint callback".into());
@@ -220,10 +223,81 @@ impl Raster {
             if !clip.intersects() || mesh.indices.is_empty() {
                 continue;
             }
+            if !mesh.is_valid() || !mesh.indices.len().is_multiple_of(3) {
+                return Err("invalid native triangle indices".into());
+            }
             let Some(tex) = self.textures.get(&mesh.texture_id) else {
                 return Err("missing native texture".into());
             };
-            paint(&mut self.pixels, w, clip, ppp, tex, mesh, &mut self.xspan)?;
+            resolved.push((tex, mesh, clip));
+        }
+        // Software rasterization dominates zoomed frames on large windows, so
+        // paint independent row bands concurrently. Every pixel still sees the
+        // primitives in the same order, so the result is bit-identical.
+        let workers = {
+            #[cfg(test)]
+            {
+                if let Ok(v) = std::env::var("CLOVER_RASTER_THREADS") {
+                    if let Ok(n) = v.parse::<usize>() {
+                        if n > 0 { n } else { 1 }
+                    } else {
+                        1
+                    }
+                } else {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .clamp(1, 16)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 16)
+            }
+        };
+        let bands = workers.min(h / 32).max(1);
+        if bands <= 1 || resolved.is_empty() {
+            let mut scratch = std::mem::take(&mut self.xspan);
+            for &(tex, mesh, clip) in &resolved {
+                paint(&mut self.pixels, w, clip, ppp, tex, mesh, &mut scratch, 0)?;
+            }
+            self.xspan = scratch;
+        } else {
+            let band_h = h.div_ceil(bands);
+            let pixels = &mut self.pixels[..];
+            let resolved = &resolved;
+            let result = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(bands);
+                for (bi, chunk) in pixels.chunks_mut(band_h * w).enumerate() {
+                    let y_off = bi * band_h;
+                    let bh = chunk.len() / w;
+                    let band = Box2 {
+                        l: 0,
+                        t: y_off,
+                        r: w,
+                        b: y_off + bh,
+                    };
+                    handles.push(scope.spawn(move || -> Result<(), String> {
+                        let mut scratch = Vec::new();
+                        for &(tex, mesh, clip) in resolved.iter() {
+                            let c = clip.intersect(band);
+                            if !c.intersects() {
+                                continue;
+                            }
+                            paint(chunk, w, c, ppp, tex, mesh, &mut scratch, y_off)?;
+                        }
+                        Ok(())
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("raster band panicked"))
+                    .collect::<Result<Vec<_>, String>>()
+            });
+            result?;
         }
         for id in &delta.free {
             self.textures.remove(id);
@@ -283,6 +357,7 @@ fn paint(
     tex: &Tex,
     mesh: &Mesh,
     scratch: &mut Vec<Axis>,
+    y_off: usize,
 ) -> Result<(), String> {
     if !mesh.is_valid() || !mesh.indices.len().is_multiple_of(3) {
         return Err("invalid native triangle indices".into());
@@ -311,7 +386,7 @@ fn paint(
                 && a.color == c.color
                 && a.color == d.color
             {
-                quad(dst, stride, clip, ppp, tex, a, d, scratch);
+                quad(dst, stride, clip, ppp, tex, a, d, scratch, y_off);
                 ix = &ix[6..];
                 continue;
             }
@@ -323,6 +398,7 @@ fn paint(
             ppp,
             tex,
             [vs[ix[0] as usize], vs[ix[1] as usize], vs[ix[2] as usize]],
+            y_off,
         );
         ix = &ix[3..];
     }
@@ -338,6 +414,7 @@ fn quad(
     a: &Vertex,
     d: &Vertex,
     scratch: &mut Vec<Axis>,
+    y_off: usize,
 ) {
     let (x0, y0, x1, y1) = (a.pos.x * ppp, a.pos.y * ppp, d.pos.x * ppp, d.pos.y * ppp);
     let b = clip.intersect(Box2 {
@@ -359,7 +436,7 @@ fn quad(
             return;
         }
         for y in b.t..b.b {
-            let row = &mut dst[y * stride + b.l..y * stride + b.r];
+            let row = &mut dst[(y - y_off) * stride + b.l..(y - y_off) * stride + b.r];
             if c >> 24 == 255 {
                 row.fill(c)
             } else {
@@ -386,7 +463,7 @@ fn quad(
             linear,
             tex.opt.wrap_mode,
         );
-        let row = &mut dst[y * stride + b.l..y * stride + b.r];
+        let row = &mut dst[(y - y_off) * stride + b.l..(y - y_off) * stride + b.r];
         if du > 0.
             && tex.opt.wrap_mode == TextureWrapMode::ClampToEdge
             && row.len() >= 64
@@ -425,7 +502,15 @@ fn solid_span(dst: &mut [u32], src: u32) {
 // 8-bit subpixel integer edge equations give the shared diagonal to exactly
 // one triangle, including at fractional scales. Interpolate UV/color in gamma
 // space, like egui_glow's fragment shader.
-fn triangle(dst: &mut [u32], stride: usize, clip: Box2, ppp: f32, tex: &Tex, mut v: [Vertex; 3]) {
+fn triangle(
+    dst: &mut [u32],
+    stride: usize,
+    clip: Box2,
+    ppp: f32,
+    tex: &Tex,
+    mut v: [Vertex; 3],
+    y_off: usize,
+) {
     type P = (i64, i64);
     #[inline]
     fn edge(a: P, b: P, c: P) -> i64 {
@@ -479,7 +564,7 @@ fn triangle(dst: &mut [u32], stride: usize, clip: Box2, ppp: f32, tex: &Tex, mut
     };
     for yy in b.t..b.b {
         let mut e = row;
-        for d in &mut dst[yy * stride + b.l..yy * stride + b.r] {
+        for d in &mut dst[(yy - y_off) * stride + b.l..(yy - y_off) * stride + b.r] {
             if e[0] >= cut[0] && e[1] >= cut[1] && e[2] >= cut[2] {
                 let g = e[1] as f32 * inv;
                 let h = e[2] as f32 * inv;

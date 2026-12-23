@@ -1,3 +1,13 @@
+# Clover v0.14.7 · Windows x64
+
+## Русский
+
+- Масштабирование колесом на большом окне: кадр растеризуется параллельно по горизонтальным полосам (до 16 потоков; результат пиксель-в-пиксель прежний), а во время анимации зума окно обновляется одним общим копированием без построчного сравнения — на окне ~3000 px кадр стал примерно вдвое быстрее.
+
+## English
+
+- Zooming a large window: frames are rasterized concurrently across horizontal row bands (up to 16 threads, pixel-identical output) and, while the zoom tween runs, presented with one bulk copy instead of a per-row diff — about twice as fast at a ~3000 px window.
+
 # Clover v0.14.6 · Windows x64
 
 ## Русский

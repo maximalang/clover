@@ -147,6 +147,7 @@ impl Surface {
         width: u32,
         height: u32,
         source: &[u32],
+        all: bool,
     ) -> Result<bool, String> {
         if width == 0 || height == 0 {
             return Ok(false);
@@ -179,7 +180,11 @@ impl Surface {
             self.published = false;
         }
         let dib = self.dib.as_mut().expect("initialized above");
-        let dirty = if self.published {
+        #[cfg(test)]
+        let prof = std::env::var_os("CLOVER_QA_PROFILE").is_some();
+        #[cfg(test)]
+        let pt0 = std::time::Instant::now();
+        let dirty = if self.published && !all {
             // SAFETY: previous full copy initialized every pixel; dimensions
             // are checked. DC is only used as a synchronous read-only source.
             let dst = unsafe { std::slice::from_raw_parts_mut(dib.pixels.as_ptr(), source.len()) };
@@ -188,9 +193,13 @@ impl Surface {
             };
             Some(dirty)
         } else {
+            // First frame, a failed update, or a whole-window change (zoom
+            // tween): one bulk copy beats scanning every pixel for spans.
             unsafe { ptr::copy_nonoverlapping(source.as_ptr(), dib.pixels.as_ptr(), source.len()) };
             None // first frame or a failed update: complete repaint
         };
+        #[cfg(test)]
+        let t_copy = pt0.elapsed().as_secs_f64() * 1000.;
         let size = SIZE {
             cx: width as i32,
             cy: height as i32,
@@ -215,6 +224,17 @@ impl Surface {
         // The size flag prevents accidental resize if Windows changed DPI or
         // placement after layout. Rect coordinates are physical/source-local.
         let result = unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }.ok();
+        #[cfg(test)]
+        if prof {
+            let total = pt0.elapsed().as_secs_f64() * 1000.;
+            eprintln!(
+                "present {}x{} copy={:.2}ms uplw={:.2}ms",
+                width,
+                height,
+                t_copy,
+                total - t_copy
+            );
+        }
         self.published = result.is_ok();
         match result {
             Ok(()) => Ok(true),

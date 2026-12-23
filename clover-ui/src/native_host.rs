@@ -122,12 +122,16 @@ impl Host {
         let trace = Instant::now();
         #[cfg(test)]
         if let Some(q) = &mut self.trial {
-            q.before(&mut u.app, raw.time.unwrap_or(0.));
+            q.before(&mut u.app, raw.time.unwrap_or(0.), &mut raw.events);
         }
         DRAWING.with(|x| x.set(true));
         let mut out = u.ctx.run_ui(raw, |ui| u.app.draw_ui(ui));
         DRAWING.with(|x| x.set(false));
+        #[cfg(test)]
+        let stage_ui = trace.elapsed().as_secs_f64() * 1000.;
         let prims = u.ctx.tessellate(out.shapes, out.pixels_per_point);
+        #[cfg(test)]
+        let stage_tess = trace.elapsed().as_secs_f64() * 1000.;
         let pixels = u.raster.render(
             size.width,
             size.height,
@@ -135,7 +139,16 @@ impl Host {
             &prims,
             &mut out.textures_delta,
         )?;
-        let changed = u.surface.present(size.width, size.height, pixels)?;
+        #[cfg(test)]
+        let stage_raster = trace.elapsed().as_secs_f64() * 1000.;
+        let changed = u.surface.present(
+            size.width,
+            size.height,
+            pixels,
+            u.app.scale != u.app.scale_target,
+        )?;
+        #[cfg(test)]
+        let stage_present = trace.elapsed().as_secs_f64() * 1000.;
         #[cfg(not(test))]
         let _ = changed;
         u.input
@@ -164,6 +177,7 @@ impl Host {
                 size.width,
                 size.height,
                 &mut self.due,
+                (stage_ui, stage_tess, stage_raster, stage_present),
             )
         {
             el.exit();
@@ -302,7 +316,9 @@ mod trial {
         file: std::path::PathBuf,
         marker: Option<std::path::PathBuf>,
         wrote: bool,
-        rows: Vec<(f64, f64, bool)>,
+        rows: Vec<(f64, f64, bool, f64, f64, f64, f64, u32, u32)>,
+        wheel: Option<(f64, f64, usize)>,
+        wheel_sent: usize,
     }
     impl Trial {
         pub fn from_env() -> Option<Self> {
@@ -316,6 +332,19 @@ mod trial {
                 marker: std::env::var_os("CLOVER_QA_EVENTS_RESULT").map(Into::into),
                 wrote: false,
                 rows: vec![],
+                wheel: std::env::var("CLOVER_QA_WHEEL_AT").ok().and_then(|v| {
+                    let start = v.parse::<f64>().ok()?;
+                    let every = std::env::var("CLOVER_QA_WHEEL_EVERY")
+                        .ok()
+                        .and_then(|e| e.parse().ok())
+                        .unwrap_or(0.08);
+                    let n = std::env::var("CLOVER_QA_WHEEL_N")
+                        .ok()
+                        .and_then(|e| e.parse().ok())
+                        .unwrap_or(5);
+                    Some((start, every, n))
+                }),
+                wheel_sent: 0,
             })
         }
         pub fn seed(&mut self, app: &mut Clover) {
@@ -333,7 +362,21 @@ mod trial {
                 site.vpn_on = false;
             }
         }
-        pub fn before(&mut self, app: &mut Clover, egui_time: f64) {
+        pub fn before(&mut self, app: &mut Clover, egui_time: f64, events: &mut Vec<egui::Event>) {
+            if let Some((start, every, n)) = self.wheel {
+                while self.wheel_sent < n
+                    && self.start.elapsed().as_secs_f64() >= start + every * self.wheel_sent as f64
+                {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::Vec2::new(0., 40.),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                    self.wheel_sent += 1;
+                }
+            }
             if self
                 .at
                 .is_some_and(|at| self.start.elapsed().as_secs_f64() >= at)
@@ -357,10 +400,20 @@ mod trial {
             w: u32,
             h: u32,
             due: &mut Option<Instant>,
+            stages: (f64, f64, f64, f64),
         ) -> bool {
             let t = self.start.elapsed().as_secs_f64();
-            self.rows
-                .push((t, trace.elapsed().as_secs_f64() * 1000., changed));
+            self.rows.push((
+                t,
+                trace.elapsed().as_secs_f64() * 1000.,
+                changed,
+                stages.0,
+                stages.1,
+                stages.2,
+                stages.3,
+                w,
+                h,
+            ));
             if !self.wrote && changed {
                 self.wrote = true;
                 if let Some(path) = &self.marker {
@@ -383,9 +436,11 @@ mod trial {
                 }
             }
             if t >= self.len {
-                let mut rows = String::from("elapsed_s,ui_call_ms,presented\n");
-                for (t, c, v) in &self.rows {
-                    rows += &format!("{t:.6},{c:.6},{v}\n");
+                let mut rows = String::from(
+                    "elapsed_s,ui_call_ms,presented,ui_ms,tess_ms,raster_ms,present_ms,w,h\n",
+                );
+                for (t, c, v, a, b2, c2, d2, w, h) in &self.rows {
+                    rows += &format!("{t:.6},{c:.6},{v},{a:.3},{b2:.3},{c2:.3},{d2:.3},{w},{h}\n");
                 }
                 let _ = std::fs::write(&self.file, rows);
                 return true;
