@@ -23,9 +23,9 @@ thread_local! { static ICONS:RefCell<BTreeMap<u16,Icon>>=const{RefCell::new(BTre
 // give the shell the next larger one rather than enlarging a smaller bitmap.
 fn frame(data: &[u8], want: u16) -> Option<(u16, &[u8])> {
     let count = u16::from_le_bytes(data.get(4..6)?.try_into().ok()?) as usize;
-    let entries = data.get(6..6 + count * 16)?;
+    let (entries, _) = data.get(6..6 + count * 16)?.as_chunks::<16>();
     entries
-        .chunks_exact(16)
+        .iter()
         .filter_map(|e| {
             let n = if e[0] == 0 { 256 } else { u16::from(e[0]) };
             let off = u32::from_le_bytes(e[12..16].try_into().ok()?) as usize;
@@ -55,7 +55,7 @@ pub(super) fn get(d: u32, big: bool) -> Option<wm::HICON> {
                 unsafe {
                     wm::LoadImageW(
                         Some(m.into()),
-                        windows::core::PCWSTR(1_usize as *const u16),
+                        windows::core::PCWSTR(std::ptr::without_provenance(1)),
                         wm::IMAGE_ICON,
                         sz,
                         sz,

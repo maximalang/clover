@@ -445,11 +445,6 @@ impl Drop for Tray {
 
 /// Порт и пароль-ключ живого движка из clover.toml рядом с окном (или выше по дереву).
 fn read_clover_toml() -> Option<(u16, String)> {
-    let q = |v: &str| -> Option<String> {
-        let a = v.find('"')?;
-        let b = v[a + 1..].find('"')?;
-        Some(v[a + 1..a + 1 + b].to_string())
-    };
     let mut cands: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(v) = std::env::var("CLOVER_TOML") {
         cands.push(v.into());
@@ -472,26 +467,30 @@ fn read_clover_toml() -> Option<(u16, String)> {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
         };
-        let (mut port, mut pw) = (None, None);
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('#') {
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            match k.trim() {
-                "port" => port = v.trim().parse::<u16>().ok(),
-                "password" => pw = q(v),
-                _ => {}
-            }
-        }
-        if let Some(port) = port {
-            return Some((port, pw.unwrap_or_default()));
+        if let Some(api) = parse_desktop_api(&text) {
+            return Some(api);
         }
     }
     None
+}
+
+/// Read only the desktop endpoint's top-level fields, never table-local names.
+fn parse_desktop_api(text: &str) -> Option<(u16, String)> {
+    #[derive(Deserialize)]
+    struct ApiFields {
+        port: Option<u16>,
+        password: Option<String>,
+    }
+
+    let fields: ApiFields = toml::from_str(text).ok()?;
+    // Do not mistake unrelated ancestor tables for desktop API configuration.
+    if fields.port.is_none() && fields.password.is_none() {
+        return None;
+    }
+    Some((
+        fields.port.unwrap_or_else(clover::config::default_port),
+        fields.password.unwrap_or_default(),
+    ))
 }
 
 const ICON128: &[u8] = include_bytes!("../assets/icon128.rgba");
@@ -3668,6 +3667,31 @@ fn run_gl(vb: egui::ViewportBuilder) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_api_reads_only_root_settings_as_toml() {
+        let text = r#"
+port = 40101 # local API
+password = 'root#fixture' # a literal, not a comment
+[[fixture]]
+port = 40102
+password = "nested-fixture"
+"#;
+        assert_eq!(
+            parse_desktop_api(text),
+            Some((40101, "root#fixture".into()))
+        );
+        assert_eq!(
+            parse_desktop_api("port = 40101"),
+            Some((40101, String::new()))
+        );
+        assert_eq!(
+            parse_desktop_api("password = 'root-only'"),
+            Some((clover::config::default_port(), "root-only".into()))
+        );
+        assert!(parse_desktop_api("[fixture]\nport = 40102").is_none());
+        assert!(parse_desktop_api("port = 65536").is_none());
+    }
+
     #[test]
     fn refresh_button_queues_one_check_and_shows_completion() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
