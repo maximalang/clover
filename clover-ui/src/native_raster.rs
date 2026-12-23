@@ -281,7 +281,7 @@ fn paint(
     mesh: &Mesh,
     scratch: &mut Vec<Axis>,
 ) -> Result<(), String> {
-    if !mesh.is_valid() || mesh.indices.len() % 3 != 0 {
+    if !mesh.is_valid() || !mesh.indices.len().is_multiple_of(3) {
         return Err("invalid native triangle indices".into());
     }
     let vs = &mesh.vertices;

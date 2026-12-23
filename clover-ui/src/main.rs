@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! clover — окно без рамки и фона: символьные лепестки, подложка ровно под символами.
+mod brand_icons;
 mod contours;
 #[allow(dead_code)] // generated artwork includes unused reference metrics
 mod data;
@@ -11,10 +12,7 @@ mod native_surface;
     allow(dead_code)
 )]
 mod update_control;
-use std::{
-    os::windows::ffi::OsStrExt,
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -80,12 +78,16 @@ fn taskbar_created_msg() -> u32 {
     })
 }
 
-/// Перерегистрировать иконку трея (после перезапуска explorer).
-fn tray_readd(hwnd: HWND) {
+// Shell_NotifyIcon copies the image; retain our shared HICON for HWND/Explorer.
+fn tray_notify(hwnd: HWND, add: bool) -> bool {
     use windows::Win32::UI::{Shell as sh, WindowsAndMessaging as wm};
-    let ic = TRAY_ICON.load(Ordering::Relaxed);
-    if ic == 0 {
-        return;
+    let Some(icon) = brand_icons::get(brand_icons::tray_dpi(hwnd), false)
+        .or_else(|| unsafe { wm::LoadIconW(None, wm::IDI_APPLICATION) }.ok())
+    else {
+        return false;
+    };
+    if !add && TRAY_ICON.load(Ordering::Relaxed) == icon.0 as isize {
+        return true;
     }
     let mut nid = sh::NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
@@ -93,13 +95,17 @@ fn tray_readd(hwnd: HWND) {
         uID: 1,
         uFlags: sh::NIF_ICON | sh::NIF_MESSAGE | sh::NIF_TIP,
         uCallbackMessage: WM_TRAY_CB,
-        hIcon: wm::HICON(ic as *mut core::ffi::c_void),
+        hIcon: icon,
         ..Default::default()
     };
     let tip: Vec<u16> = "clover".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
-    let ok = unsafe { sh::Shell_NotifyIconW(sh::NIM_ADD, &nid) }.as_bool();
-    tray_log(&format!("tray readd after TaskbarCreated ok={ok}"));
+    let ok = unsafe { sh::Shell_NotifyIconW(if add { sh::NIM_ADD } else { sh::NIM_MODIFY }, &nid) }
+        .as_bool();
+    if ok {
+        TRAY_ICON.store(icon.0 as isize, Ordering::Relaxed);
+    }
+    ok
 }
 
 fn tray_log(m: &str) {
@@ -166,6 +172,9 @@ unsafe extern "system" fn borderless_proc(
         },
     };
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            brand_icons::window(hwnd, (wp.0 & 0xffff) as u32);
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST => {
             let px = (lp.0 as u16 as i16) as i32;
             let py = ((lp.0 >> 16) as u16 as i16) as i32;
@@ -326,7 +335,13 @@ unsafe extern "system" fn tray_wndproc(
                 windows::Win32::Foundation::LRESULT(0)
             }
             m if m == taskbar_created_msg() => {
-                tray_readd(hwnd);
+                if tray_notify(hwnd, true) {
+                    let _ = tray_notify(hwnd, false);
+                }
+                windows::Win32::Foundation::LRESULT(0)
+            }
+            wm::WM_SETTINGCHANGE | wm::WM_DISPLAYCHANGE | wm::WM_DPICHANGED => {
+                let _ = tray_notify(hwnd, false);
                 windows::Win32::Foundation::LRESULT(0)
             }
             wm::WM_COMMAND => {
@@ -355,16 +370,12 @@ unsafe extern "system" fn tray_wndproc(
 
 struct Tray {
     hwnd: HWND,
-    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
 }
 
 impl Tray {
     fn new(ctx: &egui::Context, main: HWND) -> Option<Self> {
         use windows::{
-            Win32::{
-                System::LibraryLoader::GetModuleHandleW,
-                UI::{Shell as sh, WindowsAndMessaging as wm},
-            },
+            Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging as wm},
             core::w,
         };
         let hinst = unsafe { GetModuleHandleW(None) }.ok()?;
@@ -396,54 +407,10 @@ impl Tray {
             )
         }
         .ok()?;
-        // иконка: пишем icon.ico в профиль и просим у Windows HICON
-        let icon = {
-            let mut ic = None;
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .map(|p| p.join("clover"))
-            {
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join("icon.ico");
-                if std::fs::write(&path, ICON_ICO).is_ok() {
-                    let wide: Vec<u16> = path
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    if let Ok(h) = unsafe {
-                        wm::LoadImageW(
-                            Some(hinstance),
-                            windows::core::PCWSTR(wide.as_ptr()),
-                            wm::IMAGE_ICON,
-                            64,
-                            64,
-                            wm::LR_LOADFROMFILE,
-                        )
-                    } {
-                        ic = Some(wm::HICON(h.0));
-                    }
-                }
-            }
-            ic.unwrap_or_else(|| unsafe {
-                wm::LoadIconW(None, wm::IDI_APPLICATION).unwrap_or_default()
-            })
-        };
-        let mut nid = sh::NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<sh::NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: sh::NIF_ICON | sh::NIF_MESSAGE | sh::NIF_TIP,
-            uCallbackMessage: WM_TRAY_CB,
-            hIcon: icon,
-            ..Default::default()
-        };
-        let tip: Vec<u16> = "clover".encode_utf16().collect();
-        nid.szTip[..tip.len()].copy_from_slice(&tip);
-        let ok = unsafe { sh::Shell_NotifyIconW(sh::NIM_ADD, &nid) }.as_bool();
+        let ok = tray_notify(hwnd, true);
         if ok {
-            TRAY_ICON.store(icon.0 as isize, Ordering::Relaxed);
-        }
+            let _ = tray_notify(hwnd, false);
+        } // Now the shell has a tray location.
         if !ok {
             unsafe {
                 let _ = wm::DestroyWindow(hwnd);
@@ -455,7 +422,7 @@ impl Tray {
             g.0 = main.0 as isize;
             g.1 = Some(ctx.clone());
         }
-        Some(Self { hwnd, icon })
+        Some(Self { hwnd })
     }
 }
 
@@ -470,7 +437,7 @@ impl Drop for Tray {
         };
         unsafe {
             let _ = sh::Shell_NotifyIconW(sh::NIM_DELETE, &nid);
-            let _ = wm::DestroyIcon(self.icon);
+            TRAY_ICON.store(0, Ordering::Relaxed);
             let _ = wm::DestroyWindow(self.hwnd);
         }
     }
@@ -1241,6 +1208,7 @@ impl Clover {
                 let _ =
                     windows::Win32::UI::Shell::SetWindowSubclass(h, Some(borderless_proc), 1, 0);
             }
+            brand_icons::window(h, brand_icons::window_dpi(h));
             sync_tray_window(h);
         }
         // Свой трей: Shell_NotifyIconW на скрытом окне. Левая кнопка открывает

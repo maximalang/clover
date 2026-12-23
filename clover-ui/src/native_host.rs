@@ -156,17 +156,17 @@ impl Host {
         }
         u.first = false;
         #[cfg(test)]
-        if let Some(q) = &mut self.trial {
-            if q.after(
+        if let Some(q) = &mut self.trial
+            && q.after(
                 trace,
                 changed,
                 pixels,
                 size.width,
                 size.height,
                 &mut self.due,
-            ) {
-                el.exit();
-            }
+            )
+        {
+            el.exit();
         }
         Ok(())
     }
