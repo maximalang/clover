@@ -230,4 +230,27 @@ impl ClaudeWebState {
             })
             .ok()
     }
+
+    /// Bootstraps one cookie on its own, to learn who it belongs to.
+    ///
+    /// Called when an account is added: `api/bootstrap` carries the address and
+    /// the plan, and [`Self::bootstrap`] records both, so the accounts panel can
+    /// show them before the account's first turn. A dead cookie or a site error
+    /// leaves the account as it was — adding an account never waits on the site.
+    pub async fn probe_cookie(handle: CookiePool, cookie: CookieStatus) {
+        let mut state = Self::new(handle);
+        state.cookie = Some(cookie.clone());
+        state.proxy.clone_from(&CLEWDR_CONFIG.load().wreq_proxy);
+        state.endpoint = CLEWDR_CONFIG.load().endpoint();
+        let seed = cookie.cookie.to_string();
+        let Ok(client) = Self::build_client(state.proxy.as_ref(), &seed) else {
+            return;
+        };
+        state.client = client;
+        let Ok(header) = HeaderValue::from_str(&seed) else {
+            return;
+        };
+        state.cookie_header_value = header;
+        let _ = state.bootstrap().await;
+    }
 }

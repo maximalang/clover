@@ -712,8 +712,14 @@ enum View {
 #[derive(Clone)]
 struct Acc {
     name: String,
-    email: String,
-    plan: &'static str,
+    /// «настроен», «пауза», «нет маршрута», «нужен вход» — what the row says
+    /// when this account cannot take a turn right now.
+    status: &'static str,
+    /// The address the site reported; `None` until a probe learns one.
+    email: Option<String>,
+    /// The plan the site reported (`Plus`, `Pro`, `Max 20x`, `Free`); `None`
+    /// when no probe could tell.
+    subscription: Option<String>,
     checked: bool,
 }
 
@@ -2042,10 +2048,18 @@ fn draw_card(
                     f_lbl.clone(),
                     if sel { ink } else { dim2 },
                 );
+                // A working account shows its plan; one that cannot answer right
+                // now says why instead — its plan stays in the detail block below.
+                let a = &s.accs[idx];
+                let side = if a.checked {
+                    or_dash(a.subscription.as_deref())
+                } else {
+                    a.status
+                };
                 p.text(
                     Pos2::new(right, y(row) + xf.s(2.5)),
                     Align2::RIGHT_TOP,
-                    s.accs[idx].plan,
+                    side,
                     f_sm.clone(),
                     if sel { dim2 } else { faint },
                 );
@@ -2055,9 +2069,9 @@ fn draw_card(
                 ));
             }
             if let Some(a) = s.accs.get(s.acc) {
-                let email: String = a.email.chars().take(20).collect();
-                line(5, "статус", &email, if a.checked { ink } else { dim2 });
-                line(6, "тариф", a.plan, dim2);
+                let email = clip(or_dash(a.email.as_deref()), 22);
+                line(5, "почта", &email, if a.checked { ink } else { dim2 });
+                line(6, "подписка", or_dash(a.subscription.as_deref()), dim2);
             }
             let editing = edit.filter(|e| e.i == i && matches!(e.kind, EditKind::AccRename));
             if let Some(e) = editing {
@@ -3596,6 +3610,21 @@ fn cooldown_label(seconds: u64) -> Option<String> {
     }
 }
 
+/// A field no probe ever filled is shown as a dash, never as a guess.
+fn or_dash(value: Option<&str>) -> &str {
+    value.unwrap_or("—")
+}
+
+/// Long values are cut with an ellipsis so they cannot run into the leader dots.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn account_row(row: &serde_json::Value) -> Option<Acc> {
     let status = row["status"].as_str()?;
     let checked = matches!(status, "free" | "advanced" | "valid" | "configured");
@@ -3605,19 +3634,19 @@ fn account_row(row: &serde_json::Value) -> Option<Acc> {
         _ if checked => "настроен",
         _ => "нужен вход",
     };
-    let plan = match row["tier"].as_str().unwrap_or(status) {
-        "advanced" => "платный",
-        "free" => "free",
-        "basic" => "basic",
-        "super" => "super",
-        "heavy" => "heavy",
-        _ => "—",
+    let real = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     };
     Some(Acc {
         name: row["id"].as_str()?.to_owned(),
-        email: title.into(),
+        status: title,
+        email: real(&row["email"]),
+        subscription: real(&row["subscription"]),
         checked,
-        plan,
     })
 }
 
@@ -3996,8 +4025,32 @@ password = "nested-fixture"
         assert!(account_row(&serde_json::json!({})).is_none());
         let a = account_row(&serde_json::json!({"id":"a","status":"exhausted"})).unwrap();
         assert!(!a.checked);
-        assert_eq!(a.email, "пауза");
-        assert_eq!(a.plan, "—");
+        assert_eq!(a.status, "пауза");
+        assert_eq!(a.email, None, "no address was reported, none is invented");
+        assert_eq!(a.subscription, None);
+        assert_eq!(or_dash(a.email.as_deref()), "—");
+        assert_eq!(or_dash(a.subscription.as_deref()), "—");
+        // Nulls and blanks from the engine are the same absence of a signal.
+        let blank = account_row(&serde_json::json!({
+            "id":"c","status":"valid","email":null,"subscription":"  "
+        }))
+        .unwrap();
+        assert!(blank.checked);
+        assert_eq!(blank.email, None);
+        assert_eq!(blank.subscription, None);
+        // What the site reported is shown as it was reported.
+        let real = account_row(&serde_json::json!({
+            "id":"b","status":"advanced","email":"a@b.test","subscription":"Plus"
+        }))
+        .unwrap();
+        assert_eq!(real.email.as_deref(), Some("a@b.test"));
+        assert_eq!(real.subscription.as_deref(), Some("Plus"));
+        assert_eq!(or_dash(real.subscription.as_deref()), "Plus");
+        assert_eq!(
+            clip("verylongaddress@example.test", 22),
+            "verylongaddress@examp…"
+        );
+        assert_eq!(clip("short@x.y", 22), "short@x.y");
     }
     #[test]
     fn generated_keys_use_requested_hex_length() {

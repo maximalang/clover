@@ -55,6 +55,27 @@ pub struct AccountView {
     /// Egress proxy this account leaves through; absent when it goes direct.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress: Option<String>,
+    /// The address the site reported for this account, `null` until a probe
+    /// learned one. Read from the profile book, so listing never calls the site.
+    pub email: Option<String>,
+    /// The plan the site reported, readable (`Plus`, `Pro`, `Max 20x`, `Free`);
+    /// `null` when no probe could tell.
+    pub subscription: Option<String>,
+}
+
+/// The email and plan the last probe learned for one account; `None` for both
+/// when no probe ever described it.
+fn described(leaf: &str, credential: &str) -> (Option<String>, Option<String>) {
+    let profile = crate::services::account_profile::of(leaf, credential);
+    (profile.email, profile.subscription)
+}
+
+/// Whether adding an account may also ask the site who it belongs to.
+///
+/// Unit tests and `no_fs` runs never reach a provider: the profile then fills
+/// in on the first real probe instead.
+fn may_probe() -> bool {
+    !cfg!(test) && !CLEWDR_CONFIG.load().no_fs
 }
 
 /// Request body for adding an account.
@@ -131,54 +152,69 @@ pub fn accounts_value(pool: &CookiePool) -> Value {
     let grok: Vec<AccountView> = config
         .grok_accounts
         .iter()
-        .map(|account| AccountView {
-            provider: "grok",
-            id: account.display_name().to_string(),
-            label: account.display_name().to_string(),
-            status: crate::providers::grok::chat::account_status(&account.cookie).to_string(),
-            tier: Some(account.tier.as_str()),
-            profile: account.pinned_profile().map(str::to_string),
-            egress: account.egress.clone(),
+        .map(|account| {
+            let (email, subscription) = described("grok", &account.cookie_header());
+            AccountView {
+                provider: "grok",
+                id: account.display_name().to_string(),
+                label: account.display_name().to_string(),
+                status: crate::providers::grok::chat::account_status(&account.cookie).to_string(),
+                tier: Some(account.tier.as_str()),
+                profile: account.pinned_profile().map(str::to_string),
+                egress: account.egress.clone(),
+                email,
+                subscription,
+            }
         })
         .collect();
     let gemini: Vec<AccountView> = config
         .gemini_accounts
         .iter()
-        .map(|account| AccountView {
-            provider: "gemini",
-            id: account.display_name().to_string(),
-            label: account.display_name().to_string(),
-            // `free`/`advanced` is the only status a Gemini account has until a
-            // request proves something else.
-            status: crate::providers::shared::availability::status(
-                "gemini",
-                &account.cookie,
-                if account.advanced { "advanced" } else { "free" },
-            )
-            .to_string(),
-            tier: None,
-            profile: None,
-            egress: account.egress.clone(),
+        .map(|account| {
+            let (email, subscription) = described("gemini", &account.cookie);
+            AccountView {
+                provider: "gemini",
+                id: account.display_name().to_string(),
+                label: account.display_name().to_string(),
+                // `free`/`advanced` is the only status a Gemini account has until a
+                // request proves something else.
+                status: crate::providers::shared::availability::status(
+                    "gemini",
+                    &account.cookie,
+                    if account.advanced { "advanced" } else { "free" },
+                )
+                .to_string(),
+                tier: None,
+                profile: None,
+                egress: account.egress.clone(),
+                email,
+                subscription,
+            }
         })
         .collect();
     let chatgpt: Vec<AccountView> = config
         .chatgpt_accounts
         .iter()
-        .map(|account| AccountView {
-            provider: "chatgpt",
-            id: account.display_name().to_string(),
-            label: account.display_name().to_string(),
-            // `free`/`advanced` is the only status an account has until a turn proves
-            // something else, exactly as on the Gemini leaf.
-            status: crate::providers::shared::availability::status(
-                "chatgpt",
-                &account.cookie,
-                if account.advanced { "advanced" } else { "free" },
-            )
-            .to_string(),
-            tier: None,
-            profile: None,
-            egress: account.egress.clone(),
+        .map(|account| {
+            let (email, subscription) = described("chatgpt", &account.cookie);
+            AccountView {
+                provider: "chatgpt",
+                id: account.display_name().to_string(),
+                label: account.display_name().to_string(),
+                // `free`/`advanced` is the only status an account has until a turn proves
+                // something else, exactly as on the Gemini leaf.
+                status: crate::providers::shared::availability::status(
+                    "chatgpt",
+                    &account.cookie,
+                    if account.advanced { "advanced" } else { "free" },
+                )
+                .to_string(),
+                tier: None,
+                profile: None,
+                egress: account.egress.clone(),
+                email,
+                subscription,
+            }
         })
         .collect();
     drop(config);
@@ -411,6 +447,7 @@ pub async fn api_delete_account(
 
 fn view_of_claude(cookie: &CookieStatus, status: &str) -> AccountView {
     let redacted = cookie.cookie.redacted();
+    let (email, subscription) = described("claude", &cookie.cookie);
     AccountView {
         provider: "claude",
         id: redacted.clone(),
@@ -419,6 +456,8 @@ fn view_of_claude(cookie: &CookieStatus, status: &str) -> AccountView {
         tier: None,
         profile: None,
         egress: None,
+        email,
+        subscription,
     }
 }
 
@@ -445,10 +484,22 @@ async fn add_claude(
         info!("account added: claude {}", parsed.redacted());
     }
     pool.submit(CookieStatus {
-        cookie: parsed,
+        cookie: parsed.clone(),
         ..Default::default()
     });
     persist(pool).await?;
+    // The accounts panel shows the address and plan bootstrap names; asking the
+    // site right away means they appear before the account's first turn.
+    if may_probe() {
+        let handle = pool.clone();
+        let cookie = CookieStatus {
+            cookie: parsed,
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            crate::claude_web_state::ClaudeWebState::probe_cookie(handle, cookie).await;
+        });
+    }
     Ok((StatusCode::CREATED, Json(json!({ "account": view }))))
 }
 
@@ -507,6 +558,14 @@ async fn add_grok(
         "account added: grok ({label}) profile={}",
         candidate.pinned_profile().unwrap_or("default")
     );
+    // The session endpoint names the account's email; asking right away means the
+    // panel shows it before the account's first turn.
+    if may_probe() {
+        tokio::spawn(crate::providers::grok::chat::refresh_identity(
+            label.clone(),
+        ));
+    }
+    let (email, subscription) = described("grok", &candidate.cookie_header());
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -518,6 +577,8 @@ async fn add_grok(
                 tier: Some(candidate.tier.as_str()),
                 profile: candidate.pinned_profile().map(str::to_string),
                 egress: candidate.egress.clone(),
+                email,
+                subscription,
             }
         })),
     ))
@@ -603,14 +664,15 @@ async fn add_gemini(
         advanced: body.advanced,
     };
     // Refuse here, with the missing cookie named, rather than on the first request.
-    crate::providers::gemini::web::Session {
+    let session = crate::providers::gemini::web::Session {
         label: candidate.display_name().to_string(),
         cookie: candidate.cookie.clone(),
         auth_user: candidate.auth_user.clone(),
         egress: candidate.egress.clone(),
-    }
-    .validate()
-    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    };
+    session
+        .validate()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
     let config = CLEWDR_CONFIG.load();
     let mut accounts = config.gemini_accounts.clone();
@@ -636,7 +698,12 @@ async fn add_gemini(
         "account added: gemini ({label}) advanced={}",
         candidate.advanced
     );
-
+    // The app page names the signed-in address; reading it now means the panel
+    // shows it before the account's first turn.
+    if may_probe() {
+        tokio::spawn(async move { session.probe().await });
+    }
+    let (email, subscription) = described("gemini", &candidate.cookie);
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -648,6 +715,8 @@ async fn add_gemini(
                 tier: None,
                 profile: None,
                 egress: candidate.egress.clone(),
+                email,
+                subscription,
             }
         })),
     ))
@@ -741,6 +810,7 @@ async fn add_chatgpt(
         probe.email.as_deref().unwrap_or("<not reported>")
     );
 
+    let (email, subscription) = described("chatgpt", &candidate.cookie);
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -752,6 +822,8 @@ async fn add_chatgpt(
                 tier: None,
                 profile: None,
                 egress: candidate.egress.clone(),
+                email,
+                subscription,
             },
             "email": probe.email,
         })),
@@ -891,6 +963,26 @@ mod tests {
             "the response leaked the session: {encoded}"
         );
         assert!(encoded.contains("chars)"), "{encoded}");
+    }
+
+    #[test]
+    fn every_account_view_carries_email_and_subscription_even_when_unknown() {
+        let view = view_of_claude(
+            &CookieStatus {
+                cookie: parse_claude_cookie(&session_key()).expect("cookie"),
+                ..Default::default()
+            },
+            "valid",
+        );
+        let encoded = serde_json::to_value(&view).expect("json");
+        assert!(
+            encoded.get("email").is_some_and(Value::is_null),
+            "{encoded}"
+        );
+        assert!(
+            encoded.get("subscription").is_some_and(Value::is_null),
+            "{encoded}"
+        );
     }
 
     #[test]

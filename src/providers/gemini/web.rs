@@ -28,9 +28,12 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
-use crate::providers::{
-    gemini::{error::GeminiError, models::GeminiModel},
-    shared::{availability, completion::Piece},
+use crate::{
+    providers::{
+        gemini::{error::GeminiError, models::GeminiModel},
+        shared::{availability, completion::Piece},
+    },
+    services::account_profile,
 };
 
 /// The site root.
@@ -210,6 +213,10 @@ impl Session {
                 detail: format!("cannot read the gemini page body: {error}"),
             })?;
 
+        // The page names the signed-in address; that is the only identity signal
+        // the site gives without an extra RPC, so the panel's email comes from here.
+        account_profile::record("gemini", &self.cookie, page_email(&page).as_deref(), None);
+
         let bl = bl_pattern()
             .find(&page)
             .map(|found| found.as_str().to_string());
@@ -250,6 +257,21 @@ impl Session {
     /// Panics if the cache lock was poisoned by a panic while it was held.
     pub fn forget_params(label: &str) {
         PARAMS.write().expect("params lock").remove(label);
+    }
+
+    /// Reads who the account is from the same app page a turn uses.
+    ///
+    /// Called when an account is added: the page names the signed-in address and
+    /// [`Self::params`] records it, so the panel has it before the first turn. A
+    /// dead cookie or a site error leaves the account exactly as it was.
+    pub async fn probe(&self) {
+        if self.validate().is_err() {
+            return;
+        }
+        let Ok(client) = client_for(self.egress.as_deref()) else {
+            return;
+        };
+        let _ = self.params(&client, false).await;
     }
 
     /// Sends one prompt and returns the finished answer.
@@ -532,6 +554,46 @@ fn bl_pattern() -> &'static Regex {
     &RE
 }
 
+/// The signed-in address the app page carries in its bootstrap data.
+fn email_pattern() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""oPEP7c":"([^"]+)""#).expect("email pattern"));
+    &RE
+}
+
+/// The address the app page names, with the page's JavaScript escapes decoded.
+///
+/// Only something that really looks like an address is taken: a page that
+/// carries the key but a placeholder is not a signal about the account.
+fn page_email(page: &str) -> Option<String> {
+    let found = email_pattern().captures(page)?.get(1)?.as_str();
+    let email = decode_js_escapes(found);
+    let email = email.trim();
+    (email.contains('@')).then(|| email.to_string())
+}
+
+/// Decodes the page's `\uXXXX` escapes, leaving every other character alone.
+fn decode_js_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("\\u") {
+        out.push_str(&rest[..start]);
+        let decoded = rest
+            .get(start + 2..start + 6)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        if let Some(character) = decoded {
+            out.push(character);
+            rest = &rest[start + 6..];
+        } else {
+            out.push_str("\\u");
+            rest = &rest[start + 2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn at_pattern() -> &'static Regex {
     static RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\"SNlM0e\":\"([^\"]+)\""#).expect("at pattern"));
@@ -701,6 +763,18 @@ mod tests {
         let raw = r#")]}'\n\n[["wrb.fr",null,null,null,null,[9,null,[["type.googleapis.com/x.BardErrorInfo",[1097,null,"refused"]]]]]]"#;
         let error = parse_answer(raw).expect_err("must fail");
         assert!(error.to_string().contains("1097"), "{error}");
+    }
+
+    #[test]
+    fn the_signed_in_address_is_read_from_the_app_page() {
+        let page = r#"<html>WIZ_global_data = {"SNlM0e":"tok","cfb2h":"boq_gemini-web-uiserver_20260101.01_p0","oPEP7c":"owner@example.test"};</html>"#;
+        assert_eq!(page_email(page).as_deref(), Some("owner@example.test"));
+        // The page escapes the `@` in some builds; the address is the same.
+        let escaped = r#"{"oPEP7c":"owner\u0040example.test"}"#;
+        assert_eq!(page_email(escaped).as_deref(), Some("owner@example.test"));
+        // A page without a real address is not a signal about the account.
+        assert_eq!(page_email(r#"{"oPEP7c":""}"#), None);
+        assert_eq!(page_email(r#"{"cfb2h":"x"}"#), None);
     }
 
     #[test]

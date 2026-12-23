@@ -31,10 +31,13 @@ use wreq::{
 };
 use wreq_util::Profile;
 
-use crate::providers::grok::{
-    error::GrokError,
-    state::AccountSlot,
-    stream::{Frame, parse_frame},
+use crate::{
+    providers::grok::{
+        error::GrokError,
+        state::AccountSlot,
+        stream::{Frame, parse_frame},
+    },
+    services::account_profile,
 };
 
 /// Origin sent with the handshake.
@@ -594,7 +597,25 @@ pub async fn resolve_user_id(
         .map_err(|error| GrokError::Transport {
             detail: format!("auth session body: {error}"),
         })?;
-    parse_user_id(&body)
+    let id = parse_user_id(&body)?;
+    // The same answer names the signed-in address, so the accounts panel has it
+    // without a request of its own.
+    account_profile::record("grok", cookie, session_email(&body).as_deref(), None);
+    Ok(id)
+}
+
+/// Extracts the signed-in address from `/api/auth/session`.
+///
+/// The endpoint has answered with the address at `session.email`, `user.email`
+/// and top-level `email`; the first non-empty one is the account's own address.
+fn session_email(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    ["/session/email", "/user/email", "/email"]
+        .into_iter()
+        .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|email| !email.is_empty())
+        .map(str::to_string)
 }
 
 /// Extracts the account id from `/api/auth/session`.
@@ -752,6 +773,30 @@ mod tests {
         assert_eq!(parse_user_id(r#"{"user":{"id":"u-2"}}"#).unwrap(), "u-2");
         assert_eq!(parse_user_id(r#"{"userId":"u-3"}"#).unwrap(), "u-3");
         assert_eq!(parse_user_id(r#"{"sub":"u-4"}"#).unwrap(), "u-4");
+    }
+
+    #[test]
+    fn the_session_names_the_signed_in_address() {
+        // The endpoint answers the address at more than one level; any of them
+        // is the account's own, and a session without one says nothing.
+        assert_eq!(
+            session_email(r#"{"session":{"userId":"u-1","email":"one@example.test"}}"#).as_deref(),
+            Some("one@example.test")
+        );
+        assert_eq!(
+            session_email(r#"{"user":{"email":" two@example.test "}}"#).as_deref(),
+            Some("two@example.test")
+        );
+        assert_eq!(
+            session_email(r#"{"email":"three@example.test"}"#).as_deref(),
+            Some("three@example.test")
+        );
+        assert_eq!(
+            session_email(r#"{"session":{"userId":"u-1","email":"  "},"user":{"email":""}}"#),
+            None
+        );
+        assert_eq!(session_email("{}"), None);
+        assert_eq!(session_email("<html>"), None);
     }
 
     #[test]

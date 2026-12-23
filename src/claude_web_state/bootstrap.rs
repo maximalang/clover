@@ -9,6 +9,7 @@ use crate::{
     claude_web_state::ClaudeWebState,
     config::{CLEWDR_CONFIG, Reason},
     error::{CheckClaudeErr, ClewdrError, WreqSnafu},
+    services::account_profile,
     utils::print_out_json,
 };
 
@@ -62,20 +63,26 @@ impl ClaudeWebState {
                 .ok_or(ClewdrError::UnexpectedNone {
                     msg: "Failed to get memberships from bootstrap",
                 })?;
-        let boot_acc_info = memberships
+        let membership = memberships
             .iter()
             .find(|m| {
                 m["organization"]["capabilities"]
                     .as_array()
                     .is_some_and(|c| c.iter().any(|c| c.as_str() == Some("chat")))
             })
-            .and_then(|m| m["organization"].as_object())
             .ok_or(ClewdrError::UnexpectedNone {
                 msg: "Failed to find a valid organization in bootstrap",
             })?;
+        let boot_acc_info =
+            membership["organization"]
+                .as_object()
+                .ok_or(ClewdrError::UnexpectedNone {
+                    msg: "Failed to find a valid organization in bootstrap",
+                })?;
         let email = bootstrap["account"]["email_address"]
             .as_str()
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|email| !email.is_empty());
         self.capabilities = boot_acc_info["capabilities"]
             .as_array()
             .map(|a| {
@@ -85,6 +92,14 @@ impl ClaudeWebState {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // What the panel shows for this account: the address the bootstrap names
+        // and the plan its organization is on. Recorded before the free-skip so
+        // a free account is described too; an answer without them records nothing.
+        let subscription =
+            subscription_from_bootstrap(&self.capabilities, &bootstrap["account"], membership);
+        if let Some(cookie) = &self.cookie {
+            account_profile::record("claude", &cookie.cookie, email, subscription.as_deref());
+        }
         if !self.is_pro() && CLEWDR_CONFIG.load().skip_non_pro {
             return Err(Reason::Free.into());
         }
@@ -93,7 +108,7 @@ impl ClaudeWebState {
             w,
             "[{}]\nemail: {}\ncapabilities: {}",
             self.cookie.as_ref().unwrap().cookie.mask().green(),
-            email.blue(),
+            email.unwrap_or_default().blue(),
             self.capabilities.join(", ").blue()
         )?;
 
@@ -238,5 +253,273 @@ impl ClaudeWebState {
             return Err(Reason::NormalPro.into());
         }
         Ok(())
+    }
+}
+
+/// The plan a Claude account is on, from the fields `api/bootstrap` answers
+/// with.
+///
+/// The organization's `capabilities` name the plan (`claude_max`, `claude_pro`,
+/// and `raven` with a `raven_type` for the Team and Enterprise plans); the
+/// `rate_limit_tier` field carries the Max multiplier (`default_claude_max_20x`);
+/// a `seat_tier` names a plan when the capabilities do not. `Free` is the answer
+/// only for an organization whose capability list is there and names no plan at
+/// all.
+#[must_use]
+pub fn subscription_from_bootstrap(
+    capabilities: &[String],
+    account: &Value,
+    membership: &Value,
+) -> Option<String> {
+    let organization = membership.get("organization");
+    let rate_limit_tier = field(membership, "rate_limit_tier")
+        .or_else(|| organization.and_then(|org| field(org, "rate_limit_tier")))
+        .or_else(|| field(account, "rate_limit_tier"));
+    let seat_tier = field(membership, "seat_tier").or_else(|| field(account, "seat_tier"));
+    let raven_type = organization.and_then(|org| field(org, "raven_type"));
+    subscription_of(capabilities, rate_limit_tier, raven_type, seat_tier)
+}
+
+/// A string field of a bootstrap object, trimmed; absent and blank both mean
+/// "the site did not say".
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|found| !found.is_empty())
+}
+
+/// The plan as the site names it, from the capability list and tier fields.
+///
+/// `rate_limit_tier` refines a Max account with its multiplier (`Max 20x`) and
+/// answers on its own when the capabilities do not name a plan; the codename
+/// `raven` in it says nothing about the plan and yields nothing.
+#[must_use]
+pub fn subscription_of(
+    capabilities: &[String],
+    rate_limit_tier: Option<&str>,
+    raven_type: Option<&str>,
+    seat_tier: Option<&str>,
+) -> Option<String> {
+    let caps: Vec<String> = capabilities
+        .iter()
+        .map(|capability| capability.trim().to_ascii_lowercase())
+        .collect();
+    let has = |needle: &str| caps.iter().any(|capability| capability == needle);
+    let contains = |needle: &str| caps.iter().any(|capability| capability.contains(needle));
+    let plan = if has("claude_max") || has("max") {
+        "max"
+    } else if has("claude_pro") || has("pro") {
+        "pro"
+    } else if has("claude_team") || has("team") {
+        "team"
+    } else if has("raven") {
+        match raven_type.map(str::to_ascii_lowercase).as_deref() {
+            Some("enterprise") => "enterprise",
+            Some("team") => "team",
+            _ => "",
+        }
+    } else if contains("enterprise") {
+        "enterprise"
+    } else {
+        ""
+    };
+    let tier = tier_label(rate_limit_tier);
+    if plan == "max" {
+        return Some(match tier {
+            Some(label) if label.starts_with("Max") => label,
+            _ => "Max".to_string(),
+        });
+    }
+    if let Some(label) = named_plan(plan) {
+        return Some(label.to_string());
+    }
+    if let Some(label) = tier {
+        return Some(label);
+    }
+    if let Some(label) = seat_tier.and_then(seat_plan) {
+        return Some(label);
+    }
+    // A capability that says the account is on a paid plan this code cannot
+    // name — `raven` without a type, a subscription word it has never seen — is
+    // still not a free account, so nothing is claimed rather than "Free".
+    if contains("pro")
+        || contains("max")
+        || contains("enterprise")
+        || contains("team")
+        || has("raven")
+    {
+        return None;
+    }
+    caps.iter()
+        .any(|capability| capability == "chat")
+        .then(|| "Free".to_string())
+}
+
+/// The four plans a capability name can stand for.
+fn named_plan(plan: &str) -> Option<&'static str> {
+    match plan {
+        "max" => Some("Max"),
+        "pro" => Some("Pro"),
+        "team" => Some("Team"),
+        "enterprise" => Some("Enterprise"),
+        _ => None,
+    }
+}
+
+/// `default_claude_max_20x` → `Max 20x`, `default_claude_pro` → `Pro`,
+/// `default_raven_enterprise` → `Enterprise`. A value whose first meaningful
+/// word is not a plan name yields nothing rather than a made-up label.
+fn tier_label(rate_limit_tier: Option<&str>) -> Option<String> {
+    let words: Vec<String> = rate_limit_tier?
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty() && !matches!(*word, "default" | "claude" | "ai" | "raven"))
+        .map(str::to_string)
+        .collect();
+    let plan = named_plan(words.first()?)?;
+    let mut label = plan.to_string();
+    for word in &words[1..] {
+        label.push(' ');
+        label.push_str(word);
+    }
+    Some(label)
+}
+
+/// `team_standard` → `Team`: a seat tier names a plan and a seat level, and
+/// only the plan half belongs on the panel.
+fn seat_plan(seat_tier: &str) -> Option<String> {
+    let lower = seat_tier.trim().to_ascii_lowercase();
+    let plan = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|part| !part.is_empty())?;
+    named_plan(plan).map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn caps(list: &[&str]) -> Vec<String> {
+        list.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn a_personal_max_account_keeps_the_multiplier_the_site_names() {
+        let membership = json!({
+            "seat_tier": null,
+            "organization": {"capabilities": ["chat", "claude_max"], "rate_limit_tier": "default_claude_max_20x"}
+        });
+        let account = json!({"email_address": "m@example.test"});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat", "claude_max"]), &account, &membership)
+                .as_deref(),
+            Some("Max 20x")
+        );
+        let only_caps = json!({"organization": {"capabilities": ["chat", "claude_max"]}});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat", "claude_max"]), &account, &only_caps)
+                .as_deref(),
+            Some("Max")
+        );
+    }
+
+    #[test]
+    fn a_pro_account_is_read_from_its_capability() {
+        let membership = json!({"organization": {"capabilities": ["chat", "claude_pro"]}});
+        let account = json!({"email_address": "p@example.test"});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat", "claude_pro"]), &account, &membership)
+                .as_deref(),
+            Some("Pro")
+        );
+    }
+
+    #[test]
+    fn a_free_account_is_not_called_paid() {
+        let membership = json!({"organization": {"capabilities": ["chat"]}});
+        let account = json!({"email_address": "f@example.test"});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat"]), &account, &membership).as_deref(),
+            Some("Free")
+        );
+        // Nothing said at all is not an answer about the plan.
+        assert_eq!(subscription_of(&[], None, None, None), None);
+    }
+
+    #[test]
+    fn a_raven_organization_needs_its_type_to_name_the_plan() {
+        let enterprise = json!({
+            "organization": {"capabilities": ["chat", "raven"], "raven_type": "enterprise"}
+        });
+        let account = json!({});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat", "raven"]), &account, &enterprise)
+                .as_deref(),
+            Some("Enterprise")
+        );
+        let team =
+            json!({"organization": {"capabilities": ["chat", "raven"], "raven_type": "team"}});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat", "raven"]), &account, &team).as_deref(),
+            Some("Team")
+        );
+        // `raven` alone is a codename, not a plan name.
+        let untyped = json!({"organization": {"capabilities": ["chat", "raven"]}});
+        assert_eq!(
+            subscription_from_bootstrap(&caps(&["chat", "raven"]), &account, &untyped),
+            None
+        );
+        assert_eq!(
+            subscription_of(&caps(&["chat", "raven"]), Some("default_raven"), None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_seat_tier_names_the_plan_when_the_capabilities_do_not() {
+        assert_eq!(
+            subscription_of(&caps(&["chat"]), None, None, Some("team_standard")).as_deref(),
+            Some("Team")
+        );
+        assert_eq!(
+            subscription_of(&caps(&["chat"]), None, None, Some("enterprise_standard")).as_deref(),
+            Some("Enterprise")
+        );
+        // A seat level without a plan in front is not a plan.
+        assert_eq!(
+            subscription_of(&caps(&["chat"]), None, None, Some("standard")).as_deref(),
+            Some("Free")
+        );
+    }
+
+    #[test]
+    fn unknown_tier_spellings_are_not_dressed_up_as_plans() {
+        assert_eq!(tier_label(Some("default_mystery")), None);
+        assert_eq!(
+            tier_label(Some("default_claude_pro")).as_deref(),
+            Some("Pro")
+        );
+        assert_eq!(
+            tier_label(Some("default_raven_enterprise")).as_deref(),
+            Some("Enterprise")
+        );
+        assert_eq!(
+            subscription_of(
+                &caps(&["chat", "claude_pro"]),
+                Some("default_mystery"),
+                None,
+                None
+            )
+            .as_deref(),
+            Some("Pro")
+        );
+        assert_eq!(
+            subscription_of(&[], Some("default_mystery"), None, None),
+            None
+        );
     }
 }

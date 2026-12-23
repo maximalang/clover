@@ -22,9 +22,12 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::providers::{
-    chatgpt::{config::ChatgptAccount, error::ChatgptError, models::ChatgptModel, pow},
-    shared::{availability, completion::Piece},
+use crate::{
+    providers::{
+        chatgpt::{config::ChatgptAccount, error::ChatgptError, models::ChatgptModel, pow},
+        shared::{availability, completion::Piece},
+    },
+    services::account_profile,
 };
 
 /// The site root.
@@ -169,13 +172,24 @@ impl Session {
         self.validate()?;
         let client = client_for(self.egress.as_deref())?;
         let body = self.session_body(&client).await?;
+        self.remember(&body);
         Ok(Probe {
-            email: body
-                .pointer("/user/email")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            email: session_email(&body),
+            plan: session_plan(&body).map(str::to_string),
             paid: plan_is_paid(&body),
         })
+    }
+
+    /// Hands what the session answer says about the account to the profile book,
+    /// so the accounts panel can show it without asking the site again.
+    fn remember(&self, body: &Value) {
+        let plan = session_plan(body).map(plan_label);
+        account_profile::record(
+            "chatgpt",
+            &self.cookie,
+            session_email(body).as_deref(),
+            plan.as_deref(),
+        );
     }
 
     /// `GET /api/auth/session`, raw.
@@ -222,6 +236,7 @@ impl Session {
             return Ok(token.clone());
         }
         let body = self.session_body(client).await?;
+        self.remember(&body);
         let token = body
             .get("accessToken")
             .and_then(Value::as_str)
@@ -393,18 +408,44 @@ impl Session {
     }
 }
 
-/// What the session answer says about the plan.
+/// The plan the session answer names, wherever the site put it.
 ///
 /// The site moved the plan out of `user.plan_type` (snake-case) into
 /// `account.planType` (camel-case) — a plus account was being read as free because
 /// only the old path was checked. Both are accepted, plus the `snake_case` twin.
-fn plan_is_paid(body: &Value) -> bool {
+fn session_plan(body: &Value) -> Option<&str> {
     body.pointer("/account/planType")
         .or_else(|| body.pointer("/account/plan_type"))
         .or_else(|| body.pointer("/user/plan_type"))
         .or_else(|| body.pointer("/user/planType"))
         .and_then(Value::as_str)
-        .is_some_and(|plan| !plan.eq_ignore_ascii_case("free"))
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+}
+
+/// The address the session answer names for the signed-in account.
+fn session_email(body: &Value) -> Option<String> {
+    body.pointer("/user/email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_string)
+}
+
+/// The plan as a person reads it: the site's own word for the plan, with the
+/// first letter raised (`plus` → `Plus`, `pro` → `Pro`, `free` → `Free`). A plan
+/// this build has never seen keeps the site's spelling rather than a guess.
+#[must_use]
+pub fn plan_label(plan: &str) -> String {
+    let raw = plan.trim();
+    let mut chars = raw.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+fn plan_is_paid(body: &Value) -> bool {
+    session_plan(body).is_some_and(|plan| !plan.eq_ignore_ascii_case("free"))
 }
 
 /// What a session probe learned.
@@ -412,6 +453,8 @@ fn plan_is_paid(body: &Value) -> bool {
 pub struct Probe {
     /// The account's email, when the site says it.
     pub email: Option<String>,
+    /// The plan the site names (`plus`, `pro`, `free`), when it says it.
+    pub plan: Option<String>,
     /// Does the plan include the paid models?
     pub paid: bool,
 }
@@ -784,14 +827,28 @@ mod tests {
             plan_is_paid(&plus),
             "account.planType is where the site says plus now"
         );
+        assert_eq!(session_plan(&plus), Some("plus"));
+        assert_eq!(session_email(&plus).as_deref(), Some("a@b"));
         let free: serde_json::Value =
             serde_json::from_str(r#"{"account":{"planType":"free"}}"#).expect("json");
         assert!(!plan_is_paid(&free));
+        assert_eq!(session_plan(&free), Some("free"));
+        assert_eq!(session_email(&free), None, "no address in this answer");
         let old: serde_json::Value =
             serde_json::from_str(r#"{"user":{"plan_type":"plus"}}"#).expect("json");
         assert!(plan_is_paid(&old), "the old snake_case path still counts");
         let none: serde_json::Value = serde_json::from_str("{}").expect("json");
         assert!(!plan_is_paid(&none));
+        assert_eq!(session_plan(&none), None);
+    }
+
+    #[test]
+    fn the_plan_reads_as_the_site_names_it() {
+        assert_eq!(plan_label("plus"), "Plus");
+        assert_eq!(plan_label("pro"), "Pro");
+        assert_eq!(plan_label("free"), "Free");
+        assert_eq!(plan_label(" team "), "Team");
+        assert_eq!(plan_label(""), "");
     }
 
     #[test]

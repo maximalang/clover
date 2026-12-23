@@ -51,12 +51,36 @@ impl ClaudeCodeState {
                     .as_array()
                     .is_some_and(|c| c.iter().any(|c| c.as_str() == Some("chat")))
             })
-            .and_then(|m| m["organization"].as_object())
             .ok_or(Reason::Null)?;
-        let capabilities = boot_acc_info["capabilities"]
+        let organization = boot_acc_info["organization"]
+            .as_object()
+            .ok_or(Reason::Null)?;
+        let capabilities = organization["capabilities"]
             .as_array()
             .map(|a| a.iter().filter_map(|c| c.as_str()).collect::<Vec<_>>())
             .unwrap_or_default();
+        // Whatever the site said about the account is kept even when the plan
+        // turns out to be free: the panel shows the real address and plan.
+        let email = bootstrap["account"]["email_address"]
+            .as_str()
+            .map(str::trim)
+            .filter(|email| !email.is_empty());
+        let subscription = crate::claude_web_state::bootstrap::subscription_from_bootstrap(
+            &capabilities
+                .iter()
+                .map(|capability| (*capability).to_string())
+                .collect::<Vec<_>>(),
+            &bootstrap["account"],
+            boot_acc_info,
+        );
+        if let Some(cookie) = &self.cookie {
+            crate::services::account_profile::record(
+                "claude",
+                &cookie.cookie,
+                email,
+                subscription.as_deref(),
+            );
+        }
         if !capabilities.iter().any(|c| {
             c.contains("pro")
                 || c.contains("enterprise")
@@ -65,10 +89,7 @@ impl ClaudeCodeState {
         }) {
             return Err(Reason::Free.into());
         }
-        let email = bootstrap["account"]["email_address"]
-            .as_str()
-            .unwrap_or_default();
-        let uuid = boot_acc_info["uuid"]
+        let uuid = organization["uuid"]
             .as_str()
             .ok_or(ClewdrError::UnexpectedNone {
                 msg: "Failed to get organization UUID",
@@ -78,7 +99,7 @@ impl ClaudeCodeState {
         println!(
             "[{}]\nemail: {}\ncapabilities: {}",
             self.cookie.as_ref().unwrap().cookie.mask().green(),
-            email.blue(),
+            email.unwrap_or_default().blue(),
             capabilities.join(", ").blue()
         );
         Ok(uuid)

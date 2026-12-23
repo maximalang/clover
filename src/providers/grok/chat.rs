@@ -782,6 +782,33 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
     Ok(provider)
 }
 
+/// Learns who a configured account is without waiting for its first turn.
+///
+/// Called when an account is added: the panel shows the account's email, and
+/// `/api/auth/session` is the request that knows it (the same one a first turn
+/// makes). A failure changes nothing — the account stays configured and the
+/// next turn repeats the same call.
+pub(crate) async fn refresh_identity(label: String) {
+    let Ok(provider) = provider() else {
+        return;
+    };
+    let Some(slot) = provider
+        .registry
+        .slots()
+        .iter()
+        .find(|slot| slot.label() == label)
+    else {
+        return;
+    };
+    let Ok(client) = provider.client_for(slot) else {
+        return;
+    };
+    if let Ok(user_id) = resolve_user_id(client, &slot.account.cookie_header(), &slot.profile).await
+    {
+        slot.set_user_id(user_id);
+    }
+}
+
 pub(crate) fn account_status(credential: &str) -> &'static str {
     use super::state::Availability;
     let Ok(state) = provider() else {
