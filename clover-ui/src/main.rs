@@ -14,6 +14,7 @@ mod renderer;
     allow(dead_code)
 )]
 mod update_control;
+mod window_drag;
 mod zoom_grip;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
@@ -842,7 +843,7 @@ struct Clover {
     _tray: Option<Tray>,
     last: Persist,
     saved_at: f64,
-    pending_drag: bool,
+    window_drag: window_drag::WindowDrag,
     scale_target: f32,
     zoom: contours::ZoomTween,
     canvas_scale: f32,
@@ -1124,8 +1125,12 @@ fn dismiss_on_release(
     point: Option<Pos2>,
     clicked: bool,
     slider_used: bool,
+    press_inside_panel: bool,
 ) -> bool {
-    clicked && !slider_used && panel.zip(point).is_some_and(|(r, p)| !r.contains(p))
+    clicked
+        && !slider_used
+        && !press_inside_panel
+        && panel.zip(point).is_some_and(|(r, p)| !r.contains(p))
 }
 
 fn anim_period_ms(anim: u8) -> Option<u64> {
@@ -1398,7 +1403,7 @@ impl Clover {
             _tray: tray,
             last: st,
             saved_at: 0.0,
-            pending_drag: false,
+            window_drag: window_drag::WindowDrag::default(),
             filled_region: None,
             fitted: false,
             warm: 2,
@@ -2713,6 +2718,56 @@ impl Clover {
         // первый кадр после показа окно может отдать белым, пока не придёт раскраска
         let t = ctx.input(|i| i.time);
         let ppp = ctx.pixels_per_point();
+        // A press is classified against the geometry actually painted below. On
+        // subsequent movement, dismiss before painting and hand this SAME gesture
+        // to the native window manager; it must not need a second mouse press.
+        let (pressed, press_point, down, dragged, focused, wheel) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Primary),
+                i.events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } => Some(*pos),
+                        _ => None,
+                    })
+                    .or_else(|| i.pointer.press_origin()),
+                i.pointer.primary_down(),
+                i.pointer
+                    .press_origin()
+                    .zip(i.pointer.interact_pos())
+                    .is_some_and(|(a, b)| a.distance(b) >= 3.),
+                i.focused,
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. })),
+            )
+        });
+        let gesture = self.window_drag.advance(
+            pressed,
+            down,
+            dragged,
+            focused
+                && !wheel
+                && self.scale == self.scale_target
+                && self.canvas_ack.is_none()
+                && self.slider_drag.is_none(),
+        );
+        if gesture.start {
+            if self.cfg_open || self.acc_open.is_some() {
+                self.cfg_open = false;
+                self.acc_open = None;
+                self.edit = None;
+                self.del_confirm = None;
+            }
+            ctx.request_repaint();
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
         if !self.cfg_open {
             self.zoom_grip = None;
         }
@@ -2923,7 +2978,7 @@ impl Clover {
         }
 
         // ── закрытие: Esc, правая кнопка ─────────────────────
-        let right_click = ctx.input(|i| i.pointer.secondary_clicked());
+        let right_click = !gesture.consume && ctx.input(|i| i.pointer.secondary_clicked());
         if (ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !esc_edit)
             || (right_click && !self.cfg_open)
         {
@@ -3216,6 +3271,14 @@ impl Clover {
         let mut solid = vec![back];
         self.slider_rects.clear();
         let mut settings_panel = None;
+        // The modal masks the underlying click targets, but a drag must still
+        // originate on a non-control part of the window, not a covered button.
+        let base_control_hit = pressed
+            && (self.cfg_open || self.acc_open.is_some())
+            && press_point.is_some_and(|point| {
+                hits.iter()
+                    .any(|(rect, _)| (scene_to_screen * *rect).contains(point))
+            });
         let display_origin = if self.zoom_grip.is_some() || (self.cfg_open && pointer_px.is_some())
         {
             client_origin(hwnd)
@@ -3534,20 +3597,17 @@ impl Clover {
         }
 
         // ── ввод ─────────────────────────────────────────────
-        let clicked = ctx.input(|i| i.pointer.primary_clicked());
-        let down = ctx.input(|i| i.pointer.primary_down());
+        let clicked = !gesture.consume && ctx.input(|i| i.pointer.primary_clicked());
         let pos = ctx.input(|i| i.pointer.interact_pos());
 
         // слайдеры настроек: тянем по строке (обычный клик по строке по-прежнему работает)
-        let hit_slider = pos.and_then(|p| {
+        let hit_slider = press_point.and_then(|p| {
             self.slider_rects
                 .iter()
                 .find(|(r, _)| r.contains(p))
                 .map(|(_, k)| *k)
         });
-        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
-            && let Some(kind) = hit_slider
-        {
+        if pressed && let Some(kind) = hit_slider {
             self.slider_drag = Some(kind);
             self.slider_used = false;
             if kind == 0
@@ -3564,12 +3624,6 @@ impl Clover {
                 ));
             }
         }
-        let dragged = ctx.input(|i| {
-            i.pointer
-                .press_origin()
-                .zip(i.pointer.interact_pos())
-                .is_some_and(|(a, b)| a.distance(b) >= 3.)
-        });
         let size_release = self.slider_used
             && self.slider_drag == Some(0)
             && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -3622,21 +3676,39 @@ impl Clover {
         }
 
         // перетаскивание окна вручную
-        // A click in a subview still means "back". When that gesture becomes a
-        // real drag, delegate it once to the OS. Never chase OuterPosition on repaint.
-        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
-            self.pending_drag = settings_panel.is_none()
-                && pos.is_some_and(|p| !hits.iter().any(|(r, _)| r.contains(p)));
-        }
-        if !down || zooming {
-            self.pending_drag = false;
-        }
-        if self.pending_drag && dragged && ctx.input(|i| i.focused) {
-            self.pending_drag = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        // Arm only a genuine draggable press. Settings interactions, sliders,
+        // wheel/zoom and underlying controls remain ordinary UI gestures.
+        if pressed {
+            let inside_panel = settings_panel
+                .zip(press_point)
+                .is_some_and(|(panel, point)| panel.contains(point));
+            self.window_drag.arm(
+                down && !wheel
+                    && window_drag::draggable_press(
+                        press_point.is_some(),
+                        inside_panel,
+                        base_control_hit
+                            || press_point
+                                .is_some_and(|point| hits.iter().any(|(r, _)| r.contains(point))),
+                        self.slider_drag.is_some(),
+                        zooming || self.canvas_ack.is_some(),
+                    ),
+                inside_panel,
+            );
+            // Press and threshold can be coalesced in one input batch. Paint
+            // the next frame immediately, even if the pointer now rests.
+            if down && dragged && self.window_drag.is_armed() {
+                ctx.request_repaint();
+            }
         }
 
-        let dismiss_settings = dismiss_on_release(settings_panel, pos, clicked, self.slider_used);
+        let dismiss_settings = dismiss_on_release(
+            settings_panel,
+            pos,
+            clicked,
+            self.slider_used,
+            self.window_drag.press_inside_panel(),
+        );
         if dismiss_settings {
             self.cfg_open = false;
             self.acc_open = None;
@@ -3648,6 +3720,8 @@ impl Clover {
             let over = hits.iter().any(|(r, _)| r.contains(pos));
             ctx.set_cursor_icon(if over {
                 egui::CursorIcon::PointingHand
+            } else if settings_panel.is_some_and(|panel| panel.contains(pos)) {
+                egui::CursorIcon::Default
             } else {
                 egui::CursorIcon::Grab
             });
@@ -4493,11 +4567,12 @@ password = "nested-fixture"
         let panel = Some(Rect::from_min_max(Pos2::new(20., 20.), Pos2::new(90., 90.)));
         let o = Some(Pos2::new(100., 50.));
         let i = Some(Pos2::new(30., 40.));
-        assert!(dismiss_on_release(panel, o, true, false));
-        assert!(!dismiss_on_release(panel, i, true, false));
-        assert!(!dismiss_on_release(panel, o, false, false));
-        assert!(!dismiss_on_release(panel, o, true, true));
-        assert!(!dismiss_on_release(None, o, true, false));
+        assert!(dismiss_on_release(panel, o, true, false, false));
+        assert!(!dismiss_on_release(panel, i, true, false, false));
+        assert!(!dismiss_on_release(panel, o, false, false, false));
+        assert!(!dismiss_on_release(panel, o, true, true, false));
+        assert!(!dismiss_on_release(None, o, true, false, false));
+        assert!(!dismiss_on_release(panel, o, true, false, true));
     }
     #[test]
     fn decoration_settles_without_starving_input_or_polling() {
