@@ -327,6 +327,13 @@ async fn collect(
                         _ => {}
                     }
                 }
+                if let Some(message) = assembler.failure() {
+                    failure = Some(GrokError::Upstream {
+                        code: None,
+                        message: message.into(),
+                    });
+                    break;
+                }
             }
             Err(error) => {
                 failure = Some(error);
@@ -343,6 +350,12 @@ async fn collect(
             }
         }
     }
+    if failure.is_none() {
+        failure = assembler.failure().map(|message| GrokError::Upstream {
+            code: None,
+            message: message.into(),
+        });
+    }
     let conversation = conversation_key(&turn, &lease);
     turn.close().await;
 
@@ -352,6 +365,9 @@ async fn collect(
     }
     let text = assembler.text().to_string();
     let called = !calls.is_empty();
+    for call in &mut calls {
+        call.index = None;
+    }
     record_complete(&text, called, tools.forces_a_call(), || {
         lease.slot().report_success();
         persist_breakers();
@@ -366,7 +382,7 @@ async fn collect(
         tool_call_id: None,
     };
     let prompt_tokens = estimate_tokens(&prompt);
-    let completion_tokens = estimate_tokens(&text);
+    let completion_tokens = assembler.completion_tokens();
     let body = ChatCompletionResponse {
         id: assembler.id().to_string(),
         object: "chat.completion".to_string(),
@@ -383,6 +399,10 @@ async fn collect(
             total_tokens: prompt_tokens + completion_tokens,
         }),
     };
+    let mut body = serde_json::to_value(body).expect("chat response serializes");
+    if called && text.is_empty() {
+        body["choices"][0]["message"]["content"] = Value::Null;
+    }
     let mut response = axum::Json(body).into_response();
     if let Some((conversation_id, response_id)) = conversation {
         let key = assembler.id().to_string();
@@ -396,6 +416,9 @@ async fn collect(
             response.headers_mut().insert(CONVERSATION_HEADER, value);
         }
     }
+    response
+        .headers_mut()
+        .insert("x-clover-usage", HeaderValue::from_static("estimated"));
     Ok((response, called))
 }
 
@@ -412,6 +435,7 @@ fn stream_response(
     let required = tools.forces_a_call();
     let mut assembler = Assembler::new(model, tools);
     let prompt_tokens = estimate_tokens(prompt);
+    let conversation_header = HeaderValue::from_str(assembler.id()).ok();
     let stream = async_stream::stream! {
         let mut turn = turn;
         let mut finish = "stop";
@@ -427,12 +451,16 @@ fn stream_response(
                             Emission::Finish(reason) => finish = reason,
                             other => {
                                 if let Some(event) =
-                                    event_for(assembler.model(), assembler.id(), assembler.created(), other)
+                                    event_for(assembler.model(), assembler.id(), assembler.created(), other, include_usage)
                                 {
                                     yield Ok::<Event, Infallible>(event);
                                 }
                             }
                         }
+                    }
+                    if let Some(message)=assembler.failure() {
+                        failure=Some(GrokError::Upstream { code:None, message:message.into() });
+                        break;
                     }
                 }
                 Some(Err(error)) => {
@@ -447,13 +475,16 @@ fn stream_response(
                     Emission::Finish(reason) => finish = reason,
                     other => {
                         if let Some(event) =
-                            event_for(assembler.model(), assembler.id(), assembler.created(), other)
+                            event_for(assembler.model(), assembler.id(), assembler.created(), other, include_usage)
                         {
                             yield Ok::<Event, Infallible>(event);
                         }
                     }
                 }
             }
+        }
+        if failure.is_none() {
+            failure=assembler.failure().map(|message| GrokError::Upstream { code:None, message:message.into() });
         }
         if failure.is_none() && finish!="tool_calls" && (required||assembler.text().is_empty()) {
             failure=Some(GrokError::Upstream{code:None,message:"incomplete upstream response".into()});
@@ -462,11 +493,13 @@ fn stream_response(
             charge_failure(lease.slot(), &error);
             // Headers are long gone by now, so the error goes out as an SSE
             // frame: a client that only reads `data:` lines still sees it.
-            let payload = json!({"error": {
+            let mut payload = json!({"error": {
                 "message": error.message(),
                 "type": error.kind_name(),
                 "code": error.code_name(),
             }});
+            if matches!(error.kind_name(),"rate_limit_error"|"service_unavailable")
+                && let Some(wait)=availability::wait_for("grok") {payload["error"]["retry_after"]=json!(wait.as_secs());}
             yield Ok(Event::default().data(payload.to_string()));
         } else {
             lease.slot().report_success();
@@ -483,7 +516,7 @@ fn stream_response(
                 );
             }
             if !assembler.text().is_empty() || finish=="tool_calls" {availability::confirm(&lease.slot().identity(),assembler.model());}
-            let completion_tokens = estimate_tokens(assembler.text());
+            let completion_tokens = assembler.completion_tokens();
             let mut final_chunk = ChatCompletionChunk {
                 id: assembler.id().to_string(),
                 object: "chat.completion.chunk".to_string(),
@@ -496,23 +529,44 @@ fn stream_response(
                 }],
                 usage: None,
             };
-            if let Ok(data) = serde_json::to_string(&final_chunk) {yield Ok(Event::default().data(data));}
+            if let Some(event)=chunk_event(&final_chunk,include_usage) {yield Ok(event);}
             if include_usage {
                 final_chunk.choices.clear();
                 final_chunk.usage=Some(Usage {prompt_tokens,completion_tokens,total_tokens:prompt_tokens+completion_tokens});
-                if let Ok(data) = serde_json::to_string(&final_chunk) {yield Ok(Event::default().data(data));}
+                if let Some(event)=chunk_event(&final_chunk,true) {yield Ok(event);}
             }
         }
         turn.close().await;
         yield Ok(Event::default().data("[DONE]"));
     };
-    Sse::new(stream)
+    let mut response = Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
-        .into_response()
+        .into_response();
+    if let Some(value) = conversation_header {
+        response.headers_mut().insert(CONVERSATION_HEADER, value);
+    }
+    response
+        .headers_mut()
+        .insert("x-clover-usage", HeaderValue::from_static("estimated"));
+    response
+}
+
+fn chunk_event(chunk: &ChatCompletionChunk, include_usage: bool) -> Option<Event> {
+    let mut data = serde_json::to_value(chunk).ok()?;
+    if include_usage && chunk.usage.is_none() {
+        data["usage"] = Value::Null;
+    }
+    Some(Event::default().data(data.to_string()))
 }
 
 /// Maps one emission to an SSE event.
-fn event_for(model: &str, id: &str, created: u64, emission: Emission) -> Option<Event> {
+fn event_for(
+    model: &str,
+    id: &str,
+    created: u64,
+    emission: Emission,
+    include_usage: bool,
+) -> Option<Event> {
     let chunk = match emission {
         Emission::Role => chunk(
             id,
@@ -556,9 +610,7 @@ fn event_for(model: &str, id: &str, created: u64, emission: Emission) -> Option<
         ),
         Emission::Finish(reason) => chunk(id, model, created, ChunkDelta::default(), Some(reason)),
     };
-    serde_json::to_string(&chunk)
-        .ok()
-        .map(|data| Event::default().data(data))
+    chunk_event(&chunk, include_usage)
 }
 
 /// Header a client echoes to resume a conversation: it carries the id of a
@@ -597,7 +649,7 @@ fn conversation_key(turn: &Turn, _lease: &Lease) -> Option<(String, Option<Strin
     let conversation = turn.conversation_id()?;
     Some((
         conversation.to_string(),
-        turn.parent_response_id().map(str::to_string),
+        Some(turn.parent_response_id()?.to_string()),
     ))
 }
 

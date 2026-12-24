@@ -24,9 +24,67 @@ pub(crate) enum Piece {
     End,
     Stopped(&'static str),
     Fault(&'static str),
+    RateLimited {
+        quota: bool,
+        retry_after: Option<u64>,
+    },
 }
 
 pub(crate) const MAX_ANSWER: usize = 16 * 1024 * 1024;
+#[derive(Clone, Copy)]
+struct Failure {
+    message: &'static str,
+    kind: &'static str,
+    code: &'static str,
+    status: StatusCode,
+    retry_after: Option<u64>,
+}
+impl From<&'static str> for Failure {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            kind: "upstream_error",
+            code: "incomplete_response",
+            status: StatusCode::BAD_GATEWAY,
+            retry_after: None,
+        }
+    }
+}
+impl Failure {
+    fn limited(quota: bool, retry_after: Option<u64>) -> Self {
+        Self {
+            message: if quota {
+                "upstream quota exhausted; wait for its reset"
+            } else {
+                "upstream rate limited this turn; retry later"
+            },
+            kind: "rate_limit_error",
+            code: if quota {
+                "upstream_quota_exhausted"
+            } else {
+                "upstream_rate_limited"
+            },
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after,
+        }
+    }
+    fn json(self) -> Value {
+        let mut data = json!({"error":{"message":self.message,"type":self.kind,"code":self.code}});
+        if let Some(wait) = self.retry_after {
+            data["error"]["retry_after"] = json!(wait);
+        }
+        data
+    }
+    fn response(self) -> Response {
+        let mut response = (self.status, Json(self.json())).into_response();
+        if let Some(wait) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(http::header::RETRY_AFTER, wait.into());
+        }
+        response
+    }
+}
 #[derive(Default)]
 struct Text {
     body: String,
@@ -34,10 +92,13 @@ struct Text {
     reason: Option<&'static str>,
 }
 impl Text {
-    fn push(&mut self, part: Piece, visible: bool) -> Result<&str, &'static str> {
+    fn push(&mut self, part: Piece, visible: bool) -> Result<&str, Failure> {
         let before = self.body.len();
         match part {
-            Piece::Fault(e) => return Err(e),
+            Piece::Fault(e) => return Err(e.into()),
+            Piece::RateLimited { quota, retry_after } => {
+                return Err(Failure::limited(quota, retry_after));
+            }
             Piece::End => self.done = true,
             Piece::Stopped(reason) => {
                 self.reason = Some(reason);
@@ -45,16 +106,16 @@ impl Text {
             }
             Piece::Append(s) => {
                 if s.len() > MAX_ANSWER.saturating_sub(before) {
-                    return Err("response exceeded the text limit");
+                    return Err("response exceeded the text limit".into());
                 }
                 self.body.push_str(&s);
             }
             Piece::Snapshot(s) => {
                 if s.len() > MAX_ANSWER {
-                    return Err("response exceeded the text limit");
+                    return Err("response exceeded the text limit".into());
                 }
                 if visible && !s.starts_with(&self.body) {
-                    return Err("upstream rewrote emitted text");
+                    return Err("upstream rewrote emitted text".into());
                 }
                 self.body = s;
             }
@@ -65,9 +126,6 @@ impl Text {
 
 fn estimate(s: &str) -> u32 {
     u32::try_from(s.chars().count().div_ceil(4)).unwrap_or(u32::MAX)
-}
-fn failure(message: &str) -> Value {
-    json!({"error":{"message":message,"type":"upstream_error","code":"incomplete_response"}})
 }
 
 pub(crate) struct Turn {
@@ -119,26 +177,10 @@ impl Turn {
             msg["content"] = Value::String(text.body);
             return Ok((msg, "stop", usage));
         }
-        let parsed = self.tools.parse(&text.body);
+        let parsed = self.tools.resolve_answer(&text.body)?;
         if parsed.calls.is_empty() {
-            if self.tools.forces_a_call() {
-                return Err("required tool call missing");
-            }
-            // The parser already removed a complete invalid control block. Preserve
-            // surrounding prose, not protocol markup or an empty success.
-            let cleaned = if parsed.saw_syntax && parsed.text != text.body.trim() {
-                if parsed.text.trim().is_empty() {
-                    return Err("upstream returned no usable text or tool call");
-                }
-                parsed.text
-            } else {
-                text.body
-            };
-            msg["content"] = Value::String(cleaned);
+            msg["content"] = Value::String(parsed.text);
             return Ok((msg, "stop", usage));
-        }
-        if !self.tools.parallel() && parsed.calls.len() > 1 {
-            return Err("unexpected parallel tool calls");
         }
         msg["content"] = if parsed.text.is_empty() {
             Value::Null
@@ -184,8 +226,8 @@ impl Turn {
                     }
                     if text.done {break;}
                 }
-                match fault.map_or_else(||self.finish(text),Err) {
-                    Err(e)=>yield Ok(Event::default().data(failure(e).to_string())),
+                match fault.map_or_else(||self.finish(text).map_err(Failure::from),Err) {
+                    Err(e)=>yield Ok(Event::default().data(e.json().to_string())),
                     Ok((mut msg,reason,usage))=>{
                         if !visible {
                             if let Some(obj)=msg.as_object_mut(){obj.remove("role");}
@@ -204,7 +246,7 @@ impl Turn {
         } else {
             while let Some(part) = parts.next().await {
                 if let Err(e) = text.push(part, false) {
-                    return (StatusCode::BAD_GATEWAY, Json(failure(e))).into_response();
+                    return e.response();
                 }
                 if text.done {
                     break;
@@ -212,7 +254,7 @@ impl Turn {
             }
             let (mut message, reason, usage) = match self.finish(text) {
                 Ok(x) => x,
-                Err(e) => return (StatusCode::BAD_GATEWAY, Json(failure(e))).into_response(),
+                Err(e) => return Failure::from(e).response(),
             };
             if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for call in calls {
@@ -410,5 +452,166 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(std::str::from_utf8(&data).unwrap().contains("early"));
+    }
+
+    #[tokio::test]
+    async fn stream_rate_limit_is_not_a_success_and_nonstream_returns_429() {
+        let raw = frames(vec![
+            Piece::Append("partial".into()),
+            Piece::RateLimited {
+                quota: false,
+                retry_after: Some(73),
+            },
+        ])
+        .await;
+        assert!(raw.contains("upstream_rate_limited"));
+        assert!(raw.contains("rate_limit_error"));
+        assert!(raw.contains("\"retry_after\":73"));
+        assert!(!raw.contains("\"finish_reason\":\"stop\""));
+        assert_eq!(raw.matches("[DONE]").count(), 1);
+        let mut turn = test_turn();
+        turn.streaming = false;
+        let response = turn
+            .reply(
+                futures::stream::iter([Piece::RateLimited {
+                    quota: true,
+                    retry_after: Some(91),
+                }]),
+                |_| panic!("not success"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[http::header::RETRY_AFTER], "91");
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "upstream_quota_exhausted");
+    }
+
+    #[tokio::test]
+    async fn downstream_cancellation_drops_upstream_without_committing_the_turn() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Guard(dropped.clone());
+        let source = async_stream::stream! {
+            let _guard=guard;
+            yield Piece::Append("partial".into());
+            futures::future::pending::<()>().await;
+        };
+        let mut body = test_turn()
+            .reply(source, |_| panic!("cancelled response committed"))
+            .await
+            .into_body()
+            .into_data_stream();
+        assert!(body.next().await.is_some());
+        assert!(body.next().await.is_some());
+        drop(body);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn agent_tool_turn_releases_only_validated_complete_calls_then_one_finish() {
+        let (send, recv) = futures::channel::oneshot::channel::<()>();
+        let response = with_optional_tools(true)
+            .reply(
+                async_stream::stream! {
+                    yield Piece::Append(r#"{"name":"lookup","arguments":{"x":1}}"#.into());
+                    recv.await.unwrap();
+                    yield Piece::End;
+                },
+                |_| {},
+            )
+            .await;
+        let mut body = response.into_body().into_data_stream();
+        let role = body.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&role)
+                .unwrap()
+                .contains("\"role\":\"assistant\"")
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), body.next())
+                .await
+                .is_err()
+        );
+        send.send(()).unwrap();
+        let mut rest = Vec::new();
+        while let Some(frame) = body.next().await {
+            rest.extend_from_slice(&frame.unwrap());
+        }
+        let raw = std::str::from_utf8(&rest).unwrap();
+        let values: Vec<Value> = raw
+            .lines()
+            .filter_map(|s| serde_json::from_str(s.strip_prefix("data: ")?).ok())
+            .collect();
+        let call = &values[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(call["index"], 0);
+        assert_eq!(call["function"]["arguments"], r#"{"x":1}"#);
+        assert!(call["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(
+            values
+                .iter()
+                .filter(|v| v["choices"][0]["finish_reason"] == "tool_calls")
+                .count(),
+            1
+        );
+        assert_eq!(raw.matches("[DONE]").count(), 1);
+    }
+    #[tokio::test]
+    async fn two_tool_turns_replay_the_exact_previous_ids_and_results() {
+        let call_answer =
+            |name: &str, n: u32| format!(r#"{{"name":"{name}","arguments":{{"n":{n}}}}}"#);
+        let mut history = vec![json!({"role":"user","content":"Find two sequential measurements"})];
+        for n in [1, 2] {
+            let turn = with_optional_tools(true);
+            let r = turn
+                .reply(
+                    futures::stream::iter([Piece::Append(call_answer("lookup", n)), Piece::End]),
+                    |_| {},
+                )
+                .await;
+            let bytes = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            let frames: Vec<Value> = raw
+                .lines()
+                .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+                .collect();
+            let mut call = frames
+                .iter()
+                .find_map(|f| f.pointer("/choices/0/delta/tool_calls/0"))
+                .unwrap()
+                .clone();
+            call.as_object_mut().unwrap().remove("index");
+            let id = call["id"].as_str().unwrap().to_owned();
+            history.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));
+            history.push(
+                json!({"role":"tool","tool_call_id":id,"content":format!("measurement {n}")}),
+            );
+            let messages: Vec<crate::types::openai::ChatMessage> =
+                serde_json::from_value(json!(history)).unwrap();
+            let prompt = crate::providers::shared::toolbridge::render_messages(&messages);
+            assert!(prompt.contains(&id));
+            assert!(prompt.contains(&format!("measurement {n}")));
+            if n == 2 {
+                assert!(prompt.contains("measurement 1"));
+            }
+        }
+        let raw = frames(vec![
+            Piece::Append("Both measurements received.".into()),
+            Piece::End,
+        ])
+        .await;
+        assert!(raw.contains("Both measurements received."));
+        assert!(raw.contains("\"finish_reason\":\"stop\""));
     }
 }

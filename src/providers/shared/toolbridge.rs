@@ -73,6 +73,8 @@ pub enum ToolConfigError {
     UnsupportedChoice(String),
     /// `{"type":"function"}` without a function name.
     MissingForcedName,
+    /// A mandatory call cannot be fulfilled without declared functions.
+    RequiredWithoutTools,
 }
 
 impl std::fmt::Display for ToolConfigError {
@@ -92,6 +94,10 @@ impl std::fmt::Display for ToolConfigError {
             Self::UnsupportedChoice(kind) => {
                 write!(f, "tool_choice type {kind:?} is not supported")
             }
+            Self::RequiredWithoutTools => write!(
+                f,
+                "tool_choice required needs at least one declared function"
+            ),
             Self::MissingForcedName => {
                 write!(
                     f,
@@ -137,7 +143,7 @@ impl ToolConfig {
             {
                 return Err(ToolConfigError::UnsupportedToolType(kind.to_string()));
             }
-            let name = tool.function.name.trim();
+            let name = tool.function.name.as_str();
             if !NAME_OK.is_match(name) {
                 return Err(ToolConfigError::InvalidName(name.to_string()));
             }
@@ -155,8 +161,11 @@ impl ToolConfig {
                 "required" | "any" => Some(Choice::Required),
                 other => return Err(ToolConfigError::UnsupportedChoice(other.to_string())),
             },
-            Some(ToolChoice::Named { function, .. }) => {
-                let name = function.name.trim();
+            Some(ToolChoice::Named { r#type, function }) => {
+                if r#type != "function" {
+                    return Err(ToolConfigError::UnsupportedChoice(r#type.clone()));
+                }
+                let name = function.name.as_str();
                 if name.is_empty() {
                     return Err(ToolConfigError::MissingForcedName);
                 }
@@ -170,6 +179,9 @@ impl ToolConfig {
             }
         };
 
+        if definitions.is_empty() && matches!(&choice, Some(Choice::Required)) {
+            return Err(ToolConfigError::RequiredWithoutTools);
+        }
         Ok(Self {
             definitions,
             choice,
@@ -380,6 +392,40 @@ object and nothing else.",
     #[must_use]
     pub fn parse(&self, raw: &str) -> ParsedCalls {
         parse_with(&self.available(), raw)
+    }
+
+    /// Validate the complete answer before any model-generated call can leave the gateway.
+    pub(crate) fn resolve_answer(&self, raw: &str) -> Result<ParsedCalls, &'static str> {
+        if self.disabled() || self.is_empty() {
+            return Ok(ParsedCalls {
+                text: raw.to_owned(),
+                ..Default::default()
+            });
+        }
+        let mut parsed = self.parse(raw);
+        if parsed.calls.is_empty() && self.forces_a_call() {
+            return Err("required tool call missing");
+        }
+        if !self.parallel() && parsed.calls.len() > 1 {
+            return Err("unexpected parallel tool calls");
+        }
+        // A second/unclosed explicit block is not ordinary prose and is never executable.
+        let remaining = parsed.text.to_ascii_lowercase();
+        if ["<tool_call", "<function_call", "<invoke "]
+            .iter()
+            .any(|tag| remaining.contains(*tag))
+        {
+            return Err("incomplete or multiple tool control blocks");
+        }
+        if parsed.calls.is_empty() {
+            if parsed.text.trim().is_empty() {
+                return Err("upstream returned no usable text or tool call");
+            }
+            if !parsed.saw_syntax || parsed.text == raw.trim() {
+                parsed.text = raw.to_owned();
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -729,7 +775,7 @@ impl StreamSieve {
     #[must_use]
     pub fn new(config: &ToolConfig) -> Self {
         Self {
-            available: config.definitions.iter().map(|d| d.name.clone()).collect(),
+            available: config.available().into_iter().map(str::to_owned).collect(),
             buffer: String::new(),
             capturing: false,
             json_hold: false,
@@ -1835,5 +1881,49 @@ mod request_mode {
         assert_eq!(parsed.calls.len(), 1, "{parsed:?}");
         assert_eq!(parsed.calls[0].function.name, "get_secret_code");
         assert_eq!(parsed.calls[0].function.arguments, r#"{"door":42}"#);
+    }
+
+    #[test]
+    fn invalid_required_or_named_tool_choice_is_rejected_without_upstream() {
+        assert_eq!(
+            ToolConfig::from_request(None, Some(&ToolChoice::Mode("required".into())), None),
+            Err(ToolConfigError::RequiredWithoutTools)
+        );
+        let invalid = ToolChoice::Named {
+            r#type: "web_search".into(),
+            function: crate::types::openai::NamedFunction {
+                name: "get_weather".into(),
+            },
+        };
+        let definitions = vec![Tool {
+            r#type: Some("function".into()),
+            function: FunctionDefinition {
+                name: "get_weather".into(),
+                description: None,
+                parameters: None,
+            },
+        }];
+        assert!(matches!(
+            ToolConfig::from_request(Some(&definitions), Some(&invalid), None),
+            Err(ToolConfigError::UnsupportedChoice(_))
+        ));
+    }
+
+    #[test]
+    fn incomplete_or_multiple_explicit_tool_blocks_never_become_executable() {
+        let tools = vec![Tool {
+            r#type: Some("function".into()),
+            function: FunctionDefinition {
+                name: "get_weather".into(),
+                description: None,
+                parameters: None,
+            },
+        }];
+        let c = ToolConfig::from_request(Some(&tools), None, Some(false)).unwrap();
+        let call = "<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{}</parameters></tool_call></tool_calls>";
+        assert!(c.resolve_answer(&format!("{call}{call}")).is_err());
+        assert!(c.resolve_answer("<tool_calls><tool_call>").is_err());
+        let parallel = "<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{}</parameters></tool_call><tool_call><tool_name>get_weather</tool_name><parameters>{}</parameters></tool_call></tool_calls>";
+        assert!(c.resolve_answer(parallel).is_err());
     }
 }

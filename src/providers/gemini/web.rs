@@ -446,9 +446,13 @@ pub(crate) fn pieces(
                 if !buf.ends_with(b"\n") {continue;}
                 let Ok(line)=std::str::from_utf8(&buf) else{yield Piece::Fault("invalid UTF-8");return;};
                 if let Some(code) = bard_error(line) {
-                    if code == "429" { availability::pause_site("gemini", None); }
                     availability::invalidate(&id,model);
-                    yield Piece::Fault("Gemini refused this turn");
+                    if code == "429" {
+                        availability::pause_site("gemini", None);
+                        yield Piece::RateLimited { quota: false,retry_after:None };
+                    } else {
+                        yield Piece::Fault("Gemini refused this turn");
+                    }
                     return;
                 }
                 if line.contains("\"wrb.fr\"") {
@@ -461,7 +465,8 @@ pub(crate) fn pieces(
         if !buf.iter().all(u8::is_ascii_whitespace) {
             if std::str::from_utf8(&buf).ok().and_then(bard_error).as_deref() == Some("429") {
                 availability::pause_site("gemini", None);
-                yield Piece::Fault("Gemini refused this turn");
+                availability::invalidate(&id,model);
+                yield Piece::RateLimited { quota: false,retry_after:None };
                 return;
             }
             match std::str::from_utf8(&buf).ok().and_then(|line|parse_answer(line).ok()) {

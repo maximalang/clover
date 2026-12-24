@@ -65,7 +65,10 @@ pub async fn to_oai(resp: Response) -> impl IntoResponse {
     }
     if !cx.is_stream() {
         match parse_response::<CreateMessageResponse>(resp).await {
-            Ok(response) => return Json(transforms_json(&response)).into_response(),
+            Ok(response) => return match transforms_json(&response) {
+                Ok(value)=>Json(value).into_response(),
+                Err(message)=>(http::StatusCode::BAD_GATEWAY,Json(serde_json::json!({"error":{"message":message,"type":"upstream_error","code":"incomplete_response"}}))).into_response(),
+            },
             Err(resp) => return *resp,
         }
     }

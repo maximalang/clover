@@ -539,25 +539,27 @@ fn decode(payload: &str, answer: &mut Answer) -> Vec<Piece> {
         // The site's own word for a used-up plan quota: "You've hit your limit.
         // Please try again later." (error_code usage_limit) is a limit on this
         // account for this model, not a broken stream — say so.
-        if frame["error_code"] == "usage_limit" {
-            return vec![Piece::Fault(
-                "the chatgpt account hit its usage limit on this model (usage_limit); \
-                 try another model or wait for the site to reset the quota",
-            )];
+        if frame["error_code"] == "usage_limit" || frame["error"]["code"] == "usage_limit" {
+            return vec![Piece::RateLimited {
+                quota: true,
+                retry_after: frame["error"]["retry_after"].as_u64(),
+            }];
         }
-        return vec![Piece::Fault(
-            if frame
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.to_ascii_lowercase().contains("too many requests"))
-                || frame["error"]["code"] == 429
-                || frame["error"]["type"] == "rate_limit_error"
-            {
-                "too many requests"
-            } else {
-                "upstream stream error"
-            },
-        )];
+        let limited = frame
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.to_ascii_lowercase().contains("too many requests"))
+            || frame["error"]["code"] == 429
+            || frame["error"]["code"] == "429"
+            || frame["error"]["type"] == "rate_limit_error";
+        return if limited {
+            vec![Piece::RateLimited {
+                quota: false,
+                retry_after: frame["error"]["retry_after"].as_u64(),
+            }]
+        } else {
+            vec![Piece::Fault("upstream stream error")]
+        };
     }
     if frame["type"] == "message_stream_complete" {
         return vec![Piece::End];
@@ -597,10 +599,10 @@ fn decode(payload: &str, answer: &mut Answer) -> Vec<Piece> {
                 return None;
             }
             let text = op["v"].as_str()?.to_owned();
-            Some(if op["o"] == "append" {
-                Piece::Append(text)
-            } else {
-                Piece::Snapshot(text)
+            Some(match op["o"].as_str() {
+                Some("append") => Piece::Append(text),
+                Some("replace" | "add") | None => Piece::Snapshot(text),
+                _ => Piece::Fault("unsupported upstream text operation"),
             })
         })
         .collect()
@@ -618,8 +620,8 @@ pub(crate) fn pieces(
             let Ok(event)=event else {yield Piece::Fault("interrupted event stream");break;};
             let parts=decode(&event.data,&mut meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             for part in parts {
-                if matches!(part, Piece::Fault("too many requests")) {
-                    availability::pause_site("chatgpt", None);
+                if let Piece::RateLimited { quota: false, retry_after } = &part {
+                    availability::pause_site("chatgpt", retry_after.map(std::time::Duration::from_secs));
                 }
                 yield part;
             }
@@ -637,6 +639,9 @@ fn parse_stream(body: &str) -> Result<Answer, ChatgptError> {
                 Piece::Snapshot(s) => answer.text = s,
                 Piece::End | Piece::Stopped(_) => {}
                 Piece::Fault(e) => return Err(ChatgptError::Protocol { detail: e.into() }),
+                Piece::RateLimited { .. } => {
+                    return Err(ChatgptError::RateLimit { retry_after: None });
+                }
             }
         }
     }
@@ -801,7 +806,7 @@ mod tests {
         let body = "data: {\"type\":\"error\",\"error\":{\"message\":\"too many requests\"}}\n\n";
         let error = parse_stream(body).expect_err("must fail");
         assert!(
-            error.message().contains("too many requests"),
+            matches!(error, ChatgptError::RateLimit { .. }),
             "{}",
             error.message()
         );

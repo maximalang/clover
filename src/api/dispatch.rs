@@ -235,6 +235,9 @@ use crate::providers::shared::{
 fn prepare_claude(bytes: &[u8]) -> Result<Option<(Vec<u8>, Turn)>, String> {
     let mut body: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let agent = body["tools"].is_array()
+        || body
+            .get("tool_choice")
+            .is_some_and(|choice| !choice.is_null())
         || body["messages"].as_array().is_some_and(|msgs| {
             msgs.iter().any(|m| {
                 m["role"] == "developer" || m["role"] == "tool" || m["tool_calls"].is_array()
@@ -269,8 +272,9 @@ fn prepare_claude(bytes: &[u8]) -> Result<Option<(Vec<u8>, Turn)>, String> {
 
 fn claude_end(reason: &serde_json::Value) -> Piece {
     match crate::middleware::claude::oai_stop_reason(reason) {
-        r @ ("length" | "content_filter") => Piece::Stopped(r),
-        _ => Piece::End,
+        Some(r @ ("length" | "content_filter")) => Piece::Stopped(r),
+        Some("stop") => Piece::End,
+        _ => Piece::Fault("Claude ended without a valid text stop reason"),
     }
 }
 
@@ -321,14 +325,20 @@ async fn finish_claude_turn(turn: Turn, response: Response) -> Response {
         while let Some(item)=source.next().await {
             let Ok(event)=item else {yield Piece::Fault("interrupted Claude stream");break;};
             let Ok(frame)=serde_json::from_str::<serde_json::Value>(&event.data)else{yield Piece::Fault("invalid Claude stream");break;};
-            if frame["type"]=="error" || frame.get("error").is_some_and(|e|!e.is_null()){yield Piece::Fault("Claude stream error");break;}
+            if frame["type"]=="error" || frame.get("error").is_some_and(|e|!e.is_null()){
+                if frame["error"]["type"]=="rate_limit_error" {yield Piece::RateLimited {quota:false,retry_after:frame["error"]["retry_after"].as_u64()};}
+                else {yield Piece::Fault("Claude stream error");}
+                break;
+            }
             if frame["type"]=="content_block_start" && frame["content_block"]["type"]=="text" {
                 if let Some(text)=frame["content_block"]["text"].as_str(){yield Piece::Append(text.to_owned());}
             } else if let Some(text)=frame["completion"].as_str().or_else(||frame.pointer("/delta/text").and_then(serde_json::Value::as_str)){yield Piece::Append(text.to_owned());}
             if let Some(stop)=frame.pointer("/delta/stop_reason").filter(|s|s.is_string()){
                 reason=stop.clone();
             }
-            if frame["type"]=="message_stop"||frame["stop_reason"].is_string(){yield claude_end(if frame["stop_reason"].is_string(){&frame["stop_reason"]}else{&reason});break;}
+            if frame["type"]=="message_stop" || (frame["completion"].is_string() && frame["stop_reason"].is_string()) {
+                yield claude_end(if frame["stop_reason"].is_string(){&frame["stop_reason"]}else{&reason});break;
+            }
         }
     };
     turn.reply(parts, |_| {}).await

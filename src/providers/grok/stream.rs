@@ -22,10 +22,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    providers::grok::{
-        error::GrokError,
-        tools::{StreamSieve, ToolConfig},
-    },
+    providers::grok::{error::GrokError, tools::ToolConfig},
     types::openai::{ChatCompletionChunk, ChunkChoice, ChunkDelta, ToolCall},
 };
 
@@ -264,7 +261,7 @@ pub enum Emission {
 
 /// Builds an OpenAI answer out of frames.
 ///
-/// The booleans are four independent facts about the stream, not a state enum:
+/// The booleans are independent facts about the stream, not a state enum:
 /// they can be true at once, so folding them into one value would only make the
 /// questions harder to ask.
 #[derive(Debug)]
@@ -276,7 +273,10 @@ pub struct Assembler {
     id: String,
     model: String,
     created: u64,
-    sieve: Option<StreamSieve>,
+    tools: Option<ToolConfig>,
+    raw_tool_text: String,
+    confirmed: bool,
+    failure: Option<&'static str>,
     text: String,
     reasoning: String,
     /// Set once the role chunk has been emitted.
@@ -286,26 +286,25 @@ pub struct Assembler {
     /// Whether any text delta arrived, which decides whether the
     /// `output_text.done` aggregate may be used.
     saw_delta: bool,
-    /// Whether a call has been emitted at any point. The finish reason is decided
-    /// at the end of the stream, but calls usually arrive in the middle of it.
-    saw_calls: bool,
 }
 
 impl Assembler {
-    /// Builds an assembler for a request. `tools` decides whether a sieve runs.
+    /// Builds an assembler; offered tools require terminal validation.
     pub fn new(model: impl Into<String>, tools: &ToolConfig) -> Self {
         let has_tools = !tools.is_empty() && !tools.disabled();
         Self {
             id: format!("chatcmpl-{}", Uuid::new_v4().simple()),
             model: model.into(),
             created: now_unix(),
-            sieve: has_tools.then(|| StreamSieve::new(tools)),
+            tools: has_tools.then(|| tools.clone()),
+            raw_tool_text: String::new(),
+            confirmed: false,
+            failure: None,
             text: String::new(),
             reasoning: String::new(),
             started: false,
             finished: false,
             saw_delta: false,
-            saw_calls: false,
         }
     }
 
@@ -339,10 +338,20 @@ impl Assembler {
         &self.reasoning
     }
 
+    /// Estimated output includes the validated tool request, not just visible prose.
+    #[must_use]
+    pub fn completion_tokens(&self) -> u32 {
+        estimate_tokens(if self.tools.is_some() {
+            &self.raw_tool_text
+        } else {
+            &self.text
+        })
+    }
+
     /// Feeds one frame, returning what to emit.
     pub fn feed(&mut self, frame: Frame) -> Vec<Emission> {
         let mut out = Vec::new();
-        if self.finished {
+        if self.finished || self.confirmed || self.failure.is_some() {
             return out;
         }
         match frame {
@@ -354,6 +363,13 @@ impl Assembler {
                 if !self.started {
                     self.started = true;
                     out.push(Emission::Role);
+                }
+                if delta.len()
+                    > crate::providers::shared::completion::MAX_ANSWER
+                        .saturating_sub(self.reasoning.len())
+                {
+                    self.failure = Some("response exceeded the text limit");
+                    return out;
                 }
                 self.reasoning.push_str(&delta);
                 out.push(Emission::Reasoning(delta));
@@ -372,8 +388,9 @@ impl Assembler {
                     && !status.is_empty()
                     && status != "completed"
                 {
-                    self.finished = true;
-                    return vec![Emission::Finish("stop")];
+                    self.failure = Some("upstream reported an incomplete response");
+                } else {
+                    self.confirmed = true;
                 }
             }
             // Protocol frames, sources and failures are the driver's business; a
@@ -381,60 +398,89 @@ impl Assembler {
             Frame::SessionCreated { .. }
             | Frame::ConversationAttached { .. }
             | Frame::Ignored
-            | Frame::Source { .. }
-            | Frame::Failed(_) => {}
+            | Frame::Source { .. } => {}
+            Frame::Failed(_) => self.failure = Some("upstream stream error"),
         }
         out
     }
 
-    /// Pushes a text delta through the sieve, choosing the path by whether tools
-    /// are in play.
+    // Text-only turns stream immediately. When tools are offered, buffer the
+    // answer until a confirmed terminal frame; a partial model answer may look
+    // executable even if the request eventually fails.
     fn push_text(&mut self, delta: &str, out: &mut Vec<Emission>) {
         if !self.started {
             self.started = true;
             out.push(Emission::Role);
         }
-        let Some(sieve) = self.sieve.as_mut() else {
+        let limit = crate::providers::shared::completion::MAX_ANSWER;
+        if self.tools.is_some() {
+            if delta.len() > limit.saturating_sub(self.raw_tool_text.len()) {
+                self.failure = Some("response exceeded the text limit");
+                return;
+            }
+            self.raw_tool_text.push_str(delta);
+        } else {
+            if delta.len() > limit.saturating_sub(self.text.len()) {
+                self.failure = Some("response exceeded the text limit");
+                return;
+            }
             self.text.push_str(delta);
             out.push(Emission::Text(delta.to_string()));
-            return;
-        };
-        let result = sieve.feed(delta);
-        if !result.safe_text.is_empty() {
-            self.text.push_str(&result.safe_text);
-            out.push(Emission::Text(result.safe_text));
-        }
-        if !result.calls.is_empty() {
-            self.saw_calls = true;
-            out.push(Emission::Calls(result.calls));
         }
     }
 
-    /// Flushes the sieve and produces the terminal emission.
+    /// Finalize once, only after an explicit successful upstream terminal event.
     pub fn finish(&mut self) -> Vec<Emission> {
         if self.finished {
             return Vec::new();
         }
         self.finished = true;
+        if !self.confirmed {
+            self.failure
+                .get_or_insert("upstream stream ended without a complete answer");
+        }
+        if self.failure.is_some() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        if let Some(sieve) = self.sieve.as_mut() {
-            let result = sieve.flush();
-            if !result.safe_text.is_empty() {
-                if !self.started {
-                    self.started = true;
-                    out.push(Emission::Role);
+        if let Some(tools) = &self.tools {
+            let parsed = match tools.resolve_answer(&self.raw_tool_text) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.failure = Some(error);
+                    return out;
                 }
-                self.text.push_str(&result.safe_text);
-                out.push(Emission::Text(result.safe_text));
+            };
+            self.text = parsed.text;
+            // Preserve a previously visible prose delimiter, without leaking a control block.
+            if !parsed.calls.is_empty()
+                && !self.text.is_empty()
+                && let Some(tail) = self.raw_tool_text.strip_prefix(self.text.as_str())
+            {
+                self.text
+                    .push_str(&tail[..tail.len() - tail.trim_start().len()]);
             }
-            if !result.calls.is_empty() {
-                self.saw_calls = true;
-                out.push(Emission::Calls(result.calls));
+            if !self.text.is_empty() {
+                out.push(Emission::Text(self.text.clone()));
+            }
+            if !parsed.calls.is_empty() {
+                out.push(Emission::Calls(parsed.calls));
+                out.push(Emission::Finish("tool_calls"));
+                return out;
             }
         }
-        let reason = if self.saw_calls { "tool_calls" } else { "stop" };
-        out.push(Emission::Finish(reason));
+        if self.text.trim().is_empty() {
+            self.failure = Some("upstream returned no usable text or tool call");
+            return out;
+        }
+        out.push(Emission::Finish("stop"));
         out
+    }
+
+    /// Failure discovered while assembling an upstream response.
+    #[must_use]
+    pub fn failure(&self) -> Option<&'static str> {
+        self.failure
     }
 
     /// Whether a terminal emission has been produced.
@@ -514,6 +560,12 @@ mod tests {
         parse_frame(json)
     }
 
+    fn done_frame() -> Frame {
+        Frame::Done {
+            response_id: Some("fixture-response".into()),
+            status: Some("completed".into()),
+        }
+    }
     fn tool_config() -> ToolConfig {
         ToolConfig::from_request(
             Some(&vec![Tool {
@@ -657,6 +709,7 @@ mod tests {
             asm.feed(Frame::Text("lo".into())),
             vec![Emission::Text("lo".into())]
         );
+        asm.feed(done_frame());
         let tail = asm.finish();
         assert_eq!(tail, vec![Emission::Finish("stop")]);
         assert_eq!(asm.text(), "Hello");
@@ -670,6 +723,11 @@ mod tests {
         emitted.extend(asm.feed(Frame::Text(
             "<tool_calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>".into(),
         )));
+        assert!(
+            !emitted.iter().any(|e| matches!(e, Emission::Calls(_))),
+            "tool call before terminal"
+        );
+        emitted.extend(asm.feed(done_frame()));
         emitted.extend(asm.finish());
         assert!(emitted.contains(&Emission::Text("checking ".to_string())));
         let calls: Vec<&ToolCall> = emitted
@@ -705,6 +763,7 @@ mod tests {
     fn assembler_finishes_once() {
         let mut asm = Assembler::new("grok-chat-fast", &ToolConfig::default());
         asm.feed(Frame::Text("x".into()));
+        asm.feed(done_frame());
         assert!(!asm.finish().is_empty());
         assert!(asm.finish().is_empty());
         assert!(asm.is_finished());
@@ -734,5 +793,51 @@ mod tests {
         assert_eq!(json["object"], "chat.completion.chunk");
         assert_eq!(json["choices"][0]["delta"]["role"], "assistant");
         assert!(json["choices"][0]["finish_reason"].is_null());
+    }
+
+    #[test]
+    fn truncated_or_failed_tool_turn_never_emits_an_executable_call() {
+        for terminal in [
+            None,
+            Some(Frame::Done {
+                response_id: Some("fixture".into()),
+                status: Some("failed".into()),
+            }),
+        ] {
+            let mut a = Assembler::new("fixture", &tool_config());
+            let text = r#"{"name":"get_weather","arguments":{"city":"Perm"}}"#;
+            let early = a.feed(Frame::Text(text.into()));
+            assert_eq!(early, vec![Emission::Role]);
+            if let Some(frame) = terminal {
+                assert!(a.feed(frame).is_empty());
+            }
+            assert!(a.finish().is_empty());
+            assert!(a.failure().is_some());
+        }
+    }
+
+    #[test]
+    fn successful_tool_turn_preserves_id_index_arguments_and_single_finish() {
+        let mut a = Assembler::new("fixture", &tool_config());
+        let id = a.id().to_owned();
+        assert_eq!(
+            a.feed(Frame::Text(
+                r#"{"name":"get_weather","arguments":{"city":"#.into()
+            )),
+            vec![Emission::Role]
+        );
+        assert!(a.feed(Frame::Text(r#""Perm"}}"#.into())).is_empty());
+        a.feed(done_frame());
+        let tail = a.finish();
+        let [Emission::Calls(calls), Emission::Finish("tool_calls")] = tail.as_slice() else {
+            panic!("{tail:?}")
+        };
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].id.as_ref().unwrap().starts_with("call_"));
+        assert_eq!(calls[0].index, Some(0));
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Perm"}"#);
+        assert_eq!(a.id(), id);
+        assert!(a.finish().is_empty());
+        assert!(a.completion_tokens() > 0);
     }
 }
