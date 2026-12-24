@@ -1752,19 +1752,19 @@ impl Hub {
                 egui::Stroke::NONE,
             ));
         }
-        let dy = r * 0.42;
+        let dy = r * 0.44;
         let ink = if self.cfg_on || self.cfg_hot {
             c(INK, 1.0)
         } else {
             DIM2
         };
-        self.sliders(p, Pos2::new(cc.x, cc.y - dy), r * 0.20, ink);
+        self.sliders(p, Pos2::new(cc.x, cc.y - dy), r * 0.21, ink);
         let icol = if self.upd_hot || self.checking {
             c(INK, 1.0)
         } else {
             rc
         };
-        self.arrow(p, Pos2::new(cc.x, cc.y + dy), r * 0.19, icol);
+        self.arrow(p, Pos2::new(cc.x, cc.y + dy), r * 0.20, icol);
     }
 
     /// Настройки — три тонких ползунка с точками-бегунками.
@@ -2873,8 +2873,8 @@ impl Clover {
             }
             UpdateStatus::Failed => "Не удалось обновить Clover. Нажмите, чтобы повторить",
         };
-        // Ядро компактное: диск по диаметру — чуть больше двух подписей, значки — с буквицу.
-        let hub_r = xf.s(34.0);
+        // Ядро компактное: диск — чуть больше пары значков, без полей и обводки.
+        let hub_r = xf.s(26.0);
         let back = Rect::from_center_size(cc, Vec2::splat(hub_r * 2.0));
         // Верхняя половина ядра открывает настройки, нижняя — обновление.
         let cfg_rect = Rect::from_min_max(back.min, Pos2::new(back.max.x, cc.y));
@@ -4251,7 +4251,7 @@ password = "nested-fixture"
         };
         let (w, h) = (960u32, 300u32);
         // 4× реального масштаба окна владельца (scale 0.507): размеры видны как есть.
-        let (r, k) = (34.0f32 * 0.507 * 4.0, 0.507 * 4.0);
+        let (r, k) = (26.0f32 * 0.507 * 4.0, 0.507 * 4.0);
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(

@@ -1,3 +1,13 @@
+# Clover v0.15.1 · Windows x64
+
+## Русский
+
+- Ядро: круг стал ещё меньше — вдвое меньше исходного (26 px вместо 52 на экране). Тонкие значки прежние: ползунки настроек сверху и круговая стрелка обновления снизу; обводки и зелёной точки нет.
+
+## English
+
+- Center: the disc is smaller again — half the original size (26 px instead of 52 on screen). Thin icons stay: settings sliders on top and the refresh ring below; no outline and no green dot.
+
 # Clover v0.15.0 · Windows x64
 
 ## Русский
