@@ -203,6 +203,18 @@ pub(crate) fn invalidate(id: &str, model: &str) {
     }
 }
 
+/// Clears an account pause and its proofs after the credential itself answered
+/// again (a check or a fresh sign-in). The next turn is admitted as usual.
+pub(crate) fn release(leaf: &str, credential: &str) {
+    let id = key(leaf, credential);
+    let mut b = book();
+    let pauses = b.pauses.remove(&id).is_some();
+    let proofs = b.proofs.remove(&id).is_some();
+    if pauses || proofs {
+        b.save();
+    }
+}
+
 /// Check the site pause, account deadline and spacing in one critical section.
 /// The response owns the lease until completion, error or cancellation. There is
 /// no await or disk access under the lock and no second submission of a turn.

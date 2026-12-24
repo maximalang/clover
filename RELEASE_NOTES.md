@@ -1,3 +1,17 @@
+# Clover v0.15.4 · Windows x64
+
+## Русский
+
+- Аккаунты: панель переделана. Каждый аккаунт — одна строка: имя, почта, справа подписка или состояние («нужен вход»). На странице пять строк; если аккаунтов больше, сверху и снизу списка появляется письменное «…» — нажатие листает аккаунты. Высота панели при листании не меняется.
+- Кнопки — текстовые, в скобках `[ слово ]`: у выбранного аккаунта войти заново · проверить · переименовать · удалить, внизу «+ войти» цветом лепестка; закрытие — кликом мимо.
+- Добавление аккаунта сохраняется только после проверки сайтом; после успешного входа пауза и «нужен вход» у аккаунта снимаются.
+
+## English
+
+- Accounts: the panel is redone. Each account is a single row: name, email, and subscription or state at the right. Five rows per page; when there are more accounts, a written "…" appears above and below the list — tapping it pages through accounts. The panel height stays put while paging.
+- Buttons are plain text in brackets `[ word ]`: for the selected account sign in again · check · rename · delete, with "+ sign in" centred in the petal colour; click outside to close.
+- A new account is stored only after the site accepts it; after a successful sign-in the account's pause and "needs sign-in" state are cleared.
+
 # Clover v0.15.3 · Windows x64
 
 ## Русский

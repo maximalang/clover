@@ -237,20 +237,33 @@ impl ClaudeWebState {
     /// the plan, and [`Self::bootstrap`] records both, so the accounts panel can
     /// show them before the account's first turn. A dead cookie or a site error
     /// leaves the account as it was — adding an account never waits on the site.
-    pub async fn probe_cookie(handle: CookiePool, cookie: CookieStatus) {
+    pub async fn probe_cookie(handle: CookiePool, cookie: CookieStatus) -> bool {
+        Self::check_cookie(handle, cookie).await.is_ok()
+    }
+
+    /// Same bootstrap request, with the site's verdict kept: adding an account
+    /// uses it to tell a live session from a dead one before saving it.
+    ///
+    /// # Errors
+    /// Whatever [`Self::bootstrap`] returns — an invalid cookie reason, a site
+    /// refusal or a transport error.
+    pub async fn check_cookie(handle: CookiePool, cookie: CookieStatus) -> Result<(), ClewdrError> {
         let mut state = Self::new(handle);
         state.cookie = Some(cookie.clone());
         state.proxy.clone_from(&CLEWDR_CONFIG.load().wreq_proxy);
         state.endpoint = CLEWDR_CONFIG.load().endpoint();
         let seed = cookie.cookie.to_string();
-        let Ok(client) = Self::build_client(state.proxy.as_ref(), &seed) else {
-            return;
-        };
+        let client =
+            Self::build_client(state.proxy.as_ref(), &seed).map_err(|e| ClewdrError::Whatever {
+                message: format!("claude client: {e}"),
+                source: Some(Box::new(e)),
+            })?;
         state.client = client;
-        let Ok(header) = HeaderValue::from_str(&seed) else {
-            return;
-        };
+        let header = HeaderValue::from_str(&seed).map_err(|e| ClewdrError::Whatever {
+            message: format!("claude cookie header: {e}"),
+            source: Some(Box::new(e)),
+        })?;
         state.cookie_header_value = header;
-        let _ = state.bootstrap().await;
+        state.bootstrap().await
     }
 }

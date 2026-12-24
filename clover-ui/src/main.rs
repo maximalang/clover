@@ -500,6 +500,8 @@ const ICON128: &[u8] = include_bytes!("../assets/icon128.rgba");
 const CARD_FONT: f32 = 13.0;
 const CARD_LH: f32 = 18.0;
 const CARD_CH: f32 = 26.0;
+/// Сколько аккаунтов показывается в панели до строки с точками.
+const ACC_PAGE: usize = 5;
 const CARD_ROWS: usize = 9;
 const MARGIN: f32 = 16.0;
 /// Сдвиги лепестков из раскладки data.rs: все четыре просвета между соседними
@@ -716,8 +718,28 @@ impl Xf {
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Main,
-    Acc,
     Net,
+}
+
+/// Строка-уведомление в карточке или панели: ошибка (янтарь) или итог (зелёный).
+#[derive(Clone)]
+struct Notice {
+    text: String,
+    good: bool,
+}
+
+fn warn(text: impl Into<String>) -> Option<Notice> {
+    Some(Notice {
+        text: text.into(),
+        good: false,
+    })
+}
+
+fn done(text: impl Into<String>) -> Option<Notice> {
+    Some(Notice {
+        text: text.into(),
+        good: true,
+    })
 }
 
 #[derive(Clone)]
@@ -761,6 +783,8 @@ struct Site {
     view: View,
     accs: Vec<Acc>,
     acc: usize,
+    /// Страница списка аккаунтов в панели (по четыре строки).
+    acc_page: usize,
     /// Сеть и kill-switch — свои у каждого лепестка.
     net_sys: bool,
     vpn_srv: usize,
@@ -769,7 +793,7 @@ struct Site {
     kill: bool,
     ready: bool,
     cooldown: Option<String>,
-    notice: Option<&'static str>,
+    notice: Option<Notice>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -778,12 +802,16 @@ enum Act {
     Ping(usize),
     Share(usize),
     View(usize, View),
-    AccSel(usize, usize),
-    AccDel(usize),
-    DelYes,
-    DelNo,
+    AccPanel(usize),
+    AccPick(usize, usize),
+    AccPage(usize, i32),
+    AccNew(usize),
+    AccRelogin(usize),
     AccCheck(usize),
-    AccGrab(usize),
+    AccAskDelete(usize),
+    AccDelYes,
+    AccDelNo,
+    LoginCancel,
     ServerSel(usize, usize),
     NetMode(usize),
     NetToggle(usize),
@@ -825,6 +853,9 @@ struct Clover {
     servers: Vec<String>,
     edit: Option<Edit>,
     del_confirm: Option<(usize, usize)>,
+    /// Открытая панель аккаунтов: индекс лепестка.
+    acc_open: Option<usize>,
+    action_seq: u64,
     shown: bool,
     alpha: f32,
     gap: f32,
@@ -1315,6 +1346,7 @@ impl Clover {
                     view: View::Main,
                     accs,
                     acc: 0,
+                    acc_page: 0,
                     net_sys: true,
                     vpn_srv: 0,
                     vpn_on: false,
@@ -1342,6 +1374,8 @@ impl Clover {
             servers: Vec::new(),
             edit: None,
             del_confirm: None,
+            acc_open: None,
+            action_seq: 0,
             shown: false,
             alpha,
             gap,
@@ -1420,9 +1454,9 @@ impl Clover {
                         });
                     self.sites[ed.i].vpn_srv = k;
                     self.sites[ed.i].net_sys = false;
-                    self.sites[ed.i].notice = Some("выбран сервер");
+                    self.sites[ed.i].notice = done("выбран сервер");
                 } else {
-                    self.sites[ed.i].notice = Some("проверь адрес");
+                    self.sites[ed.i].notice = warn("проверь адрес");
                 }
             }
             EditKind::Api => self.api = v,
@@ -1432,7 +1466,7 @@ impl Clover {
 
     fn send(&mut self, i: usize, cmd: Command) {
         if !clover::api::desktop::submit(cmd) {
-            self.sites[i].notice = Some("сервер недоступен");
+            self.sites[i].notice = warn("сервер недоступен");
         } else {
             self.sites[i].notice = None;
             self.sys_t = -10.;
@@ -1440,6 +1474,28 @@ impl Clover {
     }
 
     fn refresh(&mut self, v: &serde_json::Value, t: f64) {
+        // Итог последней команды — один раз на её номер: «проверено: 2»,
+        // «не сохранено» и прочие ответы движка вместо вечной плашки.
+        if let Some(action) = v.get("action") {
+            let seq = action["seq"].as_u64().unwrap_or(0);
+            if seq != self.action_seq {
+                self.action_seq = seq;
+                let message = action["msg"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !message.is_empty()
+                    && let Some(leaf) = action["leaf"].as_str()
+                    && let Some(i) = (0..self.sites.len()).find(|i| provider_name(*i) == leaf)
+                {
+                    self.sites[i].notice = Some(Notice {
+                        text: message,
+                        good: action["ok"] == true,
+                    });
+                }
+            }
+        }
         for (i, s) in self.sites.iter_mut().enumerate() {
             let key = provider_name(i);
             let leaf = &v["leaves"][key];
@@ -1461,9 +1517,6 @@ impl Clover {
                             self.servers.len() - 1
                         });
                 }
-            }
-            if v["action_ok"] == false {
-                s.notice = Some("не сохранено");
             }
             let stats = &v["stats"][key];
             s.observations = stats["requests"].as_u64();
@@ -1833,7 +1886,6 @@ fn draw_card(
     cw: f32,
     net: &NetView,
     edit: Option<&Edit>,
-    confirm: Option<usize>,
     hits: &mut Vec<(Rect, Act)>,
 ) {
     let cell = xf.s(cw);
@@ -1961,10 +2013,13 @@ fn draw_card(
             .cooldown
             .as_deref()
             .map_or(("○ нет доступа", DIM), |label| (label, AMBER)),
-        View::Acc => ("аккаунты", dim2),
         View::Net => ("впн · прокси", dim2),
     };
-    let (hdr, hcol) = s.notice.map(|n| (n, AMBER)).unwrap_or((hdr, hcol));
+    let notice_hdr = s.notice.as_ref().map(|n| clip(&n.text, 14));
+    let (hdr, hcol) = match (&notice_hdr, &s.notice) {
+        (Some(text), Some(n)) => (text.as_str(), if n.good { GREEN } else { AMBER }),
+        _ => (hdr, hcol),
+    };
     p.text(
         Pos2::new(right, y(0) + xf.s(1.5)),
         Align2::RIGHT_TOP,
@@ -2158,7 +2213,7 @@ fn draw_card(
             );
 
             // r8: [ аккаунт ] слева, [ впн ] справа
-            btn(hits, left, 8, "аккаунт", DIM2, 0, Act::View(i, View::Acc));
+            btn(hits, left, 8, "аккаунт", DIM2, 0, Act::AccPanel(i));
             btn(
                 hits,
                 right,
@@ -2168,103 +2223,6 @@ fn draw_card(
                 2,
                 Act::View(i, View::Net),
             );
-        }
-        View::Acc => {
-            let start = if s.acc >= 3 { s.acc - 2 } else { 0 };
-            for k in 0..3 {
-                let idx = start + k;
-                if idx >= s.accs.len() {
-                    break;
-                }
-                let row = 2 + k;
-                strip(row, left, right);
-                let sel = idx == s.acc;
-                let (rk, rc) = if sel { ("●", acc) } else { ("○", dim2) };
-                p.text(
-                    Pos2::new(left, y(row) + xf.s(1.0)),
-                    Align2::LEFT_TOP,
-                    rk,
-                    f_lbl.clone(),
-                    rc,
-                );
-                let nm = acc_title(&s.accs[idx], 16);
-                p.text(
-                    Pos2::new(left + cell, y(row) + xf.s(1.0)),
-                    Align2::LEFT_TOP,
-                    nm,
-                    f_lbl.clone(),
-                    if sel { ink } else { dim2 },
-                );
-                // A working account shows its plan; one that cannot answer right
-                // now says why instead — its plan stays in the detail block below.
-                let a = &s.accs[idx];
-                let side = if a.checked {
-                    or_dash(a.subscription.as_deref())
-                } else {
-                    a.status
-                };
-                p.text(
-                    Pos2::new(right, y(row) + xf.s(2.5)),
-                    Align2::RIGHT_TOP,
-                    side,
-                    f_sm.clone(),
-                    if sel { dim2 } else { faint },
-                );
-                hits.push((
-                    Rect::from_min_size(Pos2::new(left - 2.0, y(row)), Vec2::new(w + 4.0, lh)),
-                    Act::AccSel(i, idx),
-                ));
-            }
-            if let Some(a) = s.accs.get(s.acc) {
-                let email = clip(or_dash(a.email.as_deref()), 22);
-                line(5, "почта", &email, if a.checked { ink } else { dim2 });
-                line(6, "подписка", or_dash(a.subscription.as_deref()), dim2);
-            }
-            let editing = edit.filter(|e| e.i == i && matches!(e.kind, EditKind::AccRename));
-            if let Some(e) = editing {
-                strip(7, left, right);
-                let txt = match e.kind {
-                    EditKind::AccRename => format!("имя: {}_", e.buf),
-                    _ => format!("почта: {}_", e.buf),
-                };
-                p.text(
-                    Pos2::new(left, y(7) + xf.s(1.0)),
-                    Align2::LEFT_TOP,
-                    txt,
-                    f_lbl.clone(),
-                    ink,
-                );
-                btn(hits, left, 8, "ок", GREEN, 0, Act::EditOk);
-                btn(hits, right, 8, "отмена", DIM2, 2, Act::EditCancel);
-            } else if let Some(k) = confirm {
-                strip(7, left, right);
-                let nm: String = s.accs.get(k).map(|a| acc_title(a, 10)).unwrap_or_default();
-                p.text(
-                    Pos2::new(left, y(7) + xf.s(1.0)),
-                    Align2::LEFT_TOP,
-                    format!("удалить {}?", nm),
-                    f_lbl.clone(),
-                    ink,
-                );
-                btn(hits, left, 8, "да", RED, 0, Act::DelYes);
-                btn(hits, right, 8, "нет", DIM2, 2, Act::DelNo);
-            } else {
-                btn(hits, left, 7, "+ вход", DIM2, 0, Act::AccGrab(i));
-                if i != 0 && !s.accs.is_empty() {
-                    btn(
-                        hits,
-                        mid,
-                        7,
-                        "имя",
-                        DIM2,
-                        1,
-                        Act::EditStart(i, EditKind::AccRename),
-                    );
-                }
-                btn(hits, right, 7, "×", RED, 2, Act::AccDel(i));
-                btn(hits, left, 8, "обновить", DIM2, 0, Act::AccCheck(i));
-                btn(hits, right, 8, "назад", DIM2, 2, Act::View(i, View::Main));
-            }
         }
         View::Net => {
             // r2: режим — системный впн (только определяется) или свой сервер
@@ -2414,6 +2372,324 @@ fn draw_card(
     }
 }
 
+/// Панель аккаунтов лепестка. Сверху надпись «аккаунты», затем до пяти строк:
+/// имя, та же строка — почта и подписка либо состояние, в конце каждой строки
+/// письменное «…». Если аккаунтов больше пяти, шестой строкой — большое «…»,
+/// нажатие листает страницы. Под списком — действия выбранного и «+ войти».
+/// Возвращает прямоугольник панели и зоны нажатий.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_acc_panel(
+    p: &egui::Painter,
+    xf: &Xf,
+    cc: Pos2,
+    hub_r: f32,
+    cw: f32,
+    i: usize,
+    s: &Site,
+    edit: Option<&Edit>,
+    del_confirm: Option<(usize, usize)>,
+) -> (Rect, Vec<(Rect, Act)>) {
+    let cw12 = xf.s(cw);
+    let row_h = xf.s(CARD_LH);
+    let pw = cw12 * 34.0;
+    let rh = row_h * 0.95;
+    let f = mon(xf.s(11.0));
+    let f_s = mon(xf.s(9.8));
+    let n = s.accs.len();
+    let pages = n.div_ceil(ACC_PAGE).max(1);
+    let page = s.acc_page.min(pages - 1);
+    let start = page * ACC_PAGE;
+    let editing = edit.filter(|e| e.i == i && e.kind == EditKind::AccRename);
+    let confirm = del_confirm.filter(|(ci, _)| *ci == i).map(|(_, k)| k);
+    let has_sel = s.accs.get(s.acc).is_some();
+    // «…» сверху и снизу — как ползунок: есть аккаунты до или после страницы.
+    // Места под них и под пять строк держим всегда, чтобы панель не прыгала.
+    let paged = pages > 1;
+    let top_dots = paged && page > 0;
+    let bot_dots = paged && start + ACC_PAGE < n;
+    let slots = if paged { ACC_PAGE } else { n.max(1) };
+    let waiting = matches!(login::phase(), login::Phase::Waiting(w) if w == i);
+    let hint = if waiting {
+        login::hint()
+    } else {
+        s.notice
+            .as_ref()
+            .map(|n| n.text.clone())
+            .unwrap_or_default()
+    };
+    // Высота: те же блоки, что рисуются ниже, в том же порядке.
+    let mut total = rh * 0.30 + rh * 0.95;
+    total += if n == 0 { rh * 1.5 } else { rh * slots as f32 };
+    if paged {
+        total += rh * 0.88 * 2.0;
+    }
+    if editing.is_some() || confirm.is_some() || has_sel {
+        total += rh * 0.30 + rh * 0.95 * 2.0;
+    }
+    total += rh * 0.30 + rh * 0.95;
+    if !hint.is_empty() || waiting {
+        total += rh * 0.28 + rh * 0.85;
+    }
+    total += rh * 0.36;
+    let pan = Rect::from_min_size(
+        Pos2::new(cc.x - pw / 2.0, cc.y + hub_r + row_h * 0.45),
+        Vec2::new(pw, total),
+    );
+    p.rect_filled(pan, xf.s(7.0), bg(0.92));
+    let xl = pan.left() + cw12 * 1.4;
+    let xr = pan.right() - cw12 * 1.4;
+    let ink = Color32::from_rgb(0xe6, 0xec, 0xf6);
+    let accent = c(data::PETALS[i].color, 1.0);
+    let cws = p
+        .layout_no_wrap("M".to_owned(), f_s.clone(), DIM)
+        .size()
+        .x
+        .max(1.0);
+    let mut phits: Vec<(Rect, Act)> = Vec::new();
+    let mut yy = pan.top() + rh * 0.30;
+    p.text(
+        Pos2::new(pan.center().x, yy),
+        Align2::CENTER_TOP,
+        spaced("аккаунты"),
+        f.clone(),
+        DIM,
+    );
+    yy += rh * 0.95;
+    let big = mon(xf.s(13.5));
+    let dots_row = |phits: &mut Vec<(Rect, Act)>, y: f32, d: i32| {
+        p.text(
+            Pos2::new(pan.center().x, y - rh * 0.22),
+            Align2::CENTER_TOP,
+            "…",
+            big.clone(),
+            DIM2,
+        );
+        phits.push((
+            Rect::from_center_size(
+                Pos2::new(pan.center().x, y + rh * 0.44),
+                Vec2::new(cw12 * 5.0, rh * 0.8),
+            ),
+            Act::AccPage(i, d),
+        ));
+    };
+    if top_dots {
+        dots_row(&mut phits, yy, -1);
+    }
+    if paged {
+        yy += rh * 0.88;
+    }
+    let rows_y = yy;
+    if n == 0 {
+        p.text(
+            Pos2::new(pan.center().x, rows_y + rh * 0.35),
+            Align2::CENTER_TOP,
+            "аккаунтов ещё нет",
+            f.clone(),
+            DIM,
+        );
+        yy += rh * 1.5;
+    } else {
+        for k in 0..ACC_PAGE {
+            let idx = start + k;
+            let Some(a) = s.accs.get(idx) else {
+                break;
+            };
+            let ry = rows_y + k as f32 * rh;
+            let rr = Rect::from_min_max(
+                Pos2::new(xl - xf.s(2.0), ry - xf.s(0.5)),
+                Pos2::new(xr + xf.s(2.0), ry + rh - xf.s(2.0)),
+            );
+            let sel = idx == s.acc;
+            if sel {
+                p.rect_filled(rr, xf.s(3.0), bg(0.86));
+            }
+            let mut right = xr;
+            let (side, scol) = if a.checked {
+                (
+                    a.subscription.clone().unwrap_or_default(),
+                    if sel { DIM2 } else { DIM },
+                )
+            } else {
+                (a.status.to_string(), AMBER)
+            };
+            if !side.is_empty() {
+                let g = p.layout_no_wrap(side, f_s.clone(), scol);
+                let w = g.size().x;
+                p.galley(Pos2::new(right - w, ry + rh * 0.10), g, scol);
+                right -= w + cws;
+            }
+            // Имя — основным шрифтом, почта — мелким, в ту же строку.
+            let title = acc_title(a, 18);
+            let gw = p.layout_no_wrap(title.clone(), f.clone(), ink).size().x;
+            p.text(
+                Pos2::new(xl, ry),
+                Align2::LEFT_TOP,
+                title,
+                f.clone(),
+                if sel { ink } else { DIM2 },
+            );
+            let ex = xl + gw + cws * 1.3;
+            if let Some(mail) = a.email.as_deref().filter(|e| !e.is_empty()) {
+                let room = ((right - ex) / cws).floor() as usize;
+                if room >= 6 {
+                    p.text(
+                        Pos2::new(ex, ry + rh * 0.10),
+                        Align2::LEFT_TOP,
+                        clip(mail, room),
+                        f_s.clone(),
+                        DIM,
+                    );
+                }
+            }
+            phits.push((rr, Act::AccPick(i, idx)));
+        }
+        yy += rh * slots as f32;
+    }
+    if bot_dots {
+        // «…» под списком: нажатие листает дальше.
+        dots_row(&mut phits, yy, 1);
+    }
+    if paged {
+        yy += rh * 0.88;
+    }
+    // Кнопка [ слово ]; align: 0 — лево, 1 — центр, 2 — право.
+    let pbtn = |phits: &mut Vec<(Rect, Act)>,
+                y: f32,
+                x: f32,
+                label: &str,
+                col: Color32,
+                align: i8,
+                act: Act| {
+        let mut job = egui::text::LayoutJob::default();
+        for (text, color) in [("[ ", FAINT), (label, col), (" ]", FAINT)] {
+            job.append(
+                text,
+                0.,
+                egui::TextFormat {
+                    font_id: f.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        let galley = p.layout_job(job);
+        let wt = galley.size().x;
+        let x0 = match align {
+            0 => x,
+            1 => x - wt * 0.5,
+            _ => x - wt,
+        };
+        p.galley(Pos2::new(x0, y), galley, Color32::WHITE);
+        phits.push((
+            Rect::from_min_size(
+                Pos2::new(x0 - xf.s(1.5), y - xf.s(0.5)),
+                Vec2::new(wt + xf.s(3.0), rh * 0.8),
+            ),
+            act,
+        ));
+    };
+    if editing.is_some() || confirm.is_some() {
+        yy += rh * 0.30;
+        if let Some(e) = editing {
+            p.text(
+                Pos2::new(xl, yy),
+                Align2::LEFT_TOP,
+                format!("имя: {}_", e.buf),
+                f.clone(),
+                ink,
+            );
+        } else if let Some(k) = confirm {
+            let nm: String = s.accs.get(k).map(|a| acc_title(a, 14)).unwrap_or_default();
+            p.text(
+                Pos2::new(xl, yy),
+                Align2::LEFT_TOP,
+                format!("удалить {nm}?"),
+                f.clone(),
+                ink,
+            );
+        }
+        yy += rh * 0.95;
+        let (l1, c1, act1, l2, act2) = if editing.is_some() {
+            ("ок", GREEN, Act::EditOk, "отмена", Act::EditCancel)
+        } else {
+            ("да", RED, Act::AccDelYes, "нет", Act::AccDelNo)
+        };
+        pbtn(&mut phits, yy, xl, l1, c1, 0, act1);
+        pbtn(&mut phits, yy, xr, l2, DIM2, 2, act2);
+        yy += rh * 0.95;
+    } else if has_sel {
+        yy += rh * 0.30;
+        pbtn(
+            &mut phits,
+            yy,
+            xl,
+            "войти заново",
+            DIM2,
+            0,
+            Act::AccRelogin(i),
+        );
+        pbtn(&mut phits, yy, xr, "проверить", DIM2, 2, Act::AccCheck(i));
+        yy += rh * 0.95;
+        if i != 0 {
+            pbtn(
+                &mut phits,
+                yy,
+                xl,
+                "переименовать",
+                DIM2,
+                0,
+                Act::EditStart(i, EditKind::AccRename),
+            );
+        }
+        pbtn(&mut phits, yy, xr, "удалить", RED, 2, Act::AccAskDelete(i));
+        yy += rh * 0.95;
+    }
+    yy += rh * 0.30;
+    pbtn(
+        &mut phits,
+        yy,
+        pan.center().x,
+        "+ войти",
+        accent,
+        1,
+        Act::AccNew(i),
+    );
+    yy += rh * 0.95;
+    if !hint.is_empty() || waiting {
+        yy += rh * 0.28;
+        if !hint.is_empty() {
+            let room = if waiting { 24 } else { 30 };
+            let good = s.notice.as_ref().is_some_and(|n| n.good);
+            p.text(
+                Pos2::new(xl, yy),
+                Align2::LEFT_TOP,
+                clip(&hint, room),
+                f_s.clone(),
+                if waiting {
+                    ink
+                } else if good {
+                    GREEN
+                } else {
+                    AMBER
+                },
+            );
+        }
+        if waiting {
+            let g = p.layout_no_wrap("отмена".to_owned(), f_s.clone(), DIM2);
+            let w = g.size().x;
+            p.galley(Pos2::new(xr - w, yy), g, Color32::WHITE);
+            phits.push((
+                Rect::from_min_size(
+                    Pos2::new(xr - w - xf.s(1.5), yy - xf.s(0.6)),
+                    Vec2::new(w + xf.s(3.0), rh * 0.8),
+                ),
+                Act::LoginCancel,
+            ));
+        }
+    }
+    (pan, phits)
+}
+
 impl eframe::App for Clover {
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
@@ -2470,16 +2746,28 @@ impl Clover {
             self.refresh(&state, t);
             self.pending_until = 0.;
         }
-        if let Some(report) = login::take_report() {
+        if let Some((report, message)) = login::take_report() {
             match report {
                 login::Phase::Added(i) if i < self.sites.len() => {
-                    self.sites[i].notice = Some("аккаунт добавлен");
+                    let text = if message.is_empty() {
+                        "аккаунт добавлен".to_string()
+                    } else {
+                        message
+                    };
+                    self.sites[i].notice = done(text);
                     if clover::api::desktop::submit(Command::Refresh) {
                         self.pending_until = t + 0.5;
                     }
+                    ctx.request_repaint();
                 }
                 login::Phase::Failed(i) if i < self.sites.len() => {
-                    self.sites[i].notice = Some("вход не удался");
+                    let text = if message.is_empty() {
+                        "вход не удался".to_string()
+                    } else {
+                        message
+                    };
+                    self.sites[i].notice = warn(text);
+                    ctx.request_repaint();
                 }
                 _ => {}
             }
@@ -2849,9 +3137,6 @@ impl Clover {
             sys_name: self.sys_vpn.as_deref(),
         };
         for (i, meta) in data::PETALS.iter().enumerate() {
-            let conf = self
-                .del_confirm
-                .and_then(|(ci, ca)| (ci == i).then_some(ca));
             draw_card(
                 &p,
                 &xf,
@@ -2861,7 +3146,6 @@ impl Clover {
                 cw,
                 &net,
                 self.edit.as_ref(),
-                conf,
                 &mut hits,
             );
         }
@@ -3162,6 +3446,33 @@ impl Clover {
             }
         }
 
+        // ── панель аккаунтов ─────────────────────────────────
+        if let Some(i) = self.acc_open
+            && i < self.sites.len()
+        {
+            let xf = Xf {
+                k: pinned.map_or(xf.k, |a| a.0),
+                ..xf
+            };
+            let (pan, phits) = draw_acc_panel(
+                &p,
+                &xf,
+                cc,
+                hub_r,
+                cw,
+                i,
+                &self.sites[i],
+                self.edit.as_ref(),
+                self.del_confirm,
+            );
+            solid.push(pan);
+            settings_panel = Some(pan);
+            hits = phits;
+            if let Some((_, map, _)) = pinned {
+                ctx.transform_layer_shapes_after_rounding(p.layer_id(), map);
+            }
+        }
+
         // рабочая зона окна — только залитые лепестки и кнопки, остальное пропускает клики
         // A single scene transform AFTER rasterization preserves the complete text,
         // edge and button layout; glyphs do not get reshaped at every fractional size.
@@ -3328,6 +3639,7 @@ impl Clover {
         let dismiss_settings = dismiss_on_release(settings_panel, pos, clicked, self.slider_used);
         if dismiss_settings {
             self.cfg_open = false;
+            self.acc_open = None;
             self.edit = None;
             self.del_confirm = None;
             ctx.request_repaint();
@@ -3353,7 +3665,7 @@ impl Clover {
                 if !matches!(*act, Act::EditOk | Act::EditCancel | Act::EditStart(..)) {
                     self.edit = None;
                 }
-                if !matches!(*act, Act::AccDel(_) | Act::DelYes | Act::DelNo) {
+                if !matches!(*act, Act::AccAskDelete(_) | Act::AccDelYes | Act::AccDelNo) {
                     self.del_confirm = None;
                 }
                 match *act {
@@ -3361,36 +3673,83 @@ impl Clover {
                         i,
                         Command::Enabled(provider_name(i).into(), !self.sites[i].on),
                     ),
-                    Act::Ping(i) | Act::Share(i) | Act::AccCheck(i) => {
-                        self.send(i, Command::Refresh)
-                    }
+                    Act::Ping(i) | Act::Share(i) => self.send(i, Command::Refresh),
                     Act::View(i, v) => {
                         self.sites[i].view = v;
                         self.sites[i].notice = None;
                     }
-                    Act::AccSel(i, k) => {
-                        let s = &mut self.sites[i];
-                        if k < s.accs.len() {
-                            s.acc = k;
+                    Act::AccPanel(i) => {
+                        if i < self.sites.len() {
+                            self.acc_open = Some(i);
+                            self.cfg_open = false;
+                            self.edit = None;
+                            self.del_confirm = None;
+                            self.sites[i].acc_page = 0;
+                            self.sites[i].notice = None;
                         }
                     }
-                    Act::AccDel(i) => {
-                        if !self.sites[i].accs.is_empty() {
+                    Act::AccPick(i, k) => {
+                        if i < self.sites.len() && k < self.sites[i].accs.len() {
+                            self.sites[i].acc = k;
+                            self.sites[i].notice = None;
+                        }
+                    }
+                    Act::AccPage(i, dir) => {
+                        if i < self.sites.len() {
+                            let n = self.sites[i].accs.len();
+                            let pages = n.div_ceil(ACC_PAGE).max(1);
+                            let page = (self.sites[i].acc_page as i32 + dir)
+                                .rem_euclid(pages as i32)
+                                as usize;
+                            self.sites[i].acc_page = page;
+                            self.sites[i].acc = (page * ACC_PAGE).min(n.saturating_sub(1));
+                        }
+                    }
+                    Act::AccNew(i) => {
+                        if i < self.sites.len() {
+                            login::begin(i, login_url(i), provider_name(i));
+                            self.sites[i].notice = None;
+                        }
+                    }
+                    Act::AccRelogin(i) => {
+                        if i < self.sites.len()
+                            && let Some(a) = self.sites[i].accs.get(self.sites[i].acc)
+                        {
+                            let (label, replace) = if i == 0 {
+                                (None, Some(a.name.clone()))
+                            } else {
+                                (Some(a.name.clone()), None)
+                            };
+                            login::relogin(i, login_url(i), provider_name(i), label, replace);
+                            self.sites[i].notice = None;
+                        }
+                    }
+                    Act::AccCheck(i) => {
+                        if i < self.sites.len() {
+                            self.send(i, Command::Check(provider_name(i).into()));
+                        }
+                    }
+                    Act::AccAskDelete(i) => {
+                        if i < self.sites.len() && !self.sites[i].accs.is_empty() {
                             self.del_confirm = Some((i, self.sites[i].acc));
                         }
                     }
-                    Act::DelYes => {
+                    Act::AccDelYes => {
                         if let Some((i, k)) = self.del_confirm.take()
                             && let Some(a) = self.sites[i].accs.get(k)
                         {
                             self.send(i, Command::Delete(provider_name(i).into(), a.name.clone()));
                         }
                     }
-                    Act::DelNo => self.del_confirm = None,
+                    Act::AccDelNo => self.del_confirm = None,
+                    Act::LoginCancel => {
+                        login::cancel();
+                        ctx.request_repaint();
+                    }
                     Act::ServerSel(i, k) => {
                         if i < self.sites.len() && k < self.servers.len() {
                             if self.sites[i].vpn_on {
-                                self.sites[i].notice = Some("выключи сервер");
+                                self.sites[i].notice = warn("выключи сервер");
                             } else {
                                 self.sites[i].vpn_srv = k;
                                 self.sites[i].net_sys = false;
@@ -3401,7 +3760,7 @@ impl Clover {
                         if i < self.sites.len() {
                             let site = &mut self.sites[i];
                             if site.vpn_on {
-                                site.notice = Some("выключи сервер");
+                                site.notice = warn("выключи сервер");
                             } else {
                                 site.net_sys = !site.net_sys;
                                 site.notice = None;
@@ -3419,7 +3778,7 @@ impl Clover {
                                     Command::Proxy(provider_name(i).into(), Some(s.clone())),
                                 );
                             } else {
-                                self.sites[i].notice = Some("добавь сервер");
+                                self.sites[i].notice = warn("добавь сервер");
                             }
                         }
                     }
@@ -3464,10 +3823,6 @@ impl Clover {
                             })
                             .collect();
                         ctx.request_repaint();
-                    }
-                    Act::AccGrab(i) => {
-                        login::begin(i, login_url(i), provider_name(i));
-                        self.sites[i].notice = Some("вход в браузере");
                     }
                     Act::EditStart(i, kind) => {
                         let buf = if kind == EditKind::AccRename {
@@ -3570,6 +3925,7 @@ impl Clover {
                 }
                 if !inside_petal {
                     self.cfg_open = false;
+                    self.acc_open = None;
                     for st in self.sites.iter_mut() {
                         st.view = View::Main;
                     }
@@ -3593,6 +3949,7 @@ impl Clover {
         CAPTION.with(|z| {
             let mut z = z.borrow_mut();
             z.enabled = !self.cfg_open
+                && self.acc_open.is_none()
                 && self.edit.is_none()
                 && self.del_confirm.is_none()
                 && self.sites.iter().all(|s| s.view == View::Main);
@@ -3759,11 +4116,6 @@ fn cooldown_label(seconds: u64) -> Option<String> {
         3600..=86_400 => Some(format!("пауза {} ч", seconds.div_ceil(3600))),
         _ => Some("пауза > суток".into()),
     }
-}
-
-/// A field no probe ever filled is shown as a dash, never as a guess.
-fn or_dash(value: Option<&str>) -> &str {
-    value.unwrap_or("—")
 }
 
 /// Long values are cut with an ellipsis so they cannot run into the leader dots.
@@ -4211,8 +4563,6 @@ password = "nested-fixture"
         assert_eq!(a.status, "пауза");
         assert_eq!(a.email, None, "no address was reported, none is invented");
         assert_eq!(a.subscription, None);
-        assert_eq!(or_dash(a.email.as_deref()), "—");
-        assert_eq!(or_dash(a.subscription.as_deref()), "—");
         // Nulls and blanks from the engine are the same absence of a signal.
         let blank = account_row(&serde_json::json!({
             "id":"c","status":"valid","email":null,"subscription":"  "
@@ -4228,7 +4578,6 @@ password = "nested-fixture"
         .unwrap();
         assert_eq!(real.email.as_deref(), Some("a@b.test"));
         assert_eq!(real.subscription.as_deref(), Some("Plus"));
-        assert_eq!(or_dash(real.subscription.as_deref()), "Plus");
         assert_eq!(
             clip("verylongaddress@example.test", 22),
             "verylongaddress@examp…"
@@ -4309,5 +4658,166 @@ password = "nested-fixture"
             }
         }
         std::fs::write(format!("{dir}/hub.ppm"), ppm).expect("write preview");
+    }
+
+    /// Превью панели аккаунтов: список, итог проверки, подтверждение удаления.
+    /// Пишет PPM в CLOVER_QA_ACC_DIR.
+    #[test]
+    #[ignore = "пишет PPM-превью панели аккаунтов в CLOVER_QA_ACC_DIR"]
+    fn acc_panel_preview() {
+        let Ok(dir) = std::env::var("CLOVER_QA_ACC_DIR") else {
+            return;
+        };
+        let acc = |name: &str,
+                   checked: bool,
+                   status: &'static str,
+                   email: Option<&str>,
+                   sub: Option<&str>| Acc {
+            name: name.to_string(),
+            status,
+            email: email.map(str::to_string),
+            subscription: sub.map(str::to_string),
+            checked,
+        };
+        let site = |accs: Vec<Acc>, acc: usize, notice: Option<Notice>| Site {
+            on: true,
+            ms: 390.,
+            tok: "—".into(),
+            share: 12,
+            rps: 0.4,
+            hist: [0; 9],
+            observations: Some(4),
+            busy_until: None,
+            activity: contours::Activity::default(),
+            view: View::Main,
+            accs,
+            acc,
+            acc_page: 0,
+            net_sys: true,
+            vpn_srv: 0,
+            vpn_on: false,
+            route: None,
+            kill: false,
+            ready: true,
+            cooldown: None,
+            notice,
+        };
+        let chatgpt = vec![
+            acc(
+                "gpt1",
+                true,
+                "настроен",
+                Some("maxiduoservice@gmail.com"),
+                Some("Plus"),
+            ),
+            acc(
+                "gpt2",
+                false,
+                "нужен вход",
+                Some("second.box@gmail.com"),
+                Some("Free"),
+            ),
+            acc("gpt3", true, "настроен", None, None),
+            acc("gpt4", true, "настроен", None, Some("Pro")),
+            acc("gpt5", true, "настроен", None, None),
+            acc(
+                "gpt6",
+                true,
+                "настроен",
+                Some("third.box@gmail.com"),
+                Some("Plus"),
+            ),
+        ];
+        let claude = vec![acc(
+            "ak-x9Kd2…",
+            true,
+            "настроен",
+            Some("maxiduoservice@gmail.com"),
+            Some("Free"),
+        )];
+        type PanelState = (usize, Site, Option<Edit>, Option<(usize, usize)>);
+        let states: Vec<PanelState> = vec![
+            (1, site(chatgpt.clone(), 0, None), None, None),
+            (
+                0,
+                site(
+                    claude,
+                    0,
+                    Some(Notice {
+                        text: "проверено: 1".into(),
+                        good: true,
+                    }),
+                ),
+                None,
+                None,
+            ),
+            (1, site(chatgpt.clone(), 1, None), None, Some((1, 1))),
+            (
+                1,
+                Site {
+                    acc_page: 1,
+                    ..site(chatgpt, 5, None)
+                },
+                None,
+                None,
+            ),
+        ];
+        let k = 0.507 * 2.5;
+        let (w, h) = (1520u32, 420u32);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            let p = ui.painter().clone();
+            // A lighter backdrop so the panel's rounded dark card reads as a card.
+            p.rect_filled(ui.max_rect(), 0.0, Color32::from_rgb(0x24, 0x2c, 0x38));
+            let cw = p
+                .layout_no_wrap("M".to_owned(), mon(CARD_FONT), Color32::WHITE)
+                .size()
+                .x;
+            let xf = Xf {
+                bx: 0.,
+                by: 0.,
+                k,
+                d: [Vec2::ZERO; 4],
+            };
+            let hub_r = xf.s(20.0);
+            for (j, (i, s, edit, confirm)) in states.iter().enumerate() {
+                let cc = Pos2::new(200.0 + 380.0 * j as f32, 30.0);
+                let (pan, phits) =
+                    draw_acc_panel(&p, &xf, cc, hub_r, cw, *i, s, edit.as_ref(), *confirm);
+                for (k, (r, _)) in phits.iter().enumerate() {
+                    assert!(
+                        pan.contains_rect(*r),
+                        "state {j}: hit {k} outside panel: {r:?} pan {pan:?}"
+                    );
+                    for (k2, (r2, _)) in phits.iter().enumerate().skip(k + 1) {
+                        assert!(
+                            r.intersect(*r2).area() < 1.0,
+                            "state {j}: hits {k} and {k2} overlap: {r:?} vs {r2:?}"
+                        );
+                    }
+                }
+            }
+        });
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut delta = out.textures_delta;
+        let mut raster = crate::native_raster::Raster::default();
+        let px = raster
+            .render(w, h, out.pixels_per_point, &prims, &mut delta)
+            .expect("acc panel preview");
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for &p in px {
+            let [b, g, r, a] = p.to_le_bytes();
+            for (v, bg) in [(r, 20u32), (g, 23), (b, 27)] {
+                ppm.push((v as u32 + (255 - u32::from(a)) * bg / 255).min(255) as u8);
+            }
+        }
+        std::fs::write(format!("{dir}/acc_panel.ppm"), ppm).expect("write preview");
     }
 }

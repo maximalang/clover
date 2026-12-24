@@ -473,6 +473,32 @@ async fn add_claude(
         },
         "valid",
     );
+    // Ask claude.ai before saving: a session the site already refuses must not
+    // enter the pool dressed as a working account. A network failure is not a
+    // verdict on the cookie, so it lets the account through.
+    let mut verified = false;
+    if may_probe() {
+        let status = CookieStatus {
+            cookie: parsed.clone(),
+            ..Default::default()
+        };
+        if let Ok(verdict) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::claude_web_state::ClaudeWebState::check_cookie(pool.clone(), status),
+        )
+        .await
+        {
+            match verdict {
+                Ok(()) => verified = true,
+                Err(error) if claude_login_refused(&error) => {
+                    return Err(ApiError::bad_request(format!(
+                        "claude: сайт не принял вход ({error}) — войдите заново"
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+    }
     if let Some(label) = body
         .label
         .as_deref()
@@ -488,19 +514,33 @@ async fn add_claude(
         ..Default::default()
     });
     persist(pool).await?;
-    // The accounts panel shows the address and plan bootstrap names; asking the
-    // site right away means they appear before the account's first turn.
-    if may_probe() {
+    // The accounts panel shows the address and plan bootstrap names; on a clean
+    // check these are already recorded, otherwise ask once in the background.
+    if may_probe() && !verified {
         let handle = pool.clone();
         let cookie = CookieStatus {
             cookie: parsed,
             ..Default::default()
         };
         tokio::spawn(async move {
-            crate::claude_web_state::ClaudeWebState::probe_cookie(handle, cookie).await;
+            let _ = crate::claude_web_state::ClaudeWebState::probe_cookie(handle, cookie).await;
         });
     }
     Ok((StatusCode::CREATED, Json(json!({ "account": view }))))
+}
+
+/// Does this bootstrap error mean the site rejected the session itself?
+fn claude_login_refused(error: &crate::error::ClewdrError) -> bool {
+    use crate::{config::Reason, error::ClewdrError};
+    matches!(
+        error,
+        ClewdrError::InvalidCookie {
+            reason: Reason::Null | Reason::Disabled
+        } | ClewdrError::ClaudeHttpError {
+            code: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+            ..
+        }
+    )
 }
 
 async fn add_grok(
@@ -673,6 +713,20 @@ async fn add_gemini(
     session
         .validate()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    // Ask Google before saving: an anonymous app page means the cookies are dead
+    // and the account must not enter the pool as if the sign-in had worked.
+    let mut verified = false;
+    if may_probe() {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), session.verify()).await {
+            Ok(Ok(())) => verified = true,
+            Ok(Err(crate::providers::gemini::error::GeminiError::Auth { .. })) => {
+                return Err(ApiError::bad_request(
+                    "gemini: Google не принял вход — войдите заново".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
 
     let config = CLEWDR_CONFIG.load();
     let mut accounts = config.gemini_accounts.clone();
@@ -700,7 +754,7 @@ async fn add_gemini(
     );
     // The app page names the signed-in address; reading it now means the panel
     // shows it before the account's first turn.
-    if may_probe() {
+    if may_probe() && !verified {
         tokio::spawn(async move { session.probe().await });
     }
     let (email, subscription) = described("gemini", &candidate.cookie);

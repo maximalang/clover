@@ -1,20 +1,20 @@
-//! Вход нового аккаунта: отдельное окно системного браузера со своим профилем
+//! Вход аккаунта: отдельное окно системного браузера со своим профилем
 //! (`%LOCALAPPDATA%\clover\browser`) и портом CDP 9333. Фоновый поток раз в
 //! ~1.2 с читает cookie страницы входа и, как только появилась сессионная
-//! cookie провайдера, отдаёт её движку (`Command::Add`). Главный поток окна
-//! при этом не простаивает и не замирает.
+//! cookie провайдера, отдаёт её движку (`Command::Add`) и ждёт вердикт движка.
+//! Главный поток окна при этом не простаивает и не замирает.
 
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use clover::api::desktop::Command;
+use clover::api::desktop::{Command, result_of, submit};
 
 /// Порт CDP изолированного профиля входа.
 const CDP_PORT: u16 = 9333;
@@ -22,6 +22,8 @@ const CDP_PORT: u16 = 9333;
 const LIMIT: Duration = Duration::from_secs(300);
 /// Как часто проверяем cookie в открытом браузере.
 const POLL: Duration = Duration::from_millis(1200);
+/// Сколько ждём ответ движка на добавленную cookie.
+const RESULT_WAIT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -31,28 +33,39 @@ pub enum Phase {
     Waiting(usize),
     /// Аккаунт добавлен движком.
     Added(usize),
-    /// Не вышло: движок недоступен или время вышло.
+    /// Не вышло: движок недоступен, вход отклонён или время вышло.
     Failed(usize),
 }
 
-/// Что делает один заход к окну браузера.
-enum Grab {
-    /// Ещё нет сессионной cookie (или браузер закрыт) — ждём дальше.
-    Wait,
-    /// Cookie забрана и передана движку.
-    Added,
-    /// Движок не принял команду (сервер не отвечает).
-    Refused,
+/// Одно задание входа: что открыть и куда отдать забранную cookie.
+#[derive(Clone)]
+struct Job {
+    leaf: usize,
+    provider: &'static str,
+    url: &'static str,
+    /// Повторный вход в существующий аккаунт: имя, которое он сохраняет.
+    label: Option<String>,
+    /// claude: идентификатор старого аккаунта, который заменит новый вход.
+    replace_id: Option<String>,
+    /// Номер задания: новый `begin`/`cancel` меняет его, и старый поток сдаётся.
+    serial: u64,
 }
 
 static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
-/// (лепесток, провайдер, адрес входа) текущего ожидания.
-static JOB: Mutex<Option<(usize, &'static str, &'static str)>> = Mutex::new(None);
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+/// Живая строка состояния под панелью: «открываю браузер…», «войдите…».
+static HINT: Mutex<String> = Mutex::new(String::new());
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static GEN: AtomicU64 = AtomicU64::new(0);
 
 fn set_phase(phase: Phase) {
     if let Ok(mut g) = PHASE.lock() {
         *g = phase;
+    }
+}
+fn set_hint(text: &str) {
+    if let Ok(mut g) = HINT.lock() {
+        *g = text.to_string();
     }
 }
 
@@ -68,71 +81,154 @@ pub fn pending() -> bool {
     matches!(phase(), Phase::Waiting(_))
 }
 
-/// Итог входа: отдаётся один раз, фаза сбрасывается в `Idle`.
-pub fn take_report() -> Option<Phase> {
+/// Строка состояния текущего входа (или чем он кончился, до `take_report`).
+#[must_use]
+pub fn hint() -> String {
+    HINT.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Итог входа: фаза и сообщение. Отдаётся один раз, фаза сбрасывается в `Idle`.
+pub fn take_report() -> Option<(Phase, String)> {
     let mut g = PHASE.lock().ok()?;
-    match *g {
-        Phase::Added(_) | Phase::Failed(_) => {
-            let report = *g;
-            *g = Phase::Idle;
-            Some(report)
-        }
-        _ => None,
+    let report = *g;
+    if !matches!(report, Phase::Added(_) | Phase::Failed(_)) {
+        return None;
+    }
+    *g = Phase::Idle;
+    let message = HINT
+        .lock()
+        .map(|mut h| std::mem::take(&mut *h))
+        .unwrap_or_default();
+    Some((report, message))
+}
+
+/// Начать вход нового аккаунта: окно браузера + ожидание сессионной cookie.
+pub fn begin(i: usize, url: &'static str, provider: &'static str) {
+    start(Job {
+        leaf: i,
+        provider,
+        url,
+        label: None,
+        replace_id: None,
+        serial: GEN.fetch_add(1, Ordering::SeqCst) + 1,
+    });
+}
+
+/// Войти заново в существующий аккаунт: та же строка (имя и маршрут) получает
+/// свежую cookie. Для claude строку задаёт `replace_id` — у cookie нет имени.
+pub fn relogin(
+    i: usize,
+    url: &'static str,
+    provider: &'static str,
+    label: Option<String>,
+    replace_id: Option<String>,
+) {
+    start(Job {
+        leaf: i,
+        provider,
+        url,
+        label,
+        replace_id,
+        serial: GEN.fetch_add(1, Ordering::SeqCst) + 1,
+    });
+}
+
+/// Отменить ожидание входа (кнопка «отмена»).
+pub fn cancel() {
+    GEN.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut g) = JOB.lock() {
+        *g = None;
+    }
+    set_hint("");
+    set_phase(Phase::Idle);
+}
+
+fn current_job() -> Option<Job> {
+    JOB.lock().ok().and_then(|g| g.clone())
+}
+
+/// Снять задание, только если его ещё не заменили новым.
+fn clear_job(serial: u64) {
+    if let Ok(mut g) = JOB.lock()
+        && g.as_ref().is_some_and(|job| job.serial == serial)
+    {
+        *g = None;
     }
 }
 
-/// Начать (или перенацелить) вход: открыть страницу входа провайдера в
-/// отдельном окне браузера и ждать сессионную cookie в фоне.
-pub fn begin(i: usize, url: &'static str, provider: &'static str) {
+fn start(job: Job) {
+    let leaf = job.leaf;
     if let Ok(mut g) = JOB.lock() {
-        *g = Some((i, provider, url));
+        *g = Some(job);
     }
-    set_phase(Phase::Waiting(i));
+    set_hint("открываю окно браузера…");
+    set_phase(Phase::Waiting(leaf));
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(move || {
-        let start = Instant::now();
-        let mut opened: Option<usize> = None;
-        while let Some((i, provider, url)) = JOB.lock().ok().and_then(|g| *g) {
-            if opened != Some(i) {
-                if !open_login_browser(url) {
-                    set_phase(Phase::Failed(i));
-                    if let Ok(mut g) = JOB.lock() {
-                        *g = None;
-                    }
-                    break;
-                }
-                opened = Some(i);
-            }
-            match grab(i, provider) {
-                Grab::Added => {
-                    set_phase(Phase::Added(i));
-                    if let Ok(mut g) = JOB.lock() {
-                        *g = None;
-                    }
-                    break;
-                }
-                Grab::Refused => {
-                    set_phase(Phase::Failed(i));
-                    if let Ok(mut g) = JOB.lock() {
-                        *g = None;
-                    }
-                    break;
-                }
-                Grab::Wait => {}
-            }
-            if start.elapsed() > LIMIT {
-                set_phase(Phase::Failed(i));
-                if let Ok(mut g) = JOB.lock() {
-                    *g = None;
-                }
+    std::thread::spawn(worker);
+}
+
+#[allow(clippy::too_many_lines)]
+fn worker() {
+    loop {
+        while let Some(job) = current_job() {
+            if !run_job(&job) {
                 break;
             }
-            std::thread::sleep(POLL);
         }
         RUNNING.store(false, Ordering::SeqCst);
-    });
+        // A new begin() may have arrived right after the queue emptied and
+        // before the flag was cleared; pick it up instead of stranding it.
+        if current_job().is_none() || RUNNING.swap(true, Ordering::SeqCst) {
+            break;
+        }
+    }
+}
+
+/// Одно задание целиком. `true` — задание кончилось, можно брать следующее.
+#[allow(clippy::too_many_lines)]
+fn run_job(job: &Job) -> bool {
+    let start = Instant::now();
+    if let Err(message) = open_login_browser(job) {
+        finish(job.serial, Phase::Failed(job.leaf), &message);
+        return true;
+    }
+    set_hint("войдите в открывшемся окне браузера");
+    let mut misses = 0u8;
+    while current_job().is_some_and(|cur| cur.serial == job.serial) {
+        if grab(job.leaf, job.provider, job).is_some() {
+            close_login_browser();
+            return true;
+        }
+        if !cdp_up() {
+            misses = misses.saturating_add(1);
+            if misses >= 3 {
+                finish(
+                    job.serial,
+                    Phase::Failed(job.leaf),
+                    "окно входа закрыто без входа на сайт",
+                );
+                return true;
+            }
+        } else {
+            misses = 0;
+        }
+        if start.elapsed() > LIMIT {
+            close_login_browser();
+            finish(job.serial, Phase::Failed(job.leaf), "время входа вышло");
+            return true;
+        }
+        std::thread::sleep(POLL);
+    }
+    true
+}
+
+/// Завершить задание: сообщение в подсказку, фаза, снять задание.
+fn finish(serial: u64, phase: Phase, message: &str) {
+    set_hint(message);
+    set_phase(phase);
+    clear_job(serial);
 }
 
 /// Домены, с которых берутся cookie провайдера.
@@ -184,23 +280,92 @@ fn browser_exe() -> Option<&'static str> {
     .find(|path| std::path::Path::new(path).exists())
 }
 
-/// Открыть системный браузер на странице входа: отдельный профиль и порт CDP,
-/// чтобы можно было прочитать cookie и не трогать личный профиль владельца.
-fn open_login_browser(url: &str) -> bool {
-    let Some(exe) = browser_exe() else {
-        return false;
-    };
+fn profile_dir() -> String {
     let dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let profile = format!("{dir}\\clover\\browser");
+    format!("{dir}\\clover\\browser")
+}
+
+/// Открыть чистый вход: закрыть прежнее окно входа, поднять новое и снять с
+/// профиля cookie прошлой сессии, чтобы старый вход не был принят за новый.
+fn open_login_browser(job: &Job) -> Result<(), String> {
+    let Some(exe) = browser_exe() else {
+        return Err("не найден Edge или Chrome".to_string());
+    };
+    if cdp_up() {
+        close_login_browser();
+        wait_port(false, Duration::from_secs(3));
+        if cdp_up() {
+            kill_port_owner();
+            wait_port(false, Duration::from_secs(3));
+        }
+        if cdp_up() {
+            return Err("прежнее окно входа не закрылось — закройте его вручную".to_string());
+        }
+    }
+    let profile = profile_dir();
     let _ = std::fs::create_dir_all(&profile);
     std::process::Command::new(exe)
         .arg(format!("--remote-debugging-port={CDP_PORT}"))
         .arg(format!("--user-data-dir={profile}"))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg(url)
+        .arg("about:blank")
         .spawn()
-        .is_ok()
+        .map_err(|error| format!("не удалось открыть браузер: {error}"))?;
+    if !wait_port(true, Duration::from_secs(15)) {
+        return Err("окно браузера не открылось".to_string());
+    }
+    let domains = cookie_domains(job.leaf);
+    if let Some(path) = cdp_ws_path(domains) {
+        let _ = cdp_call(&path, r#"{"id":1,"method":"Network.clearBrowserCookies"}"#);
+    }
+    // Only now the page is the provider's sign-in form; the stripped profile
+    // cannot hand back the session of a previous sign-in.
+    if let Some(path) = cdp_ws_path(domains) {
+        let request = format!(
+            r#"{{"id":1,"method":"Page.navigate","params":{{"url":"{}"}}}}"#,
+            job.url
+        );
+        let _ = cdp_call(&path, &request);
+    }
+    Ok(())
+}
+
+fn wait_port(up: bool, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if cdp_up() == up {
+            return true;
+        }
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Last resort when the login window ignores `Browser.close`: end the process
+/// that listens on the CDP port (it is our own isolated window).
+fn kill_port_owner() {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("netstat")
+            .args(["-ano", "-p", "TCP"])
+            .output();
+        let Ok(output) = output else { return };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(local), Some(pid)) = (fields.nth(1), fields.nth(2)) else {
+                continue;
+            };
+            if local.ends_with(&format!(":{CDP_PORT}")) && line.contains("LISTENING") {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", pid, "/F"])
+                    .output();
+            }
+        }
+    }
 }
 
 fn cdp_up() -> bool {
@@ -211,25 +376,49 @@ fn cdp_up() -> bool {
     .is_ok()
 }
 
-fn cdp_ws_path() -> Option<String> {
+/// Тело ответа CDP-HTTP (`/json`, `/json/version`).
+fn cdp_http(path: &str) -> Option<String> {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, CDP_PORT)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(900)));
-    s.write_all(b"GET /json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .ok()?;
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .ok()?;
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf).into_owned();
     let (_, body) = text.split_once("\r\n\r\n")?;
-    let list: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    Some(body.trim().to_string())
+}
+
+/// WS-путь вкладки: предпочитаем страницу провайдера, иначе первую.
+fn cdp_ws_path(domains: &[&str]) -> Option<String> {
+    let body = cdp_http("/json")?;
+    let list: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let mut fallback = None;
     for tab in list.as_array()? {
-        if tab.get("type").and_then(|v| v.as_str()) == Some("page")
-            && let Some(url) = tab.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
-        {
-            let path = url.split("://").nth(1)?.split_once('/')?.1;
-            return Some(format!("/{path}"));
+        if tab.get("type").and_then(|v| v.as_str()) != Some("page") {
+            continue;
         }
+        let Some(path) = tab
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .and_then(|url| {
+                url.split("://")
+                    .nth(1)?
+                    .split_once('/')
+                    .map(|(_, p)| format!("/{p}"))
+            })
+        else {
+            continue;
+        };
+        let page = tab.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if domains.iter().any(|d| page.contains(d)) {
+            return Some(path);
+        }
+        fallback.get_or_insert(path);
     }
-    None
+    fallback
 }
 
 /// Один CDP-запрос поверх WebSocket; ждём ответ с `id=1`.
@@ -299,7 +488,7 @@ fn cdp_call(path: &str, request: &str) -> Option<serde_json::Value> {
 }
 
 fn browser_cookies() -> Option<Vec<(String, String, String)>> {
-    let path = cdp_ws_path()?;
+    let path = cdp_ws_path(&["claude.ai", "chatgpt.com", "google.com", "grok.com"])?;
     let reply = cdp_call(&path, r#"{"id":1,"method":"Network.getAllCookies"}"#)?;
     let arr = reply.get("result")?.get("cookies")?.as_array()?;
     let mut out = Vec::new();
@@ -316,24 +505,57 @@ fn browser_cookies() -> Option<Vec<(String, String, String)>> {
     Some(out)
 }
 
-fn grab(i: usize, provider: &str) -> Grab {
-    if !cdp_up() {
-        return Grab::Wait;
+/// Закрыть окно входа после того, как cookie забрана (профиль остаётся чистым).
+fn close_login_browser() {
+    if let Some(path) = cdp_browser_ws() {
+        let _ = cdp_call(&path, r#"{"id":1,"method":"Browser.close"}"#);
     }
-    let Some(cookies) = browser_cookies() else {
-        return Grab::Wait;
-    };
-    let Some(cookie) = pick_cookie_header(i, &cookies) else {
-        return Grab::Wait;
-    };
-    if clover::api::desktop::submit(Command::Add {
+}
+
+fn cdp_browser_ws() -> Option<String> {
+    let body = cdp_http("/json/version")?;
+    let version: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let url = version.get("webSocketDebuggerUrl")?.as_str()?;
+    let path = url.split("://").nth(1)?.split_once('/')?.1;
+    Some(format!("/{path}"))
+}
+
+/// Забрать cookie и отдать движку. `Some` — задание закончено (успех или отказ
+/// движка), `None` — ждём дальше.
+fn grab(i: usize, provider: &str, job: &Job) -> Option<()> {
+    let cookies = browser_cookies()?;
+    let cookie = pick_cookie_header(i, &cookies)?;
+    let tag = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if !submit(Command::Add {
         provider: provider.to_string(),
         cookie,
+        label: job.label.clone(),
+        replace_id: job.replace_id.clone(),
+        tag,
     }) {
-        Grab::Added
-    } else {
-        Grab::Refused
+        finish(job.serial, Phase::Failed(i), "движок не принял команду");
+        return Some(());
     }
+    set_hint("проверяю вход на сайте…");
+    let start = Instant::now();
+    while start.elapsed() < RESULT_WAIT && current_job().is_some_and(|cur| cur.serial == job.serial)
+    {
+        match result_of(tag) {
+            Some(Ok(message)) => {
+                finish(job.serial, Phase::Added(i), &message);
+                return Some(());
+            }
+            Some(Err(message)) => {
+                finish(job.serial, Phase::Failed(i), &message);
+                return Some(());
+            }
+            None => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+    if current_job().is_some_and(|cur| cur.serial == job.serial) {
+        finish(job.serial, Phase::Failed(i), "движок не ответил на вход");
+    }
+    Some(())
 }
 
 #[cfg(test)]

@@ -274,6 +274,18 @@ impl Session {
         let _ = self.params(&client, false).await;
     }
 
+    /// The same app-page request with Google's verdict kept, for the account-add
+    /// path that must not save a dead cookie.
+    ///
+    /// # Errors
+    /// [`GeminiError::Auth`] when the page came back anonymous, or the site or
+    /// transport failure.
+    pub async fn verify(&self) -> Result<(), GeminiError> {
+        self.validate()?;
+        let client = client_for(self.egress.as_deref())?;
+        self.params(&client, false).await.map(|_| ())
+    }
+
     /// Sends one prompt and returns the finished answer.
     ///
     /// # Errors
