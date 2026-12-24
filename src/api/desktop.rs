@@ -10,7 +10,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::{
-    accounts::PatchAccount,
+    accounts::{AddAccount, PatchAccount},
     state::{EnabledBody, KillBody},
 };
 use crate::services::cookie_pool::CookiePool;
@@ -23,6 +23,11 @@ pub enum Command {
     Proxy(String, Option<String>),
     Rename(String, String, String),
     Delete(String, String),
+    /// A fresh cookie header picked up from the browser login window.
+    Add {
+        provider: String,
+        cookie: String,
+    },
 }
 static SENDER: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 static LATEST: Mutex<Option<Value>> = Mutex::new(None);
@@ -71,6 +76,7 @@ pub(crate) fn start(pool: CookiePool) {
                 Command::Delete(name, id) => super::api_delete_account(state, Path((name, id)))
                     .await
                     .is_ok(),
+                Command::Add { provider, cookie } => add_account(state, provider, cookie).await,
             };
             if let Ok(Json(mut value)) = super::api_get_state(State(pool.clone())).await {
                 if let Some(fields) = value.as_object_mut() {
@@ -155,6 +161,58 @@ pub fn public_proxy(raw: &str) -> Option<String> {
     wreq::Proxy::all(url.as_str()).ok()?;
     Some(url.as_str().trim_end_matches('/').to_owned())
 }
+/// Добавить аккаунт, забранный из окна браузера: со свежим именем, чтобы он не
+/// затёр ранее добавленный «unnamed».
+async fn add_account(state: State<CookiePool>, provider: String, cookie: String) -> bool {
+    let label = fresh_label(&provider);
+    let body = AddAccount {
+        provider,
+        label,
+        cookie,
+        ..AddAccount::default()
+    };
+    super::api_post_account(state, Json(body)).await.is_ok()
+}
+
+/// Имя для аккаунта, добавленного входом из браузера: свой «gpt3» вместо
+/// второго «unnamed», чтобы новый вход не затирал прежний аккаунт.
+fn fresh_label(provider: &str) -> Option<String> {
+    use crate::providers::{
+        chatgpt::config::ChatgptAccount, gemini::config::GeminiAccount, grok::config::GrokAccount,
+    };
+    let config = crate::config::CLEWDR_CONFIG.load();
+    let (prefix, taken): (&str, Vec<&str>) = match provider {
+        "grok" => (
+            "grok",
+            config
+                .grok_accounts
+                .iter()
+                .map(GrokAccount::display_name)
+                .collect(),
+        ),
+        "gemini" => (
+            "gemini",
+            config
+                .gemini_accounts
+                .iter()
+                .map(GeminiAccount::display_name)
+                .collect(),
+        ),
+        "chatgpt" => (
+            "gpt",
+            config
+                .chatgpt_accounts
+                .iter()
+                .map(ChatgptAccount::display_name)
+                .collect(),
+        ),
+        _ => return None,
+    };
+    (1..=taken.len() + 1)
+        .map(|n| format!("{prefix}{n}"))
+        .find(|name| !taken.contains(&name.as_str()))
+}
+
 async fn update_proxy(pool: &CookiePool, name: &str, raw: Option<String>) -> bool {
     let mut next = crate::config::CLEWDR_CONFIG.load_full().as_ref().clone();
     let route = if let Some(raw) = raw {

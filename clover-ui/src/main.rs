@@ -4,6 +4,7 @@ mod brand_icons;
 mod contours;
 #[allow(dead_code)] // generated artwork includes unused reference metrics
 mod data;
+mod login;
 mod native_host;
 mod native_raster;
 mod native_surface;
@@ -557,6 +558,16 @@ fn bg(a: f32) -> Color32 {
 }
 
 // системный VPN: ищем поднятый туннельный адаптер (wintun/wireguard/openvpn/tap/...)
+/// Что показывать в списке аккаунтов: имя, а без имени — почта или прочерк.
+fn acc_title(a: &Acc, max: usize) -> String {
+    let raw = if a.name.is_empty() || a.name == "unnamed" {
+        a.email.as_deref().filter(|e| !e.is_empty()).unwrap_or("—")
+    } else {
+        a.name.as_str()
+    };
+    raw.chars().take(max).collect()
+}
+
 fn sys_vpn() -> Option<String> {
     use windows::Win32::NetworkManagement::{
         IpHelper::{
@@ -2179,7 +2190,7 @@ fn draw_card(
                     f_lbl.clone(),
                     rc,
                 );
-                let nm: String = s.accs[idx].name.chars().take(16).collect();
+                let nm = acc_title(&s.accs[idx], 16);
                 p.text(
                     Pos2::new(left + cell, y(row) + xf.s(1.0)),
                     Align2::LEFT_TOP,
@@ -2230,11 +2241,7 @@ fn draw_card(
                 btn(hits, right, 8, "отмена", DIM2, 2, Act::EditCancel);
             } else if let Some(k) = confirm {
                 strip(7, left, right);
-                let nm: String = s
-                    .accs
-                    .get(k)
-                    .map(|a| a.name.chars().take(10).collect())
-                    .unwrap_or_default();
+                let nm: String = s.accs.get(k).map(|a| acc_title(a, 10)).unwrap_or_default();
                 p.text(
                     Pos2::new(left, y(7) + xf.s(1.0)),
                     Align2::LEFT_TOP,
@@ -2466,6 +2473,20 @@ impl Clover {
             self.refresh(&state, t);
             self.pending_until = 0.;
         }
+        if let Some(report) = login::take_report() {
+            match report {
+                login::Phase::Added(i) if i < self.sites.len() => {
+                    self.sites[i].notice = Some("аккаунт добавлен");
+                    if clover::api::desktop::submit(Command::Refresh) {
+                        self.pending_until = t + 0.5;
+                    }
+                }
+                login::Phase::Failed(i) if i < self.sites.len() => {
+                    self.sites[i].notice = Some("вход не удался");
+                }
+                _ => {}
+            }
+        }
         if t - self.sys_t > 2.0 {
             self.sys_t = t;
             // Windows adapter discovery is independent of request statistics.
@@ -2499,6 +2520,11 @@ impl Clover {
             animating,
             t < self.pending_until || checking,
         ));
+        // Ждём вход в браузере: отчёт фонового потока должен попасть в окно
+        // в пределах секунды, даже когда анимации выключены.
+        if login::pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(700));
+        }
 
         // первый кадр: окно влезает в экран и встаёт по центру
         if !self.fitted
@@ -3443,26 +3469,21 @@ impl Clover {
                         ctx.request_repaint();
                     }
                     Act::AccGrab(i) => {
-                        self.sites[i].notice = Some(
-                            if !self.sites[i].net_sys || self.sites[i].kill || sys_vpn().is_none() {
-                                "нужен VPN"
-                            } else if std::process::Command::new("rundll32.exe")
-                                .args(["url.dll,FileProtocolHandler", login_url(i)])
-                                .spawn()
-                                .is_ok()
-                            {
-                                "вход на сайте"
-                            } else {
-                                "ошибка входа"
-                            },
-                        );
+                        login::begin(i, login_url(i), provider_name(i));
+                        self.sites[i].notice = Some("вход в браузере");
                     }
                     Act::EditStart(i, kind) => {
                         let buf = if kind == EditKind::AccRename {
                             self.sites[i]
                                 .accs
                                 .get(self.sites[i].acc)
-                                .map(|a| a.name.clone())
+                                .map(|a| {
+                                    if a.name == "unnamed" {
+                                        String::new()
+                                    } else {
+                                        a.name.clone()
+                                    }
+                                })
                                 .unwrap_or_default()
                         } else if kind == EditKind::Api {
                             self.api.clone()

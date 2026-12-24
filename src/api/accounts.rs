@@ -79,7 +79,7 @@ fn may_probe() -> bool {
 }
 
 /// Request body for adding an account.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct AddAccount {
     /// `claude` or `grok`.
     pub provider: String,

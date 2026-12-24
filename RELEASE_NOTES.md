@@ -1,3 +1,15 @@
+# Clover v0.15.2 · Windows x64
+
+## Русский
+
+- Аккаунты: вернул вход через браузер. «+ вход» открывает страницу провайдера в отдельном окне Edge/Chrome (свой профиль, порт CDP), после логина приложение само забирает cookie и добавляет аккаунт — в 0.14.0 захват потерялся, кнопка просто открывала ссылку.
+- Новый аккаунт получает имя `gpt1` / `gemini1` / `grok1` вместо общего «unnamed» и больше не затирает прежний; в списке без имени показывается почта, «имя» сразу даёт пустое поле для ввода.
+
+## English
+
+- Accounts: browser sign-in is back. "+ вход" opens the provider page in a separate Edge/Chrome window (own profile, CDP port); after login the app picks up the cookie itself and adds the account — the 0.14.0 rewrite lost the capture and the button merely opened a link.
+- A new account is named `gpt1` / `gemini1` / `grok1` instead of a shared "unnamed" and no longer overwrites the previous one; nameless rows show the email, and "имя" starts from an empty field.
+
 # Clover v0.15.1 · Windows x64
 
 ## Русский
