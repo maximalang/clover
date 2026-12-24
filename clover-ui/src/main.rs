@@ -1728,11 +1728,11 @@ impl Hub {
         let r = self.r;
         let rc = self.ref_col;
         let rc3 = [rc.r(), rc.g(), rc.b()];
-        // Диск без обводки: та же заливка, что у лепестков, только плотнее.
+        // Диск без обводки: заливка ровно как у лепестков.
         p.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::filled(
             cc,
             Vec2::splat(r),
-            bg(0.90),
+            bg(0.80),
         )));
         // Лёгкая подсветка половины диска под курсором — видно, куда нажимаешь.
         let rl = r * 0.93;
@@ -1769,7 +1769,7 @@ impl Hub {
         } else {
             DIM2
         };
-        self.sliders(p, Pos2::new(cc.x, cc.y - dy), r * 0.21, ink);
+        self.gear(p, Pos2::new(cc.x, cc.y - dy), r * 0.25, ink);
         let icol = if self.upd_hot || self.checking {
             c(INK, 1.0)
         } else {
@@ -1778,19 +1778,16 @@ impl Hub {
         self.arrow(p, Pos2::new(cc.x, cc.y + dy), r * 0.20, icol);
     }
 
-    /// Настройки — три тонких ползунка с точками-бегунками.
-    fn sliders(&self, p: &egui::Painter, at: Pos2, ro: f32, col: Color32) {
-        let w = self.stroke();
-        let half = ro;
-        let gap = ro * 0.58;
-        let knob = (w * 1.25).max(ro * 0.30);
-        for (i, kx) in [-0.45f32, 0.40, -0.10].into_iter().enumerate() {
-            let y = at.y + (i as f32 - 1.0) * gap;
-            p.line_segment(
-                [Pos2::new(at.x - half, y), Pos2::new(at.x + half, y)],
-                egui::Stroke::new(w, col),
-            );
-            p.circle_filled(Pos2::new(at.x + kx * half, y), knob, col);
+    /// Настройки — круглая шестерёнка: обод и восемь зубьев вокруг.
+    fn gear(&self, p: &egui::Painter, at: Pos2, ro: f32, col: Color32) {
+        let w = self.stroke() * 0.9;
+        let st = egui::Stroke::new(w, col);
+        let rim = ro * 0.62;
+        p.circle_stroke(at, rim, st);
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::TAU / 8.0;
+            let dir = Vec2::new(a.cos(), a.sin());
+            p.line_segment([at + dir * rim, at + dir * ro], st);
         }
     }
 
@@ -2900,7 +2897,7 @@ impl Clover {
             UpdateStatus::Failed => "Не удалось обновить Clover. Нажмите, чтобы повторить",
         };
         // Ядро компактное: диск — чуть больше пары значков, без полей и обводки.
-        let hub_r = xf.s(26.0);
+        let hub_r = xf.s(20.0);
         let back = Rect::from_center_size(cc, Vec2::splat(hub_r * 2.0));
         // Верхняя половина ядра открывает настройки, нижняя — обновление.
         let cfg_rect = Rect::from_min_max(back.min, Pos2::new(back.max.x, cc.y));
@@ -4272,7 +4269,7 @@ password = "nested-fixture"
         };
         let (w, h) = (960u32, 300u32);
         // 4× реального масштаба окна владельца (scale 0.507): размеры видны как есть.
-        let (r, k) = (26.0f32 * 0.507 * 4.0, 0.507 * 4.0);
+        let (r, k) = (20.0f32 * 0.507 * 4.0, 0.507 * 4.0);
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(

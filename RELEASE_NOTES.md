@@ -1,3 +1,15 @@
+# Clover v0.15.3 · Windows x64
+
+## Русский
+
+- Ядро: круг ещё меньше — 20 px на экране вместо 26, заливка теперь ровно как у лепестков, без плотного диска.
+- Иконка настроек — круглая шестерёнка: обод и восемь зубьев вокруг, в той же тонкой линии, что лепестки.
+
+## English
+
+- Center: the disc is smaller again — 20 px on screen instead of 26 — and its fill now matches the petals exactly.
+- Settings icon is a round gear: a rim with eight teeth, drawn in the same thin line as the petals.
+
 # Clover v0.15.2 · Windows x64
 
 ## Русский
