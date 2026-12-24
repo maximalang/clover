@@ -1086,11 +1086,24 @@ fn dismiss_on_release(
     clicked && !slider_used && panel.zip(point).is_some_and(|(r, p)| !r.contains(p))
 }
 
-fn repaint_delay(interpolating: bool, animating: bool, waiting: bool) -> std::time::Duration {
+fn anim_period_ms(anim: u8) -> Option<u64> {
+    match anim {
+        0 | 3 => Some(66),              // волна, дождь
+        1 | 2 => Some(83),              // пульс, искры
+        contours::RESPONSE => Some(33), // отклик — только пока идёт вспышка
+        _ => None,
+    }
+}
+
+fn repaint_delay(
+    interpolating: bool,
+    animating: Option<u64>,
+    waiting: bool,
+) -> std::time::Duration {
     std::time::Duration::from_millis(if interpolating {
         16
-    } else if animating {
-        33
+    } else if let Some(ms) = animating {
+        ms
     } else if waiting {
         100
     } else {
@@ -1235,7 +1248,7 @@ impl Clover {
             api = format!("http://127.0.0.1:{port}/v1");
             api_key = pw;
         }
-        // отладочный запуск вида: CLOVER_UI="cfg=1,gap=1.08,alpha=0.55,anim=1"
+        // отладочный запуск вида: CLOVER_UI="cfg=1,gap=1.08,alpha=0.55,anim=1,hub=2"
         let mut cfg_open0 = false;
         if let Ok(e) = std::env::var("CLOVER_UI") {
             for kv in e.split(',') {
@@ -1673,6 +1686,132 @@ fn history_tail(hist: &[u8; 9], n: Option<u64>) -> &[u8] {
     let valid = n.unwrap_or(0).min(9) as usize;
     &hist[9 - valid..]
 }
+
+const INK: [u8; 3] = [0xe6, 0xec, 0xf6];
+
+/// Ядро клевера: небольшой диск с парой тонких значков — настройки сверху, обновление снизу.
+/// Значки нарисованы линиями в тон штриховке лепестков, без шрифтовых глифов.
+struct Hub {
+    cc: Pos2,
+    r: f32,
+    k: f32,
+    cfg_on: bool,
+    cfg_hot: bool,
+    upd_hot: bool,
+    ref_col: Color32,
+    checking: bool,
+}
+
+impl Hub {
+    fn s(&self, v: f32) -> f32 {
+        v * self.k
+    }
+
+    /// Ширина линии значка: та же тонкость, что у штриховки лепестков.
+    fn stroke(&self) -> f32 {
+        self.s(1.4).max(0.9)
+    }
+
+    fn paint(&self, p: &egui::Painter) {
+        let cc = self.cc;
+        let r = self.r;
+        let rc = self.ref_col;
+        let rc3 = [rc.r(), rc.g(), rc.b()];
+        // Диск без обводки: та же заливка, что у лепестков, только плотнее.
+        p.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::filled(
+            cc,
+            Vec2::splat(r),
+            bg(0.90),
+        )));
+        // Лёгкая подсветка половины диска под курсором — видно, куда нажимаешь.
+        let rl = r * 0.93;
+        let half = |up: bool| -> Vec<Pos2> {
+            (0..=16)
+                .map(|i| {
+                    let f = i as f32 / 16.0;
+                    let a = if up {
+                        std::f32::consts::PI + std::f32::consts::PI * f
+                    } else {
+                        std::f32::consts::PI * f
+                    };
+                    cc + Vec2::new(a.cos(), a.sin()) * rl
+                })
+                .collect()
+        };
+        if self.cfg_on || self.cfg_hot {
+            let a = if self.cfg_on { 0.09 } else { 0.055 };
+            p.add(egui::Shape::convex_polygon(
+                half(true),
+                c(INK, a),
+                egui::Stroke::NONE,
+            ));
+        } else if self.upd_hot {
+            p.add(egui::Shape::convex_polygon(
+                half(false),
+                c(rc3, 0.10),
+                egui::Stroke::NONE,
+            ));
+        }
+        let dy = r * 0.42;
+        let ink = if self.cfg_on || self.cfg_hot {
+            c(INK, 1.0)
+        } else {
+            DIM2
+        };
+        self.sliders(p, Pos2::new(cc.x, cc.y - dy), r * 0.20, ink);
+        let icol = if self.upd_hot || self.checking {
+            c(INK, 1.0)
+        } else {
+            rc
+        };
+        self.arrow(p, Pos2::new(cc.x, cc.y + dy), r * 0.19, icol);
+    }
+
+    /// Настройки — три тонких ползунка с точками-бегунками.
+    fn sliders(&self, p: &egui::Painter, at: Pos2, ro: f32, col: Color32) {
+        let w = self.stroke();
+        let half = ro;
+        let gap = ro * 0.58;
+        let knob = (w * 1.25).max(ro * 0.30);
+        for (i, kx) in [-0.45f32, 0.40, -0.10].into_iter().enumerate() {
+            let y = at.y + (i as f32 - 1.0) * gap;
+            p.line_segment(
+                [Pos2::new(at.x - half, y), Pos2::new(at.x + half, y)],
+                egui::Stroke::new(w, col),
+            );
+            p.circle_filled(Pos2::new(at.x + kx * half, y), knob, col);
+        }
+    }
+
+    /// Круговая стрелка: дуга с наконечником.
+    fn arrow(&self, p: &egui::Painter, at: Pos2, rad: f32, col: Color32) {
+        let w = self.stroke();
+        let arc_r = rad * 0.78;
+        let a0 = -1.05f32;
+        let a1 = a0 + 4.55;
+        let steps = 22usize;
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+                at + Vec2::new(a.cos(), a.sin()) * arc_r
+            })
+            .collect();
+        p.circle_filled(at + Vec2::new(a0.cos(), a0.sin()) * arc_r, w * 0.5, col);
+        p.add(egui::Shape::line(pts, egui::Stroke::new(w, col)));
+        let end = at + Vec2::new(a1.cos(), a1.sin()) * arc_r;
+        let tang = Vec2::new(-a1.sin(), a1.cos());
+        let nrm = Vec2::new(a1.cos(), a1.sin());
+        let tip = end + tang * (arc_r * 0.80);
+        let base = end - tang * (arc_r * 0.12);
+        let wing = arc_r * 0.48;
+        p.add(egui::Shape::convex_polygon(
+            vec![tip, base + nrm * wing, base - nrm * wing],
+            col,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Borrow the existing paint and hit-test buffers; avoid allocation or mutable application state in rendering"
@@ -2343,14 +2482,22 @@ impl Clover {
         let zooming = self.scale_target != self.scale;
         let natively_moving = MOVING.with(|v| v.get());
         let busy_any = !natively_moving && self.sites.iter().any(|s| s.busy_until.is_some());
-        let animating =
-            !natively_moving && self.anim != ANIM_NONE && self.sites.iter().any(|s| s.on);
+        // «Отклик» живёт только пока идёт вспышка: без неё кадры не нужны.
+        let response_live = self.anim != contours::RESPONSE
+            || self.sites.iter().any(|s| s.activity.phase(t).is_some());
+        let animating = (!natively_moving
+            && self.anim != ANIM_NONE
+            && response_live
+            && self.sites.iter().any(|s| s.on))
+        .then(|| anim_period_ms(self.anim))
+        .flatten();
+        let checking = matches!(update_status(), UpdateStatus::Checking);
         // Typing and pointer movement already wake egui. An open editor or
         // motionless pressed button must not create a permanent 60-fps loop.
         ctx.request_repaint_after(repaint_delay(
             zooming || busy_any,
             animating,
-            t < self.pending_until,
+            t < self.pending_until || checking,
         ));
 
         // первый кадр: окно влезает в экран и встаёт по центру
@@ -2585,10 +2732,18 @@ impl Clover {
                         }
                     }
                     1 => {
-                        // пульс: мягкая синусоида бежит по контуру
+                        // пульс: широкое мягкое пятно медленно обходит контур и ритмично дышит
+                        let head = (t * 6.0 + i as f64 * 31.0).rem_euclid(n as f64) as f32;
+                        let w = n * 0.24;
+                        let beat = 0.62 + 0.38 * (t * 2.3 + i as f64 * 0.9).sin() as f32;
                         for (j, &(col, row)) in meta.path.iter().enumerate() {
-                            heat[row as usize * data::COLS + col as usize] =
-                                contours::light(1, j as f32 / n, row as f32, t, i, None);
+                            let d = (j as f32 - head).abs();
+                            let d = d.min(n - d);
+                            if d < w {
+                                let u = 1.0 - d / w;
+                                heat[row as usize * data::COLS + col as usize] =
+                                    u * u * (3.0 - 2.0 * u) * beat;
+                            }
                         }
                     }
                     2 => {
@@ -2615,13 +2770,6 @@ impl Clover {
                     _ => {}
                 }
             }
-            let breath =
-                if s.on && gain > 0. && self.anim != ANIM_NONE && self.anim != contours::RESPONSE {
-                    gain * (0.5 - 0.5 * (std::f64::consts::TAU * (t / 5.5 + i as f64 * 0.21)).cos())
-                        as f32
-                } else {
-                    0.0
-                };
             for (r, line) in meta.rows.split('\n').enumerate() {
                 if line.trim().is_empty() {
                     continue;
@@ -2630,17 +2778,14 @@ impl Clover {
                     if ch == ' ' {
                         continue;
                     }
-                    let tw = if s.on && gain > 0. && (self.anim == 0 || self.anim == 2) {
-                        let (spd, pw, amp) = if self.anim == 2 {
-                            (2.1f32, 7.0f32, 0.6f32)
-                        } else {
-                            (1.7, 12.0, 0.35)
-                        };
-                        ((t as f32 * spd + k as f32 * 3.7 + r as f32 * 5.3 + i as f32 * 11.0)
+                    // Мерцание «искр» трогает каждый символ, поэтому это
+                    // единственный режим, которому нужна перерисовка всего полотна.
+                    let tw = if s.on && gain > 0. && self.anim == 2 {
+                        ((t as f32 * 2.1 + k as f32 * 3.7 + r as f32 * 5.3 + i as f32 * 11.0)
                             .sin()
                             .max(0.0))
-                        .powf(pw)
-                            * amp
+                        .powf(7.0)
+                            * 0.6
                     } else {
                         0.0
                     };
@@ -2650,13 +2795,12 @@ impl Clover {
                     } else {
                         0.
                     };
+                    // Свет квантуется по ступеням: символы, не изменившие
+                    // оттенок, дают те же вершины и в дельта-кадр не попадают.
+                    let h = (h * 20.0).round() / 20.0;
                     // выключенный лист рисуется серым, без анимации
                     let (base, a, bright) = if s.on {
-                        (
-                            meta.color,
-                            0.68 + 0.08 * breath + 0.22 * h,
-                            0.92 + 0.10 * breath + 0.30 * h,
-                        )
+                        (meta.color, 0.68 + 0.22 * h, 0.92 + 0.30 * h)
                     } else {
                         ([112u8, 118, 128], 0.55, 0.80)
                     };
@@ -2670,13 +2814,6 @@ impl Clover {
                         p.layout_no_wrap(gch.to_string(), cont_font.clone(), Color32::PLACEHOLDER)
                     });
                     let pos = xf.p(i, k as f32 * cell, r as f32 * lh);
-                    if h > 0.10 {
-                        let g = xf.s(1.2);
-                        let ga = 0.05 + 0.15 * h;
-                        for (ox, oy) in [(g, 0.), (0., g)] {
-                            p.galley(Pos2::new(pos.x + ox, pos.y + oy), glyph.clone(), c(rgb, ga));
-                        }
-                    }
                     p.galley(pos, glyph.clone(), c(rgb, a));
                 }
             }
@@ -2706,64 +2843,60 @@ impl Clover {
             );
         }
 
-        // ── центр клевера: кнопки ────────────────────────────
+        // ── центр клевера: ядро с двумя кнопками ────────────
         let cc = xf.center();
-        let cw12 = xf.s(cw);
-        let row_h = xf.s(CARD_LH);
-        let fs11 = mon(xf.s(11.5));
-        let set_txt = "[set]";
         let status = update_status();
         let ref_col = if status.has_new_version() {
             GREEN
         } else if matches!(status, UpdateStatus::Failed | UpdateStatus::RateLimited) {
             AMBER
+        } else if matches!(status, UpdateStatus::Unavailable) {
+            DIM
         } else {
             DIM2
         };
-        let (ref_txt, tip) = match status {
-            UpdateStatus::Idle => (
-                "[upd]",
-                concat!(
-                    "Clover ",
-                    env!("CARGO_PKG_VERSION"),
-                    " · Проверить обновления"
-                ),
+        let tip = match status {
+            UpdateStatus::Idle => concat!(
+                "Clover ",
+                env!("CARGO_PKG_VERSION"),
+                " · Проверить обновления"
             ),
-            UpdateStatus::Unavailable => ("[n/a]", "Обновление недоступно в этом режиме запуска"),
-            UpdateStatus::Checking => ("[···]", "Проверяем, есть ли новая версия"),
-            UpdateStatus::Current => ("[ok]", "Установлена актуальная версия"),
-            UpdateStatus::Available => ("[new]", "Доступно обновление. Скачиваем и проверяем файл"),
-            UpdateStatus::Installed => (
-                "[new]",
-                "Обновление готово. Новая версия запустится при следующем открытии Clover",
-            ),
-            UpdateStatus::RateLimited => (
-                "[wait]",
-                "Сервер обновлений попросил подождать. Повтор станет доступен после паузы",
-            ),
-            UpdateStatus::Failed => (
-                "[upd]",
-                "Не удалось обновить Clover. Нажмите, чтобы повторить",
-            ),
+            UpdateStatus::Unavailable => "Обновление недоступно в этом режиме запуска",
+            UpdateStatus::Checking => "Проверяем, есть ли новая версия",
+            UpdateStatus::Current => "Установлена актуальная версия",
+            UpdateStatus::Available => "Доступно обновление. Скачиваем и проверяем файл",
+            UpdateStatus::Installed => {
+                "Обновление готово. Новая версия запустится при следующем открытии Clover"
+            }
+            UpdateStatus::RateLimited => {
+                "Сервер обновлений попросил подождать. Повтор станет доступен после паузы"
+            }
+            UpdateStatus::Failed => "Не удалось обновить Clover. Нажмите, чтобы повторить",
         };
-        let ws = tw(&p, set_txt, &fs11);
-        let wr = tw(&p, ref_txt, &fs11);
-        let colw = ws.max(wr);
-        let back = Rect::from_center_size(cc, Vec2::new(colw + cw12 * 2.0, row_h * 2.4));
-        let radius = back.width().max(back.height()) * 0.5;
-        p.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::filled(
-            cc,
-            Vec2::splat(radius),
-            bg(0.80),
-        )));
-        let p1 = Pos2::new(cc.x - ws / 2.0, cc.y - row_h * 1.0);
-        let p2 = Pos2::new(cc.x - wr / 2.0, cc.y + row_h * 0.12);
-        p.text(p1, Align2::LEFT_TOP, set_txt, fs11.clone(), DIM2);
-
-        p.text(p2, Align2::LEFT_TOP, ref_txt, fs11.clone(), ref_col);
-        hits.push((Rect::from_min_size(p1, Vec2::new(ws, row_h)), Act::Cfg));
-        // The whole lower button row is clickable, not only its painted letters.
+        // Ядро компактное: диск по диаметру — чуть больше двух подписей, значки — с буквицу.
+        let hub_r = xf.s(34.0);
+        let back = Rect::from_center_size(cc, Vec2::splat(hub_r * 2.0));
+        // Верхняя половина ядра открывает настройки, нижняя — обновление.
+        let cfg_rect = Rect::from_min_max(back.min, Pos2::new(back.max.x, cc.y));
         let update_rect = Rect::from_min_max(Pos2::new(back.min.x, cc.y), back.max);
+        let hub = Hub {
+            cc,
+            r: hub_r,
+            k: xf.k,
+            cfg_on: self.cfg_open,
+            cfg_hot: ui.rect_contains_pointer(scene_to_screen * cfg_rect),
+            upd_hot: ui.rect_contains_pointer(scene_to_screen * update_rect),
+            ref_col,
+            checking: matches!(status, UpdateStatus::Checking),
+        };
+        hub.paint(&p);
+        hits.push((cfg_rect, Act::Cfg));
+        ui.interact(
+            scene_to_screen * cfg_rect,
+            ui.scope_id().with("clover-settings"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text("Настройки Clover");
         ui.interact(
             scene_to_screen * update_rect,
             ui.scope_id().with("clover-release"),
@@ -2829,7 +2962,7 @@ impl Clover {
             let rh = row_h * 0.95;
             let ph = rh * 12.2;
             let pan = Rect::from_min_size(
-                Pos2::new(cc.x - pw / 2.0, cc.y + row_h * 0.95),
+                Pos2::new(cc.x - pw / 2.0, cc.y + hub_r + row_h * 0.45),
                 Vec2::new(pw, ph),
             );
             solid.push(pan);
@@ -3998,14 +4131,23 @@ password = "nested-fixture"
     }
     #[test]
     fn decoration_settles_without_starving_input_or_polling() {
-        assert_eq!(repaint_delay(false, true, false).as_millis(), 33);
+        assert_eq!(anim_period_ms(0), Some(66));
+        assert_eq!(anim_period_ms(1), Some(83));
+        assert_eq!(anim_period_ms(2), Some(83));
+        assert_eq!(anim_period_ms(3), Some(66));
+        assert_eq!(anim_period_ms(contours::RESPONSE), Some(33));
+        assert_eq!(anim_period_ms(ANIM_NONE), None);
+        assert_eq!(
+            repaint_delay(false, anim_period_ms(0), false).as_millis(),
+            66
+        );
     }
     #[test]
     fn repaint_budget_prefers_real_work_not_open_editors() {
-        assert_eq!(repaint_delay(false, false, false).as_millis(), 2050);
-        assert_eq!(repaint_delay(false, false, true).as_millis(), 100);
-        assert_eq!(repaint_delay(false, true, true).as_millis(), 33);
-        assert_eq!(repaint_delay(true, true, true).as_millis(), 16);
+        assert_eq!(repaint_delay(false, None, false).as_millis(), 2050);
+        assert_eq!(repaint_delay(false, None, true).as_millis(), 100);
+        assert_eq!(repaint_delay(false, Some(66), true).as_millis(), 66);
+        assert_eq!(repaint_delay(true, Some(66), true).as_millis(), 16);
     }
 
     #[test]
@@ -4098,5 +4240,56 @@ password = "nested-fixture"
             assert_eq!(parsed["chatgpt_accounts"][0].get("password"), None);
             assert_eq!(parsed["chatgpt_accounts"][0].get("admin_password"), None);
         }
+    }
+
+    /// Превью ядра: три состояния в одном ряду — покой, курсор на настройках, новая версия.
+    #[test]
+    #[ignore = "пишет PPM-превью ядра в CLOVER_QA_HUB_DIR"]
+    fn hub_preview() {
+        let Ok(dir) = std::env::var("CLOVER_QA_HUB_DIR") else {
+            return;
+        };
+        let (w, h) = (960u32, 300u32);
+        // 4× реального масштаба окна владельца (scale 0.507): размеры видны как есть.
+        let (r, k) = (34.0f32 * 0.507 * 4.0, 0.507 * 4.0);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            let p = ui.painter().clone();
+            let states = [(false, DIM2), (true, DIM2), (false, GREEN)];
+            for (j, (cfg_hot, col)) in states.into_iter().enumerate() {
+                let hub = Hub {
+                    cc: Pos2::new(160.0 + 320.0 * j as f32, 150.0),
+                    r,
+                    k,
+                    cfg_on: false,
+                    cfg_hot,
+                    upd_hot: false,
+                    ref_col: col,
+                    checking: false,
+                };
+                hub.paint(&p);
+            }
+        });
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut delta = out.textures_delta;
+        let mut raster = crate::native_raster::Raster::default();
+        let px = raster
+            .render(w, h, out.pixels_per_point, &prims, &mut delta)
+            .expect("hub preview");
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for &p in px {
+            let [b, g, r, a] = p.to_le_bytes();
+            for (v, bg) in [(r, 20u32), (g, 23), (b, 27)] {
+                ppm.push((v as u32 + (255 - u32::from(a)) * bg / 255).min(255) as u8);
+            }
+        }
+        std::fs::write(format!("{dir}/hub.ppm"), ppm).expect("write preview");
     }
 }

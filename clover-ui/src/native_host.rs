@@ -5,6 +5,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use egui::epaint::{ClippedPrimitive, Primitive};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use winit::{
@@ -29,6 +30,8 @@ struct UiWindow {
     hover: Option<(usize, super::Act)>,
     buttons: u8,
     first: bool,
+    // Last tessellated scene, the reference a delta frame is compared against.
+    snap: Option<Snapshot>,
     // Drop the input bridge, tray and retained DIB while their HWND is valid.
     win: Window,
 }
@@ -84,6 +87,7 @@ impl Host {
             hover: None,
             buttons: 0,
             first: true,
+            snap: None,
         });
         #[cfg(test)]
         if let Some(q) = &mut self.trial {
@@ -105,6 +109,8 @@ impl Host {
         };
         if !u.first && u.win.is_visible() == Some(false) {
             u.app.was_visible = false;
+            // A hidden window may come back with a recreated layered surface.
+            u.snap = None;
             return Ok(());
         }
         let size = u.win.inner_size();
@@ -132,25 +138,66 @@ impl Host {
         let prims = u.ctx.tessellate(out.shapes, out.pixels_per_point);
         #[cfg(test)]
         let stage_tess = trace.elapsed().as_secs_f64() * 1000.;
-        let pixels = u.raster.render(
-            size.width,
-            size.height,
-            out.pixels_per_point,
-            &prims,
-            &mut out.textures_delta,
-        )?;
+        // When the frame is structurally the same as the published one (same
+        // shapes, same textures), only the rectangles of vertices that really
+        // changed are repainted and uploaded. Any doubt means a full frame.
+        let fresh = out.textures_delta.set.is_empty() && out.textures_delta.free.is_empty();
+        let areas = if fresh {
+            u.snap.as_ref().and_then(|s| {
+                changed_areas(
+                    s,
+                    &prims,
+                    size.width as usize,
+                    size.height as usize,
+                    out.pixels_per_point,
+                )
+            })
+        } else {
+            None
+        };
         #[cfg(test)]
-        let stage_raster = trace.elapsed().as_secs_f64() * 1000.;
-        let changed = u.surface.present(
-            size.width,
-            size.height,
-            pixels,
+        let t_render = trace.elapsed();
+        #[cfg(test)]
+        if std::env::var_os("CLOVER_QA_PROFILE").is_some() {
+            match &areas {
+                None => eprintln!("delta full"),
+                Some(a) => eprintln!(
+                    "delta rects={} px={} of {}",
+                    a.len(),
+                    a.iter()
+                        .map(|r| (r[2] - r[0]) * (r[3] - r[1]))
+                        .sum::<usize>(),
+                    size.width as usize * size.height as usize
+                ),
+            }
+        }
+        let frame = Frame {
+            width: size.width,
+            height: size.height,
+            ppp: out.pixels_per_point,
+            prims: &prims,
+        };
+        let (pixels, changed) = paint_native(
+            &mut u.raster,
+            &mut u.surface,
             u.app.scale != u.app.scale_target,
+            &frame,
+            &mut out.textures_delta,
+            areas.as_deref(),
         )?;
         #[cfg(test)]
-        let stage_present = trace.elapsed().as_secs_f64() * 1000.;
+        let (stage_raster, stage_present) = (
+            t_render.as_secs_f64() * 1000.,
+            trace.elapsed().as_secs_f64() * 1000.,
+        );
+        u.snap = Some(Snapshot {
+            width: size.width,
+            height: size.height,
+            ppp: out.pixels_per_point,
+            prims,
+        });
         #[cfg(not(test))]
-        let _ = changed;
+        let _ = (changed, pixels);
         u.input
             .handle_platform_output_with_event_loop(&u.win, el, out.platform_output);
         // Only the root viewport is used by Clover. Its own controls already perform
@@ -275,6 +322,268 @@ impl ApplicationHandler<Wake> for Host {
         el.set_control_flow(self.due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
+/// Last tessellated scene: the reference a delta frame is compared against.
+struct Snapshot {
+    width: u32,
+    height: u32,
+    ppp: f32,
+    prims: Vec<ClippedPrimitive>,
+}
+
+/// Half-open pixel rectangle `[left, top, right, bottom)` of the frame.
+type Area = [usize; 4];
+
+/// Размер кадра, масштаб и его тесселированные примитивы.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    width: u32,
+    height: u32,
+    ppp: f32,
+    prims: &'a [ClippedPrimitive],
+}
+
+fn paint_native<'a>(
+    raster: &'a mut Raster,
+    surface: &mut Surface,
+    whole: bool,
+    frame: &Frame<'_>,
+    textures: &mut egui::TexturesDelta,
+    areas: Option<&[Area]>,
+) -> Result<(&'a [u32], bool), String> {
+    let Frame {
+        width,
+        height,
+        ppp,
+        prims,
+    } = *frame;
+    if let Some(areas) = areas {
+        if areas.is_empty() {
+            // Pixel-identical to the published frame: nothing to do.
+            return Ok((raster.frame(), false));
+        }
+        #[cfg(test)]
+        let t0 = Instant::now();
+        let pixels = raster.render_rects(width, height, ppp, prims, textures, areas)?;
+        #[cfg(test)]
+        let t_draw = t0.elapsed();
+        let ok = surface.present_rects(width, height, pixels, areas)?;
+        #[cfg(test)]
+        if std::env::var_os("CLOVER_QA_PROFILE").is_some() {
+            eprintln!(
+                "partial draw={:.2}ms uplw={:.2}ms rects={}",
+                t_draw.as_secs_f64() * 1000.,
+                t0.elapsed().as_secs_f64() * 1000. - t_draw.as_secs_f64() * 1000.,
+                areas.len()
+            );
+        }
+        if ok {
+            return Ok((pixels, true));
+        }
+        // Layer was recreated or a partial upload failed: publish the whole
+        // retained frame (it already equals a full render pixel for pixel).
+        let changed = surface.present(width, height, pixels, false)?;
+        return Ok((pixels, changed));
+    }
+    let pixels = raster.render(width, height, ppp, prims, textures)?;
+    let changed = surface.present(width, height, pixels, whole)?;
+    Ok((pixels, changed))
+}
+
+/// Pixel area of a primitive, padded generously so the raster's rounding and
+/// anti-aliasing never clip a changed pixel.
+fn px_area(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    ppp: f32,
+    w: usize,
+    h: usize,
+) -> Option<Area> {
+    let l = (min_x * ppp).floor() - 1.0;
+    let t = (min_y * ppp).floor() - 1.0;
+    let r = (max_x * ppp).ceil() + 1.0;
+    let b = (max_y * ppp).ceil() + 1.0;
+    if !(l.is_finite() && t.is_finite() && r.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let l = l.max(0.0) as usize;
+    let t = t.max(0.0) as usize;
+    let r = (r.max(0.0) as usize).min(w);
+    let b = (b.max(0.0) as usize).min(h);
+    (l < r && t < b).then_some([l, t, r, b])
+}
+
+/// Rectangles of the retained frame that must be repainted so that it matches
+/// the new scene. `None` means the scene changed structurally and the frame
+/// must be rendered whole. `Some(vec![])` means nothing visible changed.
+fn changed_areas(
+    prev: &Snapshot,
+    prims: &[ClippedPrimitive],
+    width: usize,
+    height: usize,
+    ppp: f32,
+) -> Option<Vec<Area>> {
+    if prev.width as usize != width || prev.height as usize != height || prev.ppp != ppp {
+        return None;
+    }
+    if prev.prims.len() != prims.len() {
+        return None;
+    }
+    let mut raw: Vec<Area> = Vec::new();
+    for (old, new) in prev.prims.iter().zip(prims) {
+        if old.clip_rect != new.clip_rect {
+            return None;
+        }
+        let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&old.primitive, &new.primitive) else {
+            return None;
+        };
+        if a.texture_id != b.texture_id
+            || a.indices != b.indices
+            || a.vertices.len() != b.vertices.len()
+        {
+            return None;
+        }
+        let cl = (old.clip_rect.left() * ppp).round().max(0.0) as usize;
+        let ct = (old.clip_rect.top() * ppp).round().max(0.0) as usize;
+        let cr = ((old.clip_rect.right() * ppp).round().max(0.0) as usize).min(width);
+        let cb = ((old.clip_rect.bottom() * ppp).round().max(0.0) as usize).min(height);
+        if cl >= cr || ct >= cb {
+            continue;
+        }
+        let (va, vb) = (&a.vertices, &b.vertices);
+        let mut ix = a.indices.as_slice();
+        // Walk the index buffer exactly like the rasterizer does: a rectangle
+        // quad is four vertices, anything else is a triangle.
+        while ix.len() >= 3 {
+            let quad = if ix.len() >= 6 && ix[3] == ix[2] && ix[4] == ix[1] {
+                let (p, q, r, s) = (
+                    &vb[ix[0] as usize],
+                    &vb[ix[1] as usize],
+                    &vb[ix[2] as usize],
+                    &vb[ix[5] as usize],
+                );
+                p.pos.y == q.pos.y
+                    && r.pos.y == s.pos.y
+                    && p.pos.x == r.pos.x
+                    && q.pos.x == s.pos.x
+                    && p.pos.x < q.pos.x
+                    && p.pos.y < r.pos.y
+                    && p.uv.y == q.uv.y
+                    && r.uv.y == s.uv.y
+                    && p.uv.x == r.uv.x
+                    && q.uv.x == s.uv.x
+                    && p.color == q.color
+                    && p.color == r.color
+                    && p.color == s.color
+            } else {
+                false
+            };
+            let (step, n) = if quad { (6, 4usize) } else { (3, 3usize) };
+            let mut corners = [ix[0], ix[1], ix[2], ix[5.min(ix.len() - 1)]];
+            if !quad {
+                corners[3] = corners[2];
+            }
+            let mut moved = false;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for &vi in &corners[..n] {
+                let i = vi as usize;
+                let (o, c) = (&va[i], &vb[i]);
+                if o != c {
+                    moved = true;
+                }
+                for p in [o.pos, c.pos] {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            }
+            if moved && let Some(area) = px_area(min_x, min_y, max_x, max_y, ppp, width, height) {
+                let l = area[0].max(cl);
+                let t = area[1].max(ct);
+                let r = area[2].min(cr);
+                let b = area[3].min(cb);
+                if l < r && t < b {
+                    raw.push([l, t, r, b]);
+                }
+            }
+            ix = &ix[step..];
+        }
+    }
+    merge_areas(raw, width, height)
+}
+
+/// Join changed rectangles into a few padded islands. `None` when so much of
+/// the frame changed that rendering it whole is cheaper than many patches.
+fn merge_areas(mut rects: Vec<Area>, width: usize, height: usize) -> Option<Vec<Area>> {
+    const PAD: usize = 4;
+    const MAX_AREAS: usize = 6;
+    rects.sort_unstable();
+    let mut islands: Vec<Area> = Vec::new();
+    for mut rect in rects {
+        let mut i = 0;
+        while i < islands.len() {
+            let o = islands[i];
+            if o[0] <= rect[2] + PAD
+                && rect[0] <= o[2] + PAD
+                && o[1] <= rect[3] + PAD
+                && rect[1] <= o[3] + PAD
+            {
+                islands.swap_remove(i);
+                rect = [
+                    o[0].min(rect[0]),
+                    o[1].min(rect[1]),
+                    o[2].max(rect[2]),
+                    o[3].max(rect[3]),
+                ];
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        islands.push(rect);
+    }
+    let area = |r: &Area| (r[2] - r[0]) * (r[3] - r[1]);
+    let limit = width * height * 9 / 20;
+    if islands.iter().map(area).sum::<usize>() > limit {
+        return None;
+    }
+    while islands.len() > MAX_AREAS {
+        let mut best = (usize::MAX, 0usize, 1usize);
+        for i in 0..islands.len() {
+            for j in i + 1..islands.len() {
+                let u = [
+                    islands[i][0].min(islands[j][0]),
+                    islands[i][1].min(islands[j][1]),
+                    islands[i][2].max(islands[j][2]),
+                    islands[i][3].max(islands[j][3]),
+                ];
+                let cost = area(&u);
+                if cost < best.0 {
+                    best = (cost, i, j);
+                }
+            }
+        }
+        let (_, i, j) = best;
+        let u = [
+            islands[i][0].min(islands[j][0]),
+            islands[i][1].min(islands[j][1]),
+            islands[i][2].max(islands[j][2]),
+            islands[i][3].max(islands[j][3]),
+        ];
+        islands.swap_remove(j);
+        islands[i] = u;
+        if islands.iter().map(area).sum::<usize>() > limit {
+            return None;
+        }
+    }
+    Some(islands)
+}
+
 pub(super) fn run(builder: egui::ViewportBuilder) -> Result<(), super::renderer::NativeError> {
     use super::renderer::NativeError;
     let mut eb = EventLoop::<Wake>::with_user_event();
@@ -305,6 +614,8 @@ pub(super) fn run(builder: egui::ViewportBuilder) -> Result<(), super::renderer:
         Ok(())
     }
 }
+#[cfg(test)]
+mod delta_tests;
 #[cfg(test)]
 mod trial {
     use super::*;

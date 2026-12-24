@@ -113,9 +113,12 @@ pub fn light(anim: u8, position: f32, y: f32, t: f64, leaf: usize, phase: Option
     };
     match anim {
         0 => peak(position - t * 0.15 - leaf as f32 * 0.12, 0.12),
-        1 => (0.5
-            + 0.5 * (std::f32::consts::TAU * (t / 2.5 - position + leaf as f32 * 0.12)).sin())
-        .powi(2),
+        1 => {
+            // пульс: широкое мягкое пятно медленно обходит контур и дышит —
+            // так свет занимает лишь часть контура, а не весь сразу.
+            let beat = 0.62 + 0.38 * (t * 2.3 + leaf as f32 * 0.9).sin();
+            peak(position - t * 0.06 - leaf as f32 * 0.11, 0.24) * beat
+        }
         2 => ((t * 1.6 + position * 113. + leaf as f32 * 7.).sin().max(0.)).powi(7) * 0.65,
         3 => peak(y / 900. - t * 0.30 - leaf as f32 * 0.15, 0.13),
         RESPONSE => response_light(phase, position),

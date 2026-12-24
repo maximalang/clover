@@ -186,6 +186,123 @@ impl Raster {
         delta.clear(); // egui 0.37 asserts that the integration acknowledges all deltas.
         result
     }
+    /// Repaint only the given half-open pixel rectangles `[l, t, r, b)` of the
+    /// retained frame. Pixels outside them keep the previous frame; inside them
+    /// the result is identical to a full render, because every primitive is
+    /// replayed in the same order with its clip narrowed to the rectangle.
+    pub(crate) fn render_rects(
+        &mut self,
+        w: u32,
+        h: u32,
+        ppp: f32,
+        items: &[ClippedPrimitive],
+        delta: &mut TexturesDelta,
+        rects: &[[usize; 4]],
+    ) -> Result<&[u32], String> {
+        let result = self.paint_rects(w, h, ppp, items, delta, rects);
+        delta.clear(); // egui 0.37 asserts that the integration acknowledges all deltas.
+        result
+    }
+    fn paint_rects(
+        &mut self,
+        w: u32,
+        h: u32,
+        ppp: f32,
+        items: &[ClippedPrimitive],
+        delta: &TexturesDelta,
+        rects: &[[usize; 4]],
+    ) -> Result<&[u32], String> {
+        if !(ppp > 0. && ppp.is_finite()) {
+            return Err("invalid native raster scale".into());
+        }
+        let (w, h) = (w as usize, h as usize);
+        let n = extent(w, h)?;
+        for (&id, patches) in &delta.set {
+            for patch in patches {
+                self.update(id, patch)?
+            }
+        }
+        if self.pixels.len() != n {
+            return Err("partial native frame requires a retained surface".into());
+        }
+        let resolved = resolve(&self.textures, items, w, h, ppp)?;
+        let workers = raster_workers();
+        for rect in rects {
+            let area = Box2 {
+                l: rect[0].min(w),
+                t: rect[1].min(h),
+                r: rect[2].min(w),
+                b: rect[3].min(h),
+            };
+            if !area.intersects() {
+                continue;
+            }
+            for y in area.t..area.b {
+                self.pixels[y * w + area.l..y * w + area.r].fill(0);
+            }
+            let rows = area.b - area.t;
+            let bands = if rows * (area.r - area.l) >= 96 * 1024 {
+                workers.min(rows / 32).max(1)
+            } else {
+                1
+            };
+            if bands <= 1 || resolved.is_empty() {
+                let mut scratch = std::mem::take(&mut self.xspan);
+                for &(tex, mesh, clip) in &resolved {
+                    let c = clip.intersect(area);
+                    if !c.intersects() {
+                        continue;
+                    }
+                    paint(&mut self.pixels, w, c, ppp, tex, mesh, &mut scratch, 0)?;
+                }
+                self.xspan = scratch;
+            } else {
+                let band_h = rows.div_ceil(bands);
+                let pixels = &mut self.pixels[..];
+                let resolved = &resolved;
+                let result = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(bands);
+                    for (bi, chunk) in pixels[area.t * w..area.b * w]
+                        .chunks_mut(band_h * w)
+                        .enumerate()
+                    {
+                        let y_off = area.t + bi * band_h;
+                        let bh = chunk.len() / w;
+                        let band = Box2 {
+                            l: area.l,
+                            t: y_off,
+                            r: area.r,
+                            b: y_off + bh,
+                        };
+                        handles.push(scope.spawn(move || -> Result<(), String> {
+                            let mut scratch = Vec::new();
+                            for &(tex, mesh, clip) in resolved.iter() {
+                                let c = clip.intersect(band);
+                                if !c.intersects() {
+                                    continue;
+                                }
+                                paint(chunk, w, c, ppp, tex, mesh, &mut scratch, y_off)?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("raster band panicked"))
+                        .collect::<Result<Vec<_>, String>>()
+                });
+                result?;
+            }
+        }
+        for id in &delta.free {
+            self.textures.remove(id);
+        }
+        Ok(&self.pixels)
+    }
+    /// The most recent rendered frame, kept between paints for partial updates.
+    pub(crate) fn frame(&self) -> &[u32] {
+        &self.pixels
+    }
     fn paint_frame(
         &mut self,
         w: u32,
@@ -208,56 +325,11 @@ impl Raster {
         self.pixels.fill(0);
         // Resolve and validate every primitive up front so worker threads
         // cannot fail halfway through a frame.
-        let mut resolved: Vec<(&Tex, &Mesh, Box2)> = Vec::with_capacity(items.len());
-        for item in items {
-            let Primitive::Mesh(mesh) = &item.primitive else {
-                return Err("unsupported native paint callback".into());
-            };
-            let r = item.clip_rect;
-            let clip = Box2 {
-                l: (r.left() * ppp).round().max(0.) as usize,
-                t: (r.top() * ppp).round().max(0.) as usize,
-                r: ((r.right() * ppp).round().max(0.) as usize).min(w),
-                b: ((r.bottom() * ppp).round().max(0.) as usize).min(h),
-            };
-            if !clip.intersects() || mesh.indices.is_empty() {
-                continue;
-            }
-            if !mesh.is_valid() || !mesh.indices.len().is_multiple_of(3) {
-                return Err("invalid native triangle indices".into());
-            }
-            let Some(tex) = self.textures.get(&mesh.texture_id) else {
-                return Err("missing native texture".into());
-            };
-            resolved.push((tex, mesh, clip));
-        }
+        let resolved = resolve(&self.textures, items, w, h, ppp)?;
         // Software rasterization dominates zoomed frames on large windows, so
         // paint independent row bands concurrently. Every pixel still sees the
         // primitives in the same order, so the result is bit-identical.
-        let workers = {
-            #[cfg(test)]
-            {
-                if let Ok(v) = std::env::var("CLOVER_RASTER_THREADS") {
-                    if let Ok(n) = v.parse::<usize>() {
-                        if n > 0 { n } else { 1 }
-                    } else {
-                        1
-                    }
-                } else {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1)
-                        .clamp(1, 16)
-                }
-            }
-            #[cfg(not(test))]
-            {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .clamp(1, 16)
-            }
-        };
+        let workers = raster_workers();
         let bands = workers.min(h / 32).max(1);
         if bands <= 1 || resolved.is_empty() {
             let mut scratch = std::mem::take(&mut self.xspan);
@@ -348,6 +420,55 @@ impl Raster {
         }
         Ok(())
     }
+}
+/// Threads used to paint independent row bands of one frame.
+fn raster_workers() -> usize {
+    #[cfg(test)]
+    {
+        if let Ok(v) = std::env::var("CLOVER_RASTER_THREADS") {
+            return match v.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => 1,
+            };
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+}
+/// Validate the primitive list once and resolve textures + pixel clip boxes.
+fn resolve<'a>(
+    textures: &'a HashMap<TextureId, Tex>,
+    items: &'a [ClippedPrimitive],
+    w: usize,
+    h: usize,
+    ppp: f32,
+) -> Result<Vec<(&'a Tex, &'a Mesh, Box2)>, String> {
+    let mut resolved: Vec<(&Tex, &Mesh, Box2)> = Vec::with_capacity(items.len());
+    for item in items {
+        let Primitive::Mesh(mesh) = &item.primitive else {
+            return Err("unsupported native paint callback".into());
+        };
+        let r = item.clip_rect;
+        let clip = Box2 {
+            l: (r.left() * ppp).round().max(0.) as usize,
+            t: (r.top() * ppp).round().max(0.) as usize,
+            r: ((r.right() * ppp).round().max(0.) as usize).min(w),
+            b: ((r.bottom() * ppp).round().max(0.) as usize).min(h),
+        };
+        if !clip.intersects() || mesh.indices.is_empty() {
+            continue;
+        }
+        if !mesh.is_valid() || !mesh.indices.len().is_multiple_of(3) {
+            return Err("invalid native triangle indices".into());
+        }
+        let Some(tex) = textures.get(&mesh.texture_id) else {
+            return Err("missing native texture".into());
+        };
+        resolved.push((tex, mesh, clip));
+    }
+    Ok(resolved)
 }
 #[allow(clippy::too_many_arguments)]
 fn paint(

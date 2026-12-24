@@ -249,6 +249,91 @@ impl Surface {
             }
         }
     }
+
+    /// Present only the changed pixel rectangles of an already published frame.
+    /// `Ok(true)` means every rectangle was uploaded; `Ok(false)` asks the caller
+    /// for a full `present` (layer was recreated, DIB missing or call failed).
+    pub(super) fn present_rects(
+        &mut self,
+        width: u32,
+        height: u32,
+        source: &[u32],
+        rects: &[[usize; 4]],
+    ) -> Result<bool, String> {
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        if width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || (width as usize).checked_mul(height as usize) != Some(source.len())
+            || source.len() > isize::MAX as usize / size_of::<u32>()
+        {
+            return Err("Invalid physical DIB dimensions or BGRA buffer length".into());
+        }
+        if ensure_layered(self.hwnd)? {
+            self.published = false;
+        }
+        match self.dib.as_ref() {
+            Some(d) if (d.width, d.height) == (width, height) && self.published => {}
+            _ => return Ok(false),
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut r) }.map_err(|e| format!("GetWindowRect: {e}"))?;
+        if (r.right - r.left, r.bottom - r.top) != (width as i32, height as i32) {
+            return Ok(false);
+        }
+        let dib = self.dib.as_mut().expect("checked above");
+        let (w, h) = (width as usize, height as usize);
+        let size = SIZE {
+            cx: width as i32,
+            cy: height as i32,
+        };
+        let origin = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(dib.pixels.as_ptr(), source.len()) };
+        for rect in rects {
+            let l = rect[0].min(w);
+            let t = rect[1].min(h);
+            let rr = rect[2].min(w);
+            let b = rect[3].min(h);
+            if l >= rr || t >= b {
+                continue;
+            }
+            for y in t..b {
+                dst[y * w + l..y * w + rr].copy_from_slice(&source[y * w + l..y * w + rr]);
+            }
+            let dirty = RECT {
+                left: l as i32,
+                top: t as i32,
+                right: rr as i32,
+                bottom: b as i32,
+            };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                psize: &size,
+                hdcSrc: dib.dc,
+                pptSrc: &origin,
+                pblend: &blend,
+                dwFlags: UPDATE_LAYERED_WINDOW_FLAGS(ULW_ALPHA.0 | ULW_EX_NORESIZE.0),
+                prcDirty: &dirty,
+                ..Default::default()
+            };
+            if unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }
+                .ok()
+                .is_err()
+            {
+                // Let the caller's full present surface the real error.
+                self.published = false;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 // Compare one row at a time; copy just its changed span, taking a conservative

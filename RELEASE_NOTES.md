@@ -1,3 +1,19 @@
+# Clover v0.15.0 · Windows x64
+
+## Русский
+
+- Анимации контура теперь перерисовывают только изменившийся участок: каждый кадр заново рисуется прямоугольник вокруг светового пятна, остальное окно не пересчитывается и не отправляется в окно. Все шесть стилей на месте — волна, пульс, искры, дождь, отклик и «нет».
+- Свет стал локальным: у «пульса» вместо общего дыхания всего контура — мягкое пятно, которое медленно идёт по лепесткам; «отклик» перерисовывается только пока горит вспышка, в покое окно не просыпается.
+- Частота кадров подобрана под стиль: волна и дождь — 15 кадров в секунду, пульс и искры — 12, отклик — 30 только на время вспышки, простой — один кадр раз в ~2 секунды.
+- Ядро: компактный тёмный диск без обводки — на треть меньше прежнего; две тонкие векторные иконки в одну линию с лепестками: ползунки настроек сверху и круговая стрелка обновления снизу. Наведение подсвечивает выбранную половину, цвет стрелки показывает состояние обновления (зелёный — есть новая версия).
+
+## English
+
+- Contour animations now redraw only the changed region: each frame re-rasterizes the rectangle around the light spot and leaves the rest of the window untouched and un-uploaded. All six styles stay — wave, pulse, sparks, rain, response and "none".
+- The light is local now: "pulse" no longer breathes over the whole contour but moves a soft spot slowly along the petals; "response" redraws only while the flash is alive and the window stays asleep at rest.
+- Frame rate follows the style: wave and rain run at 15 fps, pulse and sparks at 12 fps, response at 30 fps only during the flash, and idle wakes once in ~2 seconds.
+- Center: a smaller borderless dark disc — a third smaller than before — with two thin vector icons in the same line weight as the petals: settings sliders on top and the refresh ring below. Hover highlights the chosen half; the ring colour reports update state (green — a new version is available).
+
 # Clover v0.14.9 · Windows x64
 
 ## Русский
