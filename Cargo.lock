@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "clover"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "anthropic-wire",
  "arc-swap",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "clover-ui"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "clover",
  "eframe",

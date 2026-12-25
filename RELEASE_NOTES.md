@@ -1,3 +1,15 @@
+# Clover v0.15.5 — Windows x64
+
+## Русский
+
+- API и streaming сохраняют завершённые вызовы инструментов и корректно передают структурированные ошибки, вместо того чтобы терять результат агента.
+- Настройки закрываются при осознанном перетаскивании окна; кнопки, ползунки и обычные клики не превращаются в drag.
+
+## English
+
+- API and streaming preserve completed tool turns and structured errors instead of losing agent results.
+- Starting an intentional window drag dismisses settings and continues the same gesture, without stealing controls or ordinary clicks.
+
 # Clover v0.15.4 · Windows x64
 
 ## Русский
