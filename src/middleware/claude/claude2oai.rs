@@ -149,41 +149,45 @@ impl Adapter {
             _ => {}
         }
         if self.done {
-            let Some(reason) = oai_stop_reason(&self.stop) else {
-                self.done = false;
-                return Err("missing or unsupported terminal reason");
-            };
-            if reason == "tool_calls" {
-                if self.tools.is_empty() {
-                    self.done = false;
-                    return Err("tool finish without tool blocks");
-                }
-                for (slot, arguments) in self.tools.values() {
-                    if arguments.is_empty() {
-                        out.push(self.chunk(
-                            &json!({"tool_calls":[{"index":slot,"function":{"arguments":"{}"}}]}),
-                            None,
-                        ));
-                    } else if !serde_json::from_str::<Value>(arguments)
-                        .is_ok_and(|value| value.is_object())
-                    {
-                        self.done = false;
-                        return Err("incomplete tool arguments");
-                    }
-                }
-            } else if reason == "stop" && !self.tools.is_empty() {
-                self.done = false;
-                return Err("unexpected tool blocks for text finish");
-            }
-            out.push(self.chunk(&json!({}), Some(reason)));
-            if self.include_usage && self.tokens.is_object() {
-                let mut tail = self.chunk(&Value::Null, None);
-                tail["choices"] = json!([]);
-                tail["usage"] = usage(&self.tokens);
-                out.push(tail);
-            }
+            self.finish(&mut out)?;
         }
         Ok(out)
+    }
+    fn finish(&mut self, out: &mut Vec<Value>) -> Result<(), &'static str> {
+        let Some(reason) = oai_stop_reason(&self.stop) else {
+            self.done = false;
+            return Err("missing or unsupported terminal reason");
+        };
+        if reason == "tool_calls" {
+            if self.tools.is_empty() {
+                self.done = false;
+                return Err("tool finish without tool blocks");
+            }
+            for (slot, arguments) in self.tools.values() {
+                if arguments.is_empty() {
+                    out.push(self.chunk(
+                        &json!({"tool_calls":[{"index":slot,"function":{"arguments":"{}"}}]}),
+                        None,
+                    ));
+                } else if !serde_json::from_str::<Value>(arguments)
+                    .is_ok_and(|value| value.is_object())
+                {
+                    self.done = false;
+                    return Err("incomplete tool arguments");
+                }
+            }
+        } else if reason == "stop" && !self.tools.is_empty() {
+            self.done = false;
+            return Err("unexpected tool blocks for text finish");
+        }
+        out.push(self.chunk(&json!({}), Some(reason)));
+        if self.include_usage && self.tokens.is_object() {
+            let mut tail = self.chunk(&Value::Null, None);
+            tail["choices"] = json!([]);
+            tail["usage"] = usage(&self.tokens);
+            out.push(tail);
+        }
+        Ok(())
     }
 }
 
@@ -199,7 +203,7 @@ where
         let mut adapter=Adapter{id:format!("chatcmpl-{}",uuid::Uuid::new_v4().simple()),model,include_usage,created:now(),..Default::default()};
         futures::pin_mut!(s);
         while let Some(item)=s.next().await {
-            let event=match item {Ok(v)=>v,Err(_)=>break};
+            let Ok(event)=item else {break};
             if event.data.trim().is_empty(){continue;}
             let Ok(value)=serde_json::from_str::<Value>(&event.data)else{break;};
             if value["error"]["type"]=="rate_limit_error"{

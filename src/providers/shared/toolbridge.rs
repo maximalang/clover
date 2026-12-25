@@ -422,7 +422,7 @@ object and nothing else.",
                 return Err("upstream returned no usable text or tool call");
             }
             if !parsed.saw_syntax || parsed.text == raw.trim() {
-                parsed.text = raw.to_owned();
+                raw.clone_into(&mut parsed.text);
             }
         }
         Ok(parsed)

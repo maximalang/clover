@@ -65,12 +65,6 @@ impl StopMatcher {
     }
 }
 
-// `try_stream!` is this function's return value, but the lint reads the macro's
-// expansion and asks for a `;` that would make the body return `()`.
-#[expect(
-    clippy::semicolon_if_nothing_returned,
-    reason = "false positive inside the try_stream! expansion"
-)]
 fn stop_stream(
     sequences: Vec<String>,
     stream: impl Stream<Item = EventResult<SourceEvent>>,
@@ -87,14 +81,7 @@ fn stop_stream(
                 event,
                 retry,
             } = event?;
-            let source_event = |payload: &str| {
-                let event = Event::default().event(&event).id(&id).data(payload);
-                if let Some(retry) = retry {
-                    event.retry(retry)
-                } else {
-                    event
-                }
-            };
+            let source_event = |payload: &str| forward_event(payload, &event, &id, retry);
             let (index, text, original_delta) = match serde_json::from_str::<StreamEvent>(&data) {
                 Ok(StreamEvent::ContentBlockDelta {
                     delta: ContentBlockDelta::TextDelta { text },
@@ -164,23 +151,7 @@ fn stop_stream(
                 if cut > 0 {
                     yield text_event(index, input[..cut].to_owned());
                 }
-                for (kind, e) in [
-                    (
-                        "content_block_stop",
-                        StreamEvent::ContentBlockStop { index },
-                    ),
-                    (
-                        "message_delta",
-                        StreamEvent::MessageDelta {
-                            delta: MessageDeltaContent {
-                                stop_reason: Some(StopReason::StopSequence),
-                                stop_sequence: Some(seq.to_owned()),
-                            },
-                            usage: None,
-                        },
-                    ),
-                    ("message_stop", StreamEvent::MessageStop),
-                ] {
+                for (kind, e) in stop_frames(index, seq) {
                     yield Event::default().event(kind).json_data(e).unwrap();
                 }
                 return;
@@ -202,6 +173,35 @@ fn stop_stream(
             yield text_event(index, suffix);
         }
     })
+}
+
+fn forward_event(payload: &str, kind: &str, id: &str, retry: Option<std::time::Duration>) -> Event {
+    let event = Event::default().event(kind).id(id).data(payload);
+    if let Some(retry) = retry {
+        event.retry(retry)
+    } else {
+        event
+    }
+}
+
+fn stop_frames(index: usize, seq: &str) -> [(&'static str, StreamEvent); 3] {
+    [
+        (
+            "content_block_stop",
+            StreamEvent::ContentBlockStop { index },
+        ),
+        (
+            "message_delta",
+            StreamEvent::MessageDelta {
+                delta: MessageDeltaContent {
+                    stop_reason: Some(StopReason::StopSequence),
+                    stop_sequence: Some(seq.to_owned()),
+                },
+                usage: None,
+            },
+        ),
+        ("message_stop", StreamEvent::MessageStop),
+    ]
 }
 
 fn text_event(index: usize, text: String) -> Event {
@@ -235,7 +235,20 @@ pub async fn apply_stop_sequences(resp: Response) -> Response {
 }
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
+    use anthropic_wire::Usage;
+
     use super::*;
+
+    fn fixture_sse(fixture: &[serde_json::Value]) -> String {
+        let mut raw = String::new();
+        for value in fixture {
+            write!(&mut raw, "data: {value}").expect("writing to String cannot fail");
+            raw.push_str("\n\n");
+        }
+        raw
+    }
 
     /// Feed a whole string and report the first sequence to complete, with the
     /// byte offset it completed at.
@@ -373,7 +386,7 @@ mod tests {
             json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello ST"}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OP world"}}),
         ];
-        let raw: String = fixture.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let raw = fixture_sse(&fixture);
         let mut resp = Response::builder()
             .header(CONTENT_TYPE, "text/event-stream")
             .body(Body::from(raw))
@@ -383,7 +396,7 @@ mod tests {
                 stream: true,
                 api_format: ClaudeApiFormat::OpenAI,
                 stop_sequences: vec!["STOP".into()],
-                usage: Default::default(),
+                usage: Usage::default(),
             }));
         resp.extensions_mut()
             .insert(("requested-fixture".to_owned(), true));
@@ -440,7 +453,7 @@ mod tests {
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
             json!({"type":"message_stop"}),
         ];
-        let raw: String = fixture.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let raw = fixture_sse(&fixture);
         let mut resp = Response::builder()
             .header(CONTENT_TYPE, "text/event-stream")
             .body(Body::from(raw))
@@ -450,7 +463,7 @@ mod tests {
                 stream: true,
                 api_format: ClaudeApiFormat::OpenAI,
                 stop_sequences: vec!["STOP".into()],
-                usage: Default::default(),
+                usage: Usage::default(),
             }));
         let resp = crate::middleware::claude::to_oai(apply_stop_sequences(resp).await)
             .await
@@ -489,7 +502,7 @@ mod tests {
                 stream: true,
                 api_format: ClaudeApiFormat::OpenAI,
                 stop_sequences: vec![],
-                usage: Default::default(),
+                usage: Usage::default(),
             }));
         let resp = crate::middleware::claude::check_overloaded(resp).await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -514,7 +527,7 @@ mod tests {
             json!({"type":"ping"}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("{} world",'\u{96ea}')}}),
         ];
-        let raw: String = fixture.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let raw = fixture_sse(&fixture);
         let mut resp = Response::builder()
             .header(CONTENT_TYPE, "text/event-stream")
             .body(Body::from(raw))
@@ -524,7 +537,7 @@ mod tests {
                 stream: true,
                 api_format: ClaudeApiFormat::OpenAI,
                 stop_sequences: vec![stop.into()],
-                usage: Default::default(),
+                usage: Usage::default(),
             }));
         let resp = crate::middleware::claude::to_oai(apply_stop_sequences(resp).await)
             .await

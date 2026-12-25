@@ -45,7 +45,7 @@ use crate::{
     },
     types::openai::{
         ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse,
-        ChatMessage, ChunkChoice, ChunkDelta, MessageContent, Usage,
+        ChatMessage, ChunkChoice, ChunkDelta, MessageContent, ToolCall, Usage,
     },
 };
 
@@ -305,6 +305,20 @@ fn record_complete(
     Ok(())
 }
 
+fn collect_emissions(
+    emissions: Vec<Emission>,
+    calls: &mut Vec<ToolCall>,
+    finish: &mut &'static str,
+) {
+    for emission in emissions {
+        match emission {
+            Emission::Calls(mut parsed) => calls.append(&mut parsed),
+            Emission::Finish(reason) => *finish = reason,
+            _ => {}
+        }
+    }
+}
+
 /// Runs the turn to completion and answers with one JSON body.
 async fn collect(
     model: &str,
@@ -320,13 +334,7 @@ async fn collect(
     while let Some(frame) = turn.next().await {
         match frame {
             Ok(frame) => {
-                for emission in assembler.feed(frame) {
-                    match emission {
-                        Emission::Calls(mut parsed) => calls.append(&mut parsed),
-                        Emission::Finish(reason) => finish = reason,
-                        _ => {}
-                    }
-                }
+                collect_emissions(assembler.feed(frame), &mut calls, &mut finish);
                 if let Some(message) = assembler.failure() {
                     failure = Some(GrokError::Upstream {
                         code: None,
@@ -342,13 +350,7 @@ async fn collect(
         }
     }
     if failure.is_none() {
-        for emission in assembler.finish() {
-            match emission {
-                Emission::Calls(mut parsed) => calls.append(&mut parsed),
-                Emission::Finish(reason) => finish = reason,
-                _ => {}
-            }
-        }
+        collect_emissions(assembler.finish(), &mut calls, &mut finish);
     }
     if failure.is_none() {
         failure = assembler.failure().map(|message| GrokError::Upstream {
@@ -517,18 +519,7 @@ fn stream_response(
             }
             if !assembler.text().is_empty() || finish=="tool_calls" {availability::confirm(&lease.slot().identity(),assembler.model());}
             let completion_tokens = assembler.completion_tokens();
-            let mut final_chunk = ChatCompletionChunk {
-                id: assembler.id().to_string(),
-                object: "chat.completion.chunk".to_string(),
-                created: assembler.created(),
-                model: assembler.model().to_string(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: ChunkDelta::default(),
-                    finish_reason: Some(finish.to_string()),
-                }],
-                usage: None,
-            };
+            let mut final_chunk = terminal_chunk(&assembler, finish);
             if let Some(event)=chunk_event(&final_chunk,include_usage) {yield Ok(event);}
             if include_usage {
                 final_chunk.choices.clear();
@@ -549,6 +540,21 @@ fn stream_response(
         .headers_mut()
         .insert("x-clover-usage", HeaderValue::from_static("estimated"));
     response
+}
+
+fn terminal_chunk(assembler: &Assembler, finish: &str) -> ChatCompletionChunk {
+    ChatCompletionChunk {
+        id: assembler.id().to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created: assembler.created(),
+        model: assembler.model().to_string(),
+        choices: vec![ChunkChoice {
+            index: 0,
+            delta: ChunkDelta::default(),
+            finish_reason: Some(finish.to_string()),
+        }],
+        usage: None,
+    }
 }
 
 fn chunk_event(chunk: &ChatCompletionChunk, include_usage: bool) -> Option<Event> {
