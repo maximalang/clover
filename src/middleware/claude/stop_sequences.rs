@@ -48,6 +48,21 @@ impl StopMatcher {
             .find(|s| tail.ends_with(s.as_bytes()))
             .map(String::as_str)
     }
+
+    // A valid UTF-8 suffix that is a proper prefix of any stop sequence.
+    fn pending_len(&self) -> usize {
+        self.sequences
+            .iter()
+            .filter_map(|seq| {
+                let max = self.tail.len().min(seq.len().saturating_sub(1));
+                (1..=max).rev().find(|&len| {
+                    seq.as_bytes()
+                        .starts_with(&self.tail[self.tail.len() - len..])
+                })
+            })
+            .max()
+            .unwrap_or_default()
+    }
 }
 
 // `try_stream!` is this function's return value, but the lint reads the macro's
@@ -62,6 +77,9 @@ fn stop_stream(
 ) -> impl Stream<Item = EventResult<Event>> {
     try_stream!({
         let mut matcher = StopMatcher::new(sequences);
+        // Never send text that could be the start of a stop sequence. Retain
+        // only that suffix, not an entire response or an arbitrary window.
+        let mut pending: Option<(usize, String)> = None;
         for await event in stream {
             let eventsource_stream::Event {
                 data,
@@ -69,76 +87,152 @@ fn stop_stream(
                 event,
                 retry,
             } = event?;
-            let event = Event::default().event(event).id(id).data(&data);
-            let event = if let Some(retry) = retry {
-                event.retry(retry)
-            } else {
-                event
+            let source_event = |payload: &str| {
+                let event = Event::default().event(&event).id(&id).data(payload);
+                if let Some(retry) = retry {
+                    event.retry(retry)
+                } else {
+                    event
+                }
             };
-            let Ok(parsed) = serde_json::from_str::<StreamEvent>(&data) else {
-                yield event;
-                continue;
+            let (index, text, original_delta) = match serde_json::from_str::<StreamEvent>(&data) {
+                Ok(StreamEvent::ContentBlockDelta {
+                    delta: ContentBlockDelta::TextDelta { text },
+                    index,
+                }) => (index, text, true),
+                // The native API may send text inside the opening frame.
+                // Normalise it to an empty start and feed that text through
+                // the same matcher, preserving the block metadata.
+                Ok(StreamEvent::ContentBlockStart {
+                    index,
+                    content_block:
+                        anthropic_wire::ContentBlock::Text {
+                            text,
+                            cache_control,
+                            citations,
+                        },
+                }) if !text.is_empty() => {
+                    if let Some((previous, suffix)) = pending.take() {
+                        yield text_event(previous, suffix);
+                    }
+                    matcher.tail.clear();
+                    let start = StreamEvent::ContentBlockStart {
+                        index,
+                        content_block: anthropic_wire::ContentBlock::Text {
+                            text: String::new(),
+                            cache_control,
+                            citations,
+                        },
+                    };
+                    yield source_event(
+                        &serde_json::to_string(&start).expect("text block is serializable"),
+                    );
+                    (index, text, false)
+                }
+                parsed => {
+                    // A pending prefix belongs to the text block, and must precede
+                    // its closing frame. Pings do not interrupt a text block.
+                    if !matches!(parsed, Ok(StreamEvent::Ping)) {
+                        if let Some((index, suffix)) = pending.take() {
+                            yield text_event(index, suffix);
+                        }
+                        matcher.tail.clear();
+                    }
+                    yield source_event(&data);
+                    continue;
+                }
             };
-            let StreamEvent::ContentBlockDelta { delta, index } = parsed else {
-                yield event;
-                continue;
-            };
-            let ContentBlockDelta::TextDelta { text } = delta else {
-                yield event;
-                continue;
-            };
-            let input = text.into_bytes();
-            for i in 0..input.len() {
-                let Some(seq) = matcher.push(input[i]) else {
+            if pending
+                .as_ref()
+                .is_some_and(|(previous, _)| *previous != index)
+            {
+                if let Some((previous, suffix)) = pending.take() {
+                    yield text_event(previous, suffix);
+                }
+                matcher.tail.clear();
+            }
+            let mut input = pending.take().map(|(_, suffix)| suffix).unwrap_or_default();
+            let prefix_len = input.len();
+            input.push_str(&text);
+            for (i, &byte) in text.as_bytes().iter().enumerate() {
+                let Some(seq) = matcher.push(byte) else {
                     continue;
                 };
-                let seq = seq.to_owned();
-                // stop sequence found
-                let result = String::from_utf8_lossy(&input[..=i]).to_string();
-                let event = StreamEvent::ContentBlockDelta {
-                    delta: ContentBlockDelta::TextDelta { text: result },
-                    index,
-                };
-                let content_block_stop = StreamEvent::ContentBlockStop { index };
-                let message_delta = StreamEvent::MessageDelta {
-                    delta: MessageDeltaContent {
-                        stop_reason: Some(StopReason::StopSequence),
-                        stop_sequence: Some(seq),
-                    },
-                    usage: None,
-                };
-                let message_stop = StreamEvent::MessageStop;
-
-                for e in [event, content_block_stop, message_delta, message_stop] {
-                    let event = Event::default();
-                    let event = event.json_data(e).unwrap();
-                    yield event;
+                // The matched bytes are all still in `input`: the previous
+                // event retained every suffix that could complete a sequence.
+                let cut = prefix_len + i + 1 - seq.len();
+                if cut > 0 {
+                    yield text_event(index, input[..cut].to_owned());
+                }
+                for (kind, e) in [
+                    (
+                        "content_block_stop",
+                        StreamEvent::ContentBlockStop { index },
+                    ),
+                    (
+                        "message_delta",
+                        StreamEvent::MessageDelta {
+                            delta: MessageDeltaContent {
+                                stop_reason: Some(StopReason::StopSequence),
+                                stop_sequence: Some(seq.to_owned()),
+                            },
+                            usage: None,
+                        },
+                    ),
+                    ("message_stop", StreamEvent::MessageStop),
+                ] {
+                    yield Event::default().event(kind).json_data(e).unwrap();
                 }
                 return;
             }
-            yield event;
+            let retain = matcher.pending_len();
+            if retain == 0 && prefix_len == 0 && original_delta {
+                yield source_event(&data);
+                continue;
+            }
+            if retain > 0 {
+                let suffix = input.split_off(input.len() - retain);
+                pending = Some((index, suffix));
+            }
+            if !input.is_empty() {
+                yield text_event(index, input);
+            }
+        }
+        if let Some((index, suffix)) = pending {
+            yield text_event(index, suffix);
         }
     })
 }
 
-pub async fn apply_stop_sequences(resp: Response) -> Response {
-    let Some(f) = resp.extensions().get::<ClaudeContext>().cloned() else {
-        return resp;
-    };
-    if !f.is_stream() || f.stop_sequences().is_empty() {
-        return resp;
-    }
-
-    let stream = resp.into_body().into_data_stream().eventsource();
-    let stream = stop_stream(f.stop_sequences().to_owned(), stream);
-    let mut resp = Sse::new(stream)
-        .keep_alive(axum::response::sse::KeepAlive::default())
-        .into_response();
-
-    resp.extensions_mut().insert(f);
-    resp
+fn text_event(index: usize, text: String) -> Event {
+    Event::default()
+        .event("content_block_delta")
+        .json_data(StreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentBlockDelta::TextDelta { text },
+        })
+        .expect("text delta is serializable")
 }
 
+pub async fn apply_stop_sequences(resp: Response) -> Response {
+    let Some(f) = resp.extensions().get::<ClaudeContext>() else {
+        return resp;
+    };
+    if !resp.status().is_success() || !f.is_stream() || f.stop_sequences().is_empty() {
+        return resp;
+    }
+    let sequences = f.stop_sequences().to_owned();
+    let (mut parts, body) = resp.into_parts();
+    let stream = stop_stream(sequences, body.into_data_stream().eventsource());
+    let replacement = Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response();
+    // Preserve the request's model, stream_options and unrelated metadata.
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    parts.headers.remove(http::header::CONTENT_ENCODING);
+    parts.headers.remove(http::header::TRANSFER_ENCODING);
+    Response::from_parts(parts, replacement.into_body())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +356,200 @@ mod tests {
             first_match(&["。"], "文章。続き"),
             Some(("。".to_string(), 8))
         );
+    }
+
+    #[tokio::test]
+    async fn stop_delimiter_never_reaches_openai_client_and_usage_survives() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::header::CONTENT_TYPE,
+        };
+        use serde_json::{Value, json};
+
+        use crate::middleware::claude::{ClaudeApiFormat, ClaudeWebContext};
+        let fixture = [
+            json!({"type":"message_start","message":{"id":"fixture","model":"fixture","usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello ST"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OP world"}}),
+        ];
+        let raw: String = fixture.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let mut resp = Response::builder()
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(raw))
+            .unwrap();
+        resp.extensions_mut()
+            .insert(ClaudeContext::Web(ClaudeWebContext {
+                stream: true,
+                api_format: ClaudeApiFormat::OpenAI,
+                stop_sequences: vec!["STOP".into()],
+                usage: Default::default(),
+            }));
+        resp.extensions_mut()
+            .insert(("requested-fixture".to_owned(), true));
+        let resp = apply_stop_sequences(resp).await;
+        let metadata = resp.extensions().get::<(String, bool)>().cloned();
+        let out = crate::middleware::claude::to_oai(resp)
+            .await
+            .into_response();
+        let raw =
+            String::from_utf8(to_bytes(out.into_body(), 8192).await.unwrap().to_vec()).unwrap();
+        let frames: Vec<Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .collect();
+        let text: String = frames
+            .iter()
+            .filter_map(|v| v.pointer("/choices/0/delta/content")?.as_str())
+            .collect();
+        assert_eq!(text, "hello ");
+        assert_eq!(metadata, Some(("requested-fixture".to_owned(), true)));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|v| v
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                    == Some("stop"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|v| v["choices"] == json!([]) && v["usage"].is_object())
+                .count(),
+            1
+        );
+        assert_eq!(raw.matches("[DONE]").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn normal_end_releases_partial_stop_prefix() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::header::CONTENT_TYPE,
+        };
+        use serde_json::{Value, json};
+
+        use crate::middleware::claude::{ClaudeApiFormat, ClaudeWebContext};
+        let fixture = [
+            json!({"type":"message_start","message":{"id":"fixture","model":"fixture","usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello ST"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ];
+        let raw: String = fixture.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let mut resp = Response::builder()
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(raw))
+            .unwrap();
+        resp.extensions_mut()
+            .insert(ClaudeContext::Web(ClaudeWebContext {
+                stream: true,
+                api_format: ClaudeApiFormat::OpenAI,
+                stop_sequences: vec!["STOP".into()],
+                usage: Default::default(),
+            }));
+        let resp = crate::middleware::claude::to_oai(apply_stop_sequences(resp).await)
+            .await
+            .into_response();
+        let raw =
+            String::from_utf8(to_bytes(resp.into_body(), 8192).await.unwrap().to_vec()).unwrap();
+        let frames: Vec<Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .collect();
+        let text: String = frames
+            .iter()
+            .filter_map(|v| v.pointer("/choices/0/delta/content")?.as_str())
+            .collect();
+        assert_eq!(text, "hello ST");
+        assert_eq!(raw.matches("[DONE]").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unexpected_success_json_is_not_a_successful_openai_stream() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{StatusCode, header::CONTENT_TYPE},
+        };
+        use serde_json::Value;
+
+        use crate::middleware::claude::{ClaudeApiFormat, ClaudeWebContext};
+        let mut resp = Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+            ))
+            .unwrap();
+        resp.extensions_mut()
+            .insert(ClaudeContext::Web(ClaudeWebContext {
+                stream: true,
+                api_format: ClaudeApiFormat::OpenAI,
+                stop_sequences: vec![],
+                usage: Default::default(),
+            }));
+        let resp = crate::middleware::claude::check_overloaded(resp).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(value["error"]["code"], "incomplete_response");
+    }
+
+    #[tokio::test]
+    async fn stop_prefix_in_nonempty_start_survives_ping_without_leaking() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::header::CONTENT_TYPE,
+        };
+        use serde_json::{Value, json};
+
+        use crate::middleware::claude::{ClaudeApiFormat, ClaudeWebContext};
+        let stop = "\u{51ac}\u{96ea}";
+        let fixture = [
+            json!({"type":"message_start","message":{"id":"fixture","model":"fixture","usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":format!("hello {}",'\u{51ac}')}}),
+            json!({"type":"ping"}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("{} world",'\u{96ea}')}}),
+        ];
+        let raw: String = fixture.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let mut resp = Response::builder()
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(raw))
+            .unwrap();
+        resp.extensions_mut()
+            .insert(ClaudeContext::Web(ClaudeWebContext {
+                stream: true,
+                api_format: ClaudeApiFormat::OpenAI,
+                stop_sequences: vec![stop.into()],
+                usage: Default::default(),
+            }));
+        let resp = crate::middleware::claude::to_oai(apply_stop_sequences(resp).await)
+            .await
+            .into_response();
+        let raw =
+            String::from_utf8(to_bytes(resp.into_body(), 8192).await.unwrap().to_vec()).unwrap();
+        let frames: Vec<Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .collect();
+        let text: String = frames
+            .iter()
+            .filter_map(|v| v.pointer("/choices/0/delta/content")?.as_str())
+            .collect();
+        assert_eq!(text, "hello ");
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|v| v
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                    == Some("stop"))
+                .count(),
+            1
+        );
+        assert_eq!(raw.matches("[DONE]").count(), 1);
     }
 }

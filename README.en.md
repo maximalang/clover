@@ -32,6 +32,8 @@ On the same computer, open `http://127.0.0.1:8484/healthz` to check Clover witho
 
 Requests to `/v1` need `Authorization: Bearer <Clover key>`. Account entitlements, provider limits and verification requirements still apply. If you receive `429`, wait until the retry period ends.
 
+The API implements Chat Completions, not `/v1/responses`. The web providers do not guarantee API sampling, stop sequences or output token caps; do not treat these options as enforced limits. Claude plain-text streaming supports `stop` as a string or an array.
+
 </details>
 
 ## Updates and rollback

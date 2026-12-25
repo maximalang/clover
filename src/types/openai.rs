@@ -251,7 +251,7 @@ pub struct ChatCompletionRequest {
     /// See [`Self::temperature`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
-    /// Output cap, honoured only as a truncation hint.
+    /// Accepted for compatibility; the web leaves do not enforce a token cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// Newer spelling of [`Self::max_tokens`].

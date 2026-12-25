@@ -161,12 +161,19 @@ pub async fn check_overloaded(mut resp: Response) -> Response {
     if !cx.is_stream() {
         return resp;
     }
-    if resp
+    let is_event_stream = resp
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| !v.contains("text/event-stream"))
-    {
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
+        });
+    if !is_event_stream {
+        if cx.api_format() == ClaudeApiFormat::OpenAI {
+            return (http::StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":{"message":"Claude returned a non-streaming response for a streaming request","type":"upstream_error","code":"incomplete_response"}}))).into_response();
+        }
         resp.extensions_mut().remove::<ClaudeContext>();
     }
     resp

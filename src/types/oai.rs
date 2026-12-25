@@ -153,6 +153,23 @@ impl From<CreateMessageParams> for ClaudeCreateMessageParams {
     }
 }
 
+fn deserialize_stop<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stop {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(
+        Option::<Stop>::deserialize(deserializer)?.map(|stop| match stop {
+            Stop::One(value) => vec![value],
+            Stop::Many(values) => values,
+        }),
+    )
+}
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct CreateMessageParams {
     /// Maximum number of tokens to generate
@@ -173,8 +190,12 @@ pub struct CreateMessageParams {
     /// Temperature for response generation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    /// Custom stop sequences
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Custom stop sequences, either a single string or an array of strings.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_stop",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop: Option<Vec<String>>,
     /// Whether to stream the response
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,5 +254,33 @@ impl CreateMessageParams {
             .collect::<Vec<_>>()
             .join("\n");
         u32::try_from(bpe.encode_with_special_tokens(&messages).len()).unwrap_or(u32::MAX)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_stop_accepts_string_array_and_null() {
+        let base = json!({"model":"fixture","messages":[]});
+        for (stop, expected) in [
+            (json!("END"), Some(vec!["END".to_owned()])),
+            (
+                json!(["END", "STOP"]),
+                Some(vec!["END".to_owned(), "STOP".to_owned()]),
+            ),
+            (Value::Null, None),
+        ] {
+            let mut raw = base.clone();
+            raw["stop"] = stop;
+            let params: CreateMessageParams = serde_json::from_value(raw).unwrap();
+            let normalized: ClaudeCreateMessageParams = params.into();
+            assert_eq!(normalized.stop_sequences, expected);
+        }
+        let absent: CreateMessageParams = serde_json::from_value(base.clone()).unwrap();
+        assert!(absent.stop.is_none());
+        let mut bad = base;
+        bad["stop"] = json!(42);
+        assert!(serde_json::from_value::<CreateMessageParams>(bad).is_err());
     }
 }
