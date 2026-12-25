@@ -1,3 +1,15 @@
+# Clover v0.15.6 — Windows x64
+
+## Русский
+
+- Claude Chat Completions: стоп-маркер больше не попадает в текст ответа, включая разбитые SSE-фрагменты и начальный блок; сохранены параметры стрима и финальное событие с usage.
+- Некорректный ответ upstream в режиме стриминга теперь возвращает структурированную ошибку вместо ложного успешного HTTP 200; поле `stop` принимает строку или массив.
+
+## English
+
+- Claude Chat Completions excludes stop markers from streamed text, including split SSE frames and opening text blocks; stream options and the final usage frame are preserved.
+- Unexpected non-streaming upstream replies now return a structured error instead of a misleading HTTP 200; `stop` accepts either a string or an array.
+
 # Clover v0.15.5 — Windows x64
 
 ## Русский
