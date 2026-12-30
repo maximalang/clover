@@ -22,7 +22,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    providers::grok::{error::GrokError, tools::ToolConfig},
+    providers::{
+        grok::{error::GrokError, tools::ToolConfig},
+        shared::completion::{remaining_after, stream_hazard},
+    },
     types::openai::{ChatCompletionChunk, ChunkChoice, ChunkDelta, ToolCall},
 };
 
@@ -286,6 +289,8 @@ pub struct Assembler {
     /// Whether any text delta arrived, which decides whether the
     /// `output_text.done` aggregate may be used.
     saw_delta: bool,
+    /// Bytes of offered-tool text already streamed as ordinary prose.
+    emitted: usize,
 }
 
 impl Assembler {
@@ -305,6 +310,7 @@ impl Assembler {
             started: false,
             finished: false,
             saw_delta: false,
+            emitted: 0,
         }
     }
 
@@ -384,13 +390,10 @@ impl Assembler {
                 }
             }
             Frame::Done { status, .. } => {
-                if let Some(status) = status
-                    && !status.is_empty()
-                    && status != "completed"
-                {
-                    self.failure = Some("upstream reported an incomplete response");
-                } else {
+                if status.as_deref() == Some("completed") {
                     self.confirmed = true;
+                } else {
+                    self.failure = Some("upstream stream ended without a complete answer");
                 }
             }
             // Protocol frames, sources and failures are the driver's business; a
@@ -404,9 +407,10 @@ impl Assembler {
         out
     }
 
-    // Text-only turns stream immediately. When tools are offered, buffer the
-    // answer until a confirmed terminal frame; a partial model answer may look
-    // executable even if the request eventually fails.
+    // Text-only turns stream immediately. With optional tools, prose streams
+    // until a byte could start tool syntax (split tags/JSON stay whole for the
+    // terminal parse); forced/named calls buffer the answer until the confirmed
+    // terminal frame so a partial model answer is never mistaken for a call.
     fn push_text(&mut self, delta: &str, out: &mut Vec<Emission>) {
         if !self.started {
             self.started = true;
@@ -419,6 +423,14 @@ impl Assembler {
                 return;
             }
             self.raw_tool_text.push_str(delta);
+            if self.optional_tools() {
+                let visible_end = self.emitted + stream_hazard(&self.raw_tool_text[self.emitted..]);
+                if visible_end > self.emitted {
+                    let fresh = self.raw_tool_text[self.emitted..visible_end].to_string();
+                    self.emitted = visible_end;
+                    out.push(Emission::Text(fresh));
+                }
+            }
         } else {
             if delta.len() > limit.saturating_sub(self.text.len()) {
                 self.failure = Some("response exceeded the text limit");
@@ -426,6 +438,14 @@ impl Assembler {
             }
             self.text.push_str(delta);
             out.push(Emission::Text(delta.to_string()));
+        }
+    }
+
+    /// Whether offered tools leave the model free to answer in prose.
+    fn optional_tools(&self) -> bool {
+        match &self.tools {
+            Some(tools) => !tools.forces_a_call(),
+            None => true,
         }
     }
 
@@ -460,8 +480,13 @@ impl Assembler {
                 self.text
                     .push_str(&tail[..tail.len() - tail.trim_start().len()]);
             }
-            if !self.text.is_empty() {
-                out.push(Emission::Text(self.text.clone()));
+            let remainder = if self.optional_tools() {
+                remaining_after(&self.raw_tool_text[..self.emitted], &self.text)
+            } else {
+                self.text.clone()
+            };
+            if !remainder.is_empty() {
+                out.push(Emission::Text(remainder));
             }
             if !parsed.calls.is_empty() {
                 out.push(Emission::Calls(parsed.calls));
@@ -615,6 +640,24 @@ mod tests {
     }
 
     #[test]
+    fn response_done_without_explicit_completed_status_is_incomplete() {
+        for status in [None, Some(String::new())] {
+            let mut assembler = Assembler::new("grok-chat-fast", &ToolConfig::default());
+            assembler.feed(Frame::Text("partial answer".into()));
+            let terminal = assembler.feed(Frame::Done {
+                response_id: Some("fixture-response".into()),
+                status,
+            });
+            assert!(terminal.is_empty());
+            assert!(assembler.finish().is_empty());
+            assert_eq!(
+                assembler.failure(),
+                Some("upstream stream ended without a complete answer")
+            );
+        }
+    }
+
+    #[test]
     fn chunk_frames_are_routed_by_channel() {
         assert_eq!(
             frame(
@@ -745,6 +788,91 @@ mod tests {
             Some(Emission::Finish("tool_calls"))
         ));
         assert_eq!(asm.text(), "checking ");
+    }
+
+    #[test]
+    fn optional_tools_stream_prose_and_hold_split_tool_markup_until_validation() {
+        let mut asm = Assembler::new("fixture", &tool_config());
+        assert_eq!(
+            asm.feed(Frame::Text("Drafting ".into())),
+            vec![Emission::Role, Emission::Text("Drafting ".to_string())]
+        );
+        assert!(asm.feed(Frame::Text("<tool_".into())).is_empty());
+        assert!(
+            asm.feed(Frame::Text(
+                "calls><tool_call><tool_name>get_weather</tool_name><parameters>{\"city\":\"Perm\"}</parameters></tool_call></tool_calls>".into()
+            ))
+            .is_empty()
+        );
+        asm.feed(done_frame());
+        let tail = asm.finish();
+        let calls: Vec<&ToolCall> = tail
+            .iter()
+            .filter_map(|e| match e {
+                Emission::Calls(calls) => Some(calls.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert!(
+            !tail.iter().any(|e| matches!(e, Emission::Text(_))),
+            "prose or markup was repeated after the call: {tail:?}"
+        );
+        assert!(matches!(tail.last(), Some(Emission::Finish("tool_calls"))));
+        assert_eq!(asm.text(), "Drafting ");
+    }
+
+    #[test]
+    fn optional_tools_braced_prose_streams_prefix_and_finishes_with_tail_once() {
+        let mut asm = Assembler::new("fixture", &tool_config());
+        assert_eq!(
+            asm.feed(Frame::Text("Use {x}".into())),
+            vec![Emission::Role, Emission::Text("Use ".to_string())]
+        );
+        assert!(asm.feed(Frame::Text(" and more.".into())).is_empty());
+        asm.feed(done_frame());
+        let tail = asm.finish();
+        assert_eq!(
+            tail,
+            vec![
+                Emission::Text("{x} and more.".to_string()),
+                Emission::Finish("stop")
+            ]
+        );
+        assert_eq!(asm.text(), "Use {x} and more.");
+    }
+
+    #[test]
+    fn required_tools_hold_all_content_until_the_call_is_validated() {
+        let tools = ToolConfig::from_request(
+            Some(&vec![Tool {
+                r#type: Some("function".into()),
+                function: FunctionDefinition {
+                    name: "get_weather".into(),
+                    description: None,
+                    parameters: None,
+                },
+            }]),
+            Some(&crate::types::openai::ToolChoice::Mode("required".into())),
+            None,
+        )
+        .expect("valid tools");
+        let mut asm = Assembler::new("fixture", &tools);
+        assert_eq!(
+            asm.feed(Frame::Text(
+                r#"{"name":"get_weather","arguments":{"city":"Perm"}}"#.into()
+            )),
+            vec![Emission::Role]
+        );
+        asm.feed(done_frame());
+        let tail = asm.finish();
+        assert!(
+            tail.iter().any(|e| matches!(e, Emission::Calls(_))),
+            "{tail:?}"
+        );
+        assert!(matches!(tail.last(), Some(Emission::Finish("tool_calls"))));
     }
 
     #[test]

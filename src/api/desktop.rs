@@ -36,13 +36,13 @@ pub enum Command {
     ///
     /// `label` replaces an account of that name (re-login keeps its name and
     /// egress); `replace_id` is the claude identifier whose dead cookie the new
-    /// login supersedes. `tag` lets the login thread collect the outcome.
+    /// login supersedes. `reply` belongs only to this accepted request.
     Add {
         provider: String,
         cookie: String,
         label: Option<String>,
         replace_id: Option<String>,
-        tag: u64,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
     },
 }
 static SENDER: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
@@ -50,8 +50,6 @@ static LATEST: Mutex<Option<Value>> = Mutex::new(None);
 /// Last command's sequence number, so the window can tell a fresh outcome from
 /// an old one without keeping a sticky flag.
 static SEQ: AtomicU64 = AtomicU64::new(0);
-/// `(tag, outcome)` of the last tagged command, consumed once by the waiter.
-static RESULT: Mutex<Option<(u64, Result<String, String>)>> = Mutex::new(None);
 
 /// The UI polls only while visible. Size is independent of request volume.
 pub fn take() -> Option<Value> {
@@ -61,15 +59,6 @@ pub fn take() -> Option<Value> {
 #[must_use]
 pub fn submit(command: Command) -> bool {
     SENDER.get().is_some_and(|s| s.try_send(command).is_ok())
-}
-/// Outcome of a tagged `Command::Add`, `None` while it is still running.
-pub fn result_of(tag: u64) -> Option<Result<String, String>> {
-    let mut slot = RESULT.lock().ok()?;
-    if slot.as_ref().is_some_and(|(t, _)| *t == tag) {
-        slot.take().map(|(_, outcome)| outcome)
-    } else {
-        None
-    }
 }
 
 fn error_text(error: &ApiError) -> String {
@@ -93,23 +82,7 @@ pub(crate) fn start(pool: CookiePool) {
     }
     tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
-            let tag = match &command {
-                Command::Add { tag, .. } => Some(*tag),
-                _ => None,
-            };
             let (ok, message, leaf) = run_command(&pool, command).await;
-            if let Some(tag) = tag
-                && let Ok(mut slot) = RESULT.lock()
-            {
-                *slot = Some((
-                    tag,
-                    if ok {
-                        Ok(message.clone())
-                    } else {
-                        Err(message.clone())
-                    },
-                ));
-            }
             let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
             if let Ok(Json(mut value)) = super::api_get_state(State(pool.clone())).await {
                 if let Some(fields) = value.as_object_mut() {
@@ -240,10 +213,12 @@ async fn run_command(pool: &CookiePool, command: Command) -> (bool, String, Opti
             cookie,
             label,
             replace_id,
-            ..
+            reply,
         } => {
             let leaf = Some(provider.clone());
-            match add_account(pool, &provider, &cookie, label, replace_id).await {
+            let outcome = add_account(pool, &provider, &cookie, label, replace_id).await;
+            let _ = reply.send(outcome.clone());
+            match outcome {
                 Ok(message) => (true, message, leaf),
                 Err(error) => (false, error, leaf),
             }
@@ -263,7 +238,7 @@ pub fn public_proxy(raw: &str) -> Option<String> {
         || !matches!(url.path(), "" | "/")
         || url.query().is_some()
         || url.fragment().is_some()
-        || url.port_or_known_default().is_none()
+        || !matches!(url.port_or_known_default(), Some(1..))
     {
         return None;
     }
@@ -288,6 +263,31 @@ async fn add_account(
     if let Some(existing) = duplicate_of(pool, &provider, &cookie) {
         return Ok(format!("{existing} уже подключён"));
     }
+    let egress = {
+        let cfg = crate::config::CLEWDR_CONFIG.load();
+        let target = label.as_deref();
+        match provider.as_str() {
+            "chatgpt" => login_route(
+                target,
+                cfg.chatgpt_accounts
+                    .iter()
+                    .map(|a| (a.display_name(), a.egress.as_deref())),
+            )?,
+            "gemini" => login_route(
+                target,
+                cfg.gemini_accounts
+                    .iter()
+                    .map(|a| (a.display_name(), a.egress.as_deref())),
+            )?,
+            "grok" => login_route(
+                target,
+                cfg.grok_accounts
+                    .iter()
+                    .map(|a| (a.display_name(), a.egress.as_deref())),
+            )?,
+            _ => None,
+        }
+    };
     let label = label
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
@@ -297,6 +297,7 @@ async fn add_account(
         provider: provider.clone(),
         label,
         cookie,
+        egress,
         ..AddAccount::default()
     };
     let _ = super::api_post_account(State(pool.clone()), Json(body))
@@ -362,6 +363,29 @@ fn duplicate_of(pool: &CookiePool, provider: &str, cookie: &str) -> Option<Strin
             .map(|account| account.display_name().to_string()),
         _ => None,
     }
+}
+
+/// A re-login retains its exact per-account route. A new login can only
+/// inherit a single, public route. Never silently fall back to direct access.
+fn login_route<'a>(
+    label: Option<&str>,
+    routes: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Option<String>, String> {
+    let mut routes = routes.into_iter();
+    if let Some(label) = label {
+        return routes
+            .find(|(name, _)| *name == label)
+            .map(|(_, route)| route.map(str::to_owned))
+            .ok_or_else(|| "Аккаунт уже изменён".to_owned());
+    }
+    let Some((_, route)) = routes.next() else {
+        return Ok(None);
+    };
+    if !routes.all(|(_, other)| other == route) || route.is_some_and(|r| public_proxy(r).is_none())
+    {
+        return Err("Проверьте прокси аккаунтов".into());
+    }
+    Ok(route.map(str::to_owned))
 }
 
 /// Имя для аккаунта, добавленного входом из браузера: свой «gpt3» вместо
@@ -532,6 +556,24 @@ async fn update_proxy(pool: &CookiePool, name: &str, raw: Option<String>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn login_does_not_replace_an_existing_route_or_bypass_a_custom_route() {
+        let routes = [("one", Some("http://host:8123")), ("two", None)];
+        assert_eq!(
+            login_route(Some("one"), routes).unwrap().as_deref(),
+            Some("http://host:8123")
+        );
+        assert_eq!(login_route(Some("two"), routes).unwrap(), None);
+        assert!(login_route(Some("gone"), routes).is_err());
+        assert!(login_route(None, routes).is_err());
+        assert!(login_route(None, [("one", Some("http://user@example.org:88"))]).is_err());
+        assert_eq!(
+            login_route(None, [routes[0]]).unwrap().as_deref(),
+            Some("http://host:8123")
+        );
+        assert_eq!(login_route(None, []).unwrap(), None);
+    }
+
     #[test]
     fn no_secret_query_or_path_may_enter_server_list() {
         assert_eq!(

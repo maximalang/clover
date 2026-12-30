@@ -1,3 +1,17 @@
+# Clover v0.15.7 — Windows x64
+
+## Русский
+
+- Чат с необязательными инструментами выдаёт обычный текст по мере генерации. Незавершённые команды не попадают в ответ. Исправлена обработка обрывов и повторяющихся фрагментов.
+- Аккаунты открываются в лепестке своего провайдера. Первый вход запускается прямо оттуда; ожидание входа можно отменить, не прерывая сохранение другого аккаунта.
+- В разделе «Прокси» можно вставить адрес, проверить формат и сохранить его без подключения. Выбор из сохранённых адресов и подключение разделены. Повторный вход сохраняет прокси аккаунта.
+
+## English
+
+- Chat streams plain text incrementally with optional tools, holds back incomplete tool syntax and handles interrupted streams and repeated fragments.
+- Manage accounts inside each provider petal. Start the first sign-in directly and cancel a pending login without interrupting an account already being saved.
+- Paste and validate a proxy endpoint, then save it without connecting. Selecting a saved endpoint and enabling it are separate actions. Re-authentication retains the account route.
+
 # Clover v0.15.6 — Windows x64
 
 ## Русский

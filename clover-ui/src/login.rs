@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clover::api::desktop::{Command, result_of, submit};
+use clover::api::desktop::{Command, submit};
 
 /// Порт CDP изолированного профиля входа.
 const CDP_PORT: u16 = 9333;
@@ -22,8 +22,6 @@ const CDP_PORT: u16 = 9333;
 const LIMIT: Duration = Duration::from_secs(300);
 /// Как часто проверяем cookie в открытом браузере.
 const POLL: Duration = Duration::from_millis(1200);
-/// Сколько ждём ответ движка на добавленную cookie.
-const RESULT_WAIT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -31,10 +29,23 @@ pub enum Phase {
     Idle,
     /// Ждём вход в браузере для лепестка `i`.
     Waiting(usize),
+    /// Движок проверяет вход: отмена уже не может отозвать команду.
+    Saving(usize),
     /// Аккаунт добавлен движком.
     Added(usize),
     /// Не вышло: движок недоступен, вход отклонён или время вышло.
     Failed(usize),
+}
+
+impl Phase {
+    #[must_use]
+    pub fn busy(self) -> bool {
+        matches!(self, Self::Waiting(_) | Self::Saving(_))
+    }
+    #[must_use]
+    pub fn can_cancel(self) -> bool {
+        matches!(self, Self::Waiting(_))
+    }
 }
 
 /// Одно задание входа: что открыть и куда отдать забранную cookie.
@@ -78,7 +89,7 @@ pub fn phase() -> Phase {
 /// Ждём ли мы сейчас вход.
 #[must_use]
 pub fn pending() -> bool {
-    matches!(phase(), Phase::Waiting(_))
+    phase().busy()
 }
 
 /// Строка состояния текущего входа (или чем он кончился, до `take_report`).
@@ -135,34 +146,32 @@ pub fn relogin(
 
 /// Отменить ожидание входа (кнопка «отмена»).
 pub fn cancel() {
-    GEN.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut g) = JOB.lock() {
+    if let Ok(mut g) = JOB.lock()
+        && phase().can_cancel()
+    {
         *g = None;
+        set_hint("");
+        set_phase(Phase::Idle);
     }
-    set_hint("");
-    set_phase(Phase::Idle);
 }
 
 fn current_job() -> Option<Job> {
     JOB.lock().ok().and_then(|g| g.clone())
 }
 
-/// Снять задание, только если его ещё не заменили новым.
-fn clear_job(serial: u64) {
-    if let Ok(mut g) = JOB.lock()
-        && g.as_ref().is_some_and(|job| job.serial == serial)
-    {
-        *g = None;
-    }
-}
-
 fn start(job: Job) {
     let leaf = job.leaf;
-    if let Ok(mut g) = JOB.lock() {
+    {
+        let Ok(mut g) = JOB.lock() else {
+            return;
+        };
+        if g.is_some() || phase() != Phase::Idle {
+            return;
+        }
         *g = Some(job);
+        set_hint("Открываем браузер…");
+        set_phase(Phase::Waiting(leaf));
     }
-    set_hint("открываю окно браузера…");
-    set_phase(Phase::Waiting(leaf));
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -194,7 +203,11 @@ fn run_job(job: &Job) -> bool {
         finish(job.serial, Phase::Failed(job.leaf), &message);
         return true;
     }
-    set_hint("войдите в открывшемся окне браузера");
+    if let Ok(g) = JOB.lock()
+        && g.as_ref().is_some_and(|cur| cur.serial == job.serial)
+    {
+        set_hint("Войдите в браузере");
+    }
     let mut misses = 0u8;
     while current_job().is_some_and(|cur| cur.serial == job.serial) {
         if grab(job.leaf, job.provider, job).is_some() {
@@ -221,14 +234,20 @@ fn run_job(job: &Job) -> bool {
         }
         std::thread::sleep(POLL);
     }
+    // The single worker owns this login window until the next job starts.
+    close_login_browser();
     true
 }
 
 /// Завершить задание: сообщение в подсказку, фаза, снять задание.
 fn finish(serial: u64, phase: Phase, message: &str) {
-    set_hint(message);
-    set_phase(phase);
-    clear_job(serial);
+    if let Ok(mut g) = JOB.lock()
+        && g.as_ref().is_some_and(|job| job.serial == serial)
+    {
+        *g = None;
+        set_hint(message);
+        set_phase(phase);
+    }
 }
 
 /// Домены, с которых берутся cookie провайдера.
@@ -525,42 +544,70 @@ fn cdp_browser_ws() -> Option<String> {
 fn grab(i: usize, provider: &str, job: &Job) -> Option<()> {
     let cookies = browser_cookies()?;
     let cookie = pick_cookie_header(i, &cookies)?;
-    let tag = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // Serialize the last cancellable moment with cancel/start. Never submit
+    // a stale login if the user closed it while the browser was responding.
+    {
+        let current = JOB.lock().ok()?;
+        if current.as_ref()?.serial != job.serial || !phase().can_cancel() {
+            return None;
+        }
+        set_phase(Phase::Saving(i));
+    }
+    let (reply, result) = std::sync::mpsc::channel();
     if !submit(Command::Add {
         provider: provider.to_string(),
         cookie,
         label: job.label.clone(),
         replace_id: job.replace_id.clone(),
-        tag,
+        reply,
     }) {
         finish(job.serial, Phase::Failed(i), "движок не принял команду");
         return Some(());
     }
     set_hint("проверяю вход на сайте…");
-    let start = Instant::now();
-    while start.elapsed() < RESULT_WAIT && current_job().is_some_and(|cur| cur.serial == job.serial)
-    {
-        match result_of(tag) {
-            Some(Ok(message)) => {
-                finish(job.serial, Phase::Added(i), &message);
-                return Some(());
-            }
-            Some(Err(message)) => {
-                finish(job.serial, Phase::Failed(i), &message);
-                return Some(());
-            }
-            None => std::thread::sleep(Duration::from_millis(150)),
-        }
-    }
-    if current_job().is_some_and(|cur| cur.serial == job.serial) {
-        finish(job.serial, Phase::Failed(i), "движок не ответил на вход");
-    }
+    let (outcome, message) = await_add(i, &result);
+    finish(job.serial, outcome, &message);
     Some(())
+}
+
+// This is the dedicated login worker, not the UI or the engine dispatcher.
+// A slow probe is not a rejection: hold Saving until this particular command
+// replies or its sender disappears. No local timer can make it safe to retry.
+fn await_add(i: usize, rx: &std::sync::mpsc::Receiver<Result<String, String>>) -> (Phase, String) {
+    match rx.recv() {
+        Ok(Ok(message)) => (Phase::Added(i), message),
+        Ok(Err(message)) => (Phase::Failed(i), message),
+        Err(_) => (Phase::Failed(i), "Проверьте список аккаунтов".into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_only_finishes_on_its_own_reply_or_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (other, unrelated) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || await_add(1, &rx));
+        other.send(Err("rejected".to_string())).unwrap();
+        assert!(await_add(2, &unrelated) == (Phase::Failed(2), "rejected".into()));
+        assert!(!worker.is_finished());
+        tx.send(Ok("saved".to_string())).unwrap();
+        assert!(worker.join().unwrap() == (Phase::Added(1), "saved".into()));
+        drop(other);
+        assert!(await_add(2, &unrelated).0 == Phase::Failed(2));
+    }
+
+    #[test]
+    fn cancellation_cannot_consume_or_replace_a_submitted_login() {
+        assert!(Phase::Waiting(1).can_cancel());
+        assert!(!Phase::Saving(1).can_cancel());
+        assert!(!Phase::Added(1).can_cancel());
+        assert!(Phase::Saving(1).busy());
+        assert!(Phase::Waiting(2).busy());
+        assert!(!Phase::Idle.busy());
+    }
 
     fn cookie(domain: &str, name: &str) -> (String, String, String) {
         (domain.to_string(), name.to_string(), "v".to_string())
