@@ -179,9 +179,7 @@ fn eligible_accounts(model: &ChatgptModel) -> Result<Vec<ChatgptAccount>, Chatgp
     }
     let eligible: Vec<ChatgptAccount> = configured
         .into_iter()
-        .filter(|account| {
-            account.advanced == model.advanced && (!kill_switch || account.egress.is_some())
-        })
+        .filter(|account| model.accepts(account) && (!kill_switch || account.egress.is_some()))
         .collect();
     if eligible.is_empty() {
         return Err(ChatgptError::BadRequest {

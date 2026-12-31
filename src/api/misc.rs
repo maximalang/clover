@@ -360,18 +360,16 @@ fn catalog(pool: &CookiePool, candidates: bool, code: bool) -> Json<Value> {
                 .then(|| health::key(leaf, cookie))
                 .filter(|k| health::ready(k))
         };
-        if health::wait_for("chatgpt").is_none() && !cfg.disabled_off("chatgpt") {
-            let connected = cfg
-                .chatgpt_accounts
+        if health::ready("chatgpt")
+            && !cfg.disabled_off("chatgpt")
+            && let Some(m) = crate::providers::chatgpt::models::MODELS
                 .iter()
-                .any(|a| eligible("chatgpt", a.egress.is_some(), &a.cookie).is_some());
-            if connected
-                && let Some(m) = crate::providers::chatgpt::models::MODELS
-                    .iter()
-                    .find(|m| is_free_default("chatgpt", m.id))
-            {
-                add(m.id, "chatgpt", 0, Some("free"), true);
-            }
+                .find(|m| is_free_default("chatgpt", m.id))
+            && cfg.chatgpt_accounts.iter().any(|a| {
+                m.accepts(a) && eligible("chatgpt", a.egress.is_some(), &a.cookie).is_some()
+            })
+        {
+            add(m.id, "chatgpt", 0, Some("free"), true);
         }
         if health::wait_for("gemini").is_none() && !cfg.disabled_off("gemini") {
             let connected = cfg

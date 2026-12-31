@@ -846,9 +846,9 @@ fn provider() -> Result<Arc<Provider>, GrokError> {
 /// `/api/auth/session` is the request that knows it (the same one a first turn
 /// makes). A failure changes nothing — the account stays configured and the
 /// next turn repeats the same call.
-pub(crate) async fn refresh_identity(label: String) {
+pub(crate) async fn refresh_identity(label: String) -> bool {
     let Ok(provider) = provider() else {
-        return;
+        return false;
     };
     let Some(slot) = provider
         .registry
@@ -856,15 +856,17 @@ pub(crate) async fn refresh_identity(label: String) {
         .iter()
         .find(|slot| slot.label() == label)
     else {
-        return;
+        return false;
     };
     let Ok(client) = provider.client_for(slot) else {
-        return;
+        return false;
     };
-    if let Ok(user_id) = resolve_user_id(client, &slot.account.cookie_header(), &slot.profile).await
-    {
-        slot.set_user_id(user_id);
-    }
+    let Ok(user_id) = resolve_user_id(client, &slot.account.cookie_header(), &slot.profile).await
+    else {
+        return false;
+    };
+    slot.set_user_id(user_id);
+    true
 }
 
 pub(crate) fn account_status(credential: &str) -> &'static str {

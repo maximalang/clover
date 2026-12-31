@@ -42,6 +42,41 @@ async fn call(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
+async fn assert_plan_scope(router: &axum::Router, key: &str, config: &ClewdrConfig) {
+    let candidates = "/v1/models?candidates=true";
+    let chat = "/v1/chat/completions";
+    // A paid account cannot make an unavailable free model routable, even
+    // when it is the only one with a route permitted by the kill-switch.
+    let mut scoped = config.clone();
+    scoped.chatgpt_accounts.remove(0);
+    CLEWDR_CONFIG.store(Arc::new(scoped));
+    for url in ["/v1/models", candidates] {
+        assert_eq!(
+            call(router, url, Some(key), None).await.1["data"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        call(router, chat, Some(key), Some("gpt-6")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut scoped = config.clone();
+    scoped.kill_switch.push("chatgpt".into());
+    scoped.chatgpt_accounts[1].egress = Some("http://127.0.0.1:8080".into());
+    CLEWDR_CONFIG.store(Arc::new(scoped));
+    assert_eq!(
+        call(router, candidates, Some(key), None).await.1["data"],
+        json!([])
+    );
+    let mut scoped = config.clone();
+    scoped.chatgpt_accounts.truncate(1);
+    CLEWDR_CONFIG.store(Arc::new(scoped));
+    assert_eq!(
+        call(router, candidates, Some(key), None).await.1["data"][0]["id"],
+        "gpt-6"
+    );
+}
+
 #[tokio::test]
 async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
     let mut config = ClewdrConfig::default().validate();
@@ -100,6 +135,7 @@ async fn distinct_catalogues_and_denials_use_the_same_account_scope() {
             .0,
         StatusCode::BAD_REQUEST
     );
+    assert_plan_scope(&router, &key, &config).await;
     config.kill_switch.push("chatgpt".into());
     CLEWDR_CONFIG.store(Arc::new(config.clone()));
     assert_eq!(

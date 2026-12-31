@@ -422,7 +422,7 @@ object and nothing else.",
                 return Err("upstream returned no usable text or tool call");
             }
             if !parsed.saw_syntax || parsed.text == raw.trim() {
-                raw.clone_into(&mut parsed.text);
+                parsed.text = ESCAPE_TAG.replace_all(raw, "").into_owned();
             }
         }
         Ok(parsed)
@@ -537,7 +537,19 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
         // call, not an envelope, so it is tried before the envelope case: that case
         // trims the text at the first `{` whether or not it parses as calls.
         if let Some(start) = raw.find('{') {
-            let tail = raw[start..].trim().trim_end_matches("```").trim();
+            let before = raw[..start].trim_end();
+            let fence = FENCE_OPEN_TAIL.find(before);
+            let prose = fence
+                .as_ref()
+                .map_or(before, |m| before[..m.start()].trim_end());
+            let tail = if fence.is_some() {
+                raw[start..]
+                    .strip_suffix("```")
+                    .unwrap_or(&raw[start..])
+                    .trim_end()
+            } else {
+                &raw[start..]
+            };
             if let Ok(value) = first_value(tail) {
                 let name = value
                     .get("name")
@@ -558,22 +570,15 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
                     if parsed.calls.len() > before {
                         // Whatever prose preceded the object stays the answer; the call
                         // itself is removed from it.
-                        parsed.text = raw[..start]
-                            .trim_end()
-                            .trim_end_matches("```json")
-                            .trim_end()
-                            .to_string();
+                        prose.clone_into(&mut parsed.text);
                         return parsed;
                     }
                 }
             }
-        }
 
-        // 4. A bare JSON envelope: `{"tool_calls": [...]}`.
-        if let Some(start) = raw.find('{') {
-            parsed.saw_syntax = true;
+            // 4. A JSON envelope must consume the entire payload.
             let before = parsed.calls.len();
-            if let Ok(envelope) = serde_json::from_str::<Value>(&raw[start..])
+            if let Ok(envelope) = serde_json::from_str::<Value>(tail)
                 && let Some(list) = envelope.get("tool_calls").and_then(Value::as_array)
             {
                 for entry in list {
@@ -601,7 +606,7 @@ fn parse_with(available: &BTreeSet<&str>, raw: &str) -> ParsedCalls {
             // out of the envelope; otherwise an ordinary JSON-shaped answer would lose
             // its whole body.
             if parsed.calls.len() > before {
-                parsed.text = raw[..start].trim_end().to_string();
+                prose.clone_into(&mut parsed.text);
             }
         }
         parsed

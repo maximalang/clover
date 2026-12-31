@@ -244,12 +244,41 @@ pub async fn api_post_account(
     State(pool): State<CookiePool>,
     Json(body): Json<AddAccount>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    post_account(&pool, body, &CLEWDR_CONFIG.load_full()).await
+}
+
+pub(super) async fn post_account(
+    pool: &CookiePool,
+    body: AddAccount,
+    original: &std::sync::Arc<crate::config::ClewdrConfig>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let provider = body.provider.trim().to_ascii_lowercase();
+    // These sign-in probes run before chat admission. Do not let them
+    // bypass a protected leaf's route when the account has no egress.
+    let route = body
+        .egress
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let blocked = {
+        original.kill_switch_on(&provider)
+            && match provider.as_str() {
+                "claude" => original.wreq_proxy.is_none(),
+                "gemini" | "chatgpt" => route.is_none(),
+                _ => false,
+            }
+    };
+    if blocked {
+        return Err(ApiError::bad_request("Сначала настройте прокси"));
+    }
+    if route.is_some_and(|url| wreq::Proxy::all(url).is_err()) {
+        return Err(ApiError::bad_request("Проверьте адрес прокси"));
+    }
     match provider.as_str() {
-        "claude" => add_claude(&pool, body).await,
-        "grok" => add_grok(&pool, body).await,
-        "gemini" => add_gemini(&pool, body).await,
-        "chatgpt" => add_chatgpt(&pool, body).await,
+        "claude" => add_claude(pool, body).await,
+        "grok" => add_grok(pool, body, original).await,
+        "gemini" => add_gemini(pool, body, original).await,
+        "chatgpt" => add_chatgpt(pool, body, original).await,
         other => Err(ApiError::bad_request(format!(
             "unknown provider `{other}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
         ))),
@@ -365,14 +394,19 @@ pub async fn api_patch_account(
             "claude accounts have no name or per-account egress to change".to_string(),
         ));
     }
+    if egress
+        .as_deref()
+        .is_some_and(|url| wreq::Proxy::all(url).is_err())
+    {
+        return Err(ApiError::bad_request("Проверьте адрес прокси"));
+    }
     if !["chatgpt", "gemini", "grok"].contains(&provider.as_str()) {
         return Err(ApiError::bad_request(format!(
             "unknown provider `{provider}`; expected `claude`, `grok`, `gemini` or `chatgpt`"
         )));
     }
-    let config = CLEWDR_CONFIG.load();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let original = CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
 
     let patched = if egress_given {
         match provider.as_str() {
@@ -411,9 +445,7 @@ pub async fn api_patch_account(
             "no {provider} account named `{id}`"
         )));
     }
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
-    persist(&pool).await?;
+    super::state::store_and_save(&pool, &original, next).await?;
     info!(
         "account patched: {provider} ({id}) egress_set={}",
         egress.is_some()
@@ -546,6 +578,7 @@ fn claude_login_refused(error: &crate::error::ClewdrError) -> bool {
 async fn add_grok(
     pool: &CookiePool,
     body: AddAccount,
+    original: &std::sync::Arc<crate::config::ClewdrConfig>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let candidate = GrokAccount {
         label: body
@@ -573,10 +606,8 @@ async fn add_grok(
     };
     candidate.validate().map_err(ApiError::bad_request)?;
 
-    let config = CLEWDR_CONFIG.load();
-    let mut accounts = config.grok_accounts.clone();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let mut next = original.as_ref().clone();
+    let mut accounts = std::mem::take(&mut next.grok_accounts);
 
     // Replacing by label keeps the endpoint idempotent: a re-run with a fresh
     // cookie updates the account instead of adding a duplicate that round-robins
@@ -590,9 +621,7 @@ async fn add_grok(
         None => accounts.push(candidate.clone()),
     }
     next.grok_accounts = accounts;
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
-    persist(pool).await?;
+    super::state::store_and_save(pool, original, next).await?;
 
     info!(
         "account added: grok ({label}) profile={}",
@@ -647,10 +676,9 @@ async fn delete_claude(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiEr
 }
 
 async fn delete_grok(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
-    let config = CLEWDR_CONFIG.load();
-    let mut accounts = config.grok_accounts.clone();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let original = &CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
+    let mut accounts = std::mem::take(&mut next.grok_accounts);
     let before = accounts.len();
     accounts.retain(|account| account.display_name() != id && account.label.as_deref() != Some(id));
     if accounts.len() == before {
@@ -659,9 +687,7 @@ async fn delete_grok(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiErro
         )));
     }
     next.grok_accounts = accounts;
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
-    persist(pool).await?;
+    super::state::store_and_save(pool, original, next).await?;
     info!("account removed: grok ({id})");
     Ok(Json(json!({ "removed": id })))
 }
@@ -669,6 +695,7 @@ async fn delete_grok(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiErro
 async fn add_gemini(
     pool: &CookiePool,
     body: AddAccount,
+    original: &std::sync::Arc<crate::config::ClewdrConfig>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     use crate::providers::gemini::config::GeminiAccount;
 
@@ -728,11 +755,8 @@ async fn add_gemini(
         }
     }
 
-    let config = CLEWDR_CONFIG.load();
-    let mut accounts = config.gemini_accounts.clone();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
-
+    let mut next = original.as_ref().clone();
+    let mut accounts = std::mem::take(&mut next.gemini_accounts);
     let label = candidate.display_name().to_string();
     match accounts
         .iter()
@@ -742,12 +766,10 @@ async fn add_gemini(
         None => accounts.push(candidate.clone()),
     }
     next.gemini_accounts = accounts;
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
+    super::state::store_and_save(pool, original, next).await?;
     // The cached `bl`/`at` belongs to the session that just went away; keeping it would
     // answer 401 on every turn until the cache expires on its own.
     crate::providers::gemini::web::Session::forget_params(&label);
-    persist(pool).await?;
     info!(
         "account added: gemini ({label}) advanced={}",
         candidate.advanced
@@ -777,10 +799,9 @@ async fn add_gemini(
 }
 
 async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
-    let config = CLEWDR_CONFIG.load();
-    let mut accounts = config.gemini_accounts.clone();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let original = &CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
+    let mut accounts = std::mem::take(&mut next.gemini_accounts);
     let before = accounts.len();
     accounts.retain(|account| account.display_name() != id && account.label.as_deref() != Some(id));
     if accounts.len() == before {
@@ -789,9 +810,7 @@ async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiEr
         )));
     }
     next.gemini_accounts = accounts;
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
-    persist(pool).await?;
+    super::state::store_and_save(pool, original, next).await?;
     info!("account removed: gemini ({id})");
     Ok(Json(json!({ "removed": id })))
 }
@@ -804,6 +823,7 @@ async fn delete_gemini(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiEr
 async fn add_chatgpt(
     pool: &CookiePool,
     body: AddAccount,
+    original: &std::sync::Arc<crate::config::ClewdrConfig>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     use crate::providers::chatgpt::{config::ChatgptAccount, wire::Session};
 
@@ -836,11 +856,8 @@ async fn add_chatgpt(
         .await
         .map_err(|error| ApiError::bad_request(error.message()))?;
 
-    let config = CLEWDR_CONFIG.load();
-    let mut accounts = config.chatgpt_accounts.clone();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
-
+    let mut next = original.as_ref().clone();
+    let mut accounts = std::mem::take(&mut next.chatgpt_accounts);
     let label = candidate.display_name().to_string();
     // The site knows the plan; trust it over the flag a caller guessed.
     let mut candidate = candidate;
@@ -855,14 +872,8 @@ async fn add_chatgpt(
         None => accounts.push(candidate.clone()),
     }
     next.chatgpt_accounts = accounts;
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
-    persist(pool).await?;
-    info!(
-        "account added: chatgpt ({label}) advanced={} email={}",
-        candidate.advanced,
-        probe.email.as_deref().unwrap_or("<not reported>")
-    );
+    super::state::store_and_save(pool, original, next).await?;
+    info!("account added: chatgpt advanced={}", candidate.advanced);
 
     let (email, subscription) = described("chatgpt", &candidate.cookie);
     Ok((
@@ -885,10 +896,9 @@ async fn add_chatgpt(
 }
 
 async fn delete_chatgpt(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiError> {
-    let config = CLEWDR_CONFIG.load();
-    let mut accounts = config.chatgpt_accounts.clone();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let original = &CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
+    let mut accounts = std::mem::take(&mut next.chatgpt_accounts);
 
     let before = accounts.len();
     accounts.retain(|account| account.display_name() != id);
@@ -898,9 +908,7 @@ async fn delete_chatgpt(pool: &CookiePool, id: &str) -> Result<Json<Value>, ApiE
         )));
     }
     next.chatgpt_accounts = accounts;
-    let next = next.validate();
-    CLEWDR_CONFIG.store(std::sync::Arc::new(next));
-    persist(pool).await?;
+    super::state::store_and_save(pool, original, next).await?;
     info!("account removed: chatgpt ({id})");
     Ok(Json(json!({ "removed": id })))
 }
@@ -922,9 +930,7 @@ fn assemble_gemini_cookie(psid: &str, psidts: &str, cookie: &str) -> String {
 
 /// Writes the configuration back to disk with the current cookies.
 async fn persist(pool: &CookiePool) -> Result<(), ApiError> {
-    CLEWDR_CONFIG
-        .load()
-        .save(&pool.snapshot())
+    pool.persist()
         .await
         .map_err(|error| ApiError::internal(format!("could not save the config: {error}")))
 }

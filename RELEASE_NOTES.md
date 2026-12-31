@@ -1,3 +1,19 @@
+# Clover v0.15.8 — Windows x64
+
+## Русский
+
+- Чат API теперь показывает обычный код по мере генерации, даже когда модели доступны инструменты. Исправили повтор текста перед вызовом инструмента и появление служебной разметки в ответе. При достижении лимита сохраняется уже готовая часть ответа.
+- В списке моделей ChatGPT учитываются тип аккаунта и доступный маршрут. При повторном входе Clover сохраняет настройки выбранного аккаунта.
+- Если прямое подключение запрещено, первый аккаунт можно добавить через «Прокси» → «Войти через прокси». Сохранение адреса само по себе не включает прокси. При ошибке записи Clover сообщает о ней и не меняет выбор.
+- Исправили ошибку, из-за которой фоновое сохранение аккаунтов Claude могло вернуть старые настройки прокси после перезапуска.
+
+## English
+
+- The chat API streams ordinary code as it arrives when tools are available. Fixed repeated text before tool calls and stray tool markup in replies. If the output limit is reached, Clover keeps the usable part of the reply.
+- The ChatGPT model list now accounts for the account type and available route. Signing in again preserves the selected account’s settings.
+- When direct connections are blocked, you can sign in to a first account through a selected proxy. Saving an address does not enable it. If saving fails, Clover reports the error and keeps the previous selection.
+- Fixed a race where background saves of Claude accounts could restore older proxy settings after a restart.
+
 # Clover v0.15.7 — Windows x64
 
 ## Русский

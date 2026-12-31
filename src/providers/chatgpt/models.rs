@@ -34,6 +34,13 @@ pub struct ChatgptModel {
     pub advanced: bool,
 }
 
+impl ChatgptModel {
+    /// A free request must not consume a subscription's limits, or vice versa.
+    pub(crate) fn accepts(self, account: &super::config::ChatgptAccount) -> bool {
+        account.advanced == self.advanced
+    }
+}
+
 /// Every served model: the free picker and the plus picker.
 pub static MODELS: &[ChatgptModel] = &[
     // --- free plan picker (site limits) -------------------------------------------

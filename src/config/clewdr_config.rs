@@ -11,7 +11,7 @@ use clap::Parser;
 use colored::Colorize;
 use http::uri::Authority;
 use serde::{Deserialize, Serialize};
-use tokio::{io::AsyncWriteExt, spawn};
+use tokio::io::AsyncWriteExt;
 use tracing::{error, warn};
 use url::Url;
 use wreq::Proxy;
@@ -37,6 +37,10 @@ pub fn take_global_cookies() -> CookieSnapshot {
     });
     taken
 }
+
+/// Acquire before reading either half of a settings write. Hold through
+/// persistence and publication. Never acquire while holding the pool mutex.
+pub(crate) static SETTINGS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Serializes writers to [`CONFIG_PATH`]. Held across the whole
 /// write-flush-rename sequence, so two concurrent savers cannot interleave and
@@ -564,19 +568,9 @@ impl ClewdrConfig {
                 error!("Cookie file not found: {}", f.display());
             }
         }
-        let config = config.validate();
-        if !config.no_fs {
-            let config_clone = config.clone();
-            // The pool has not started yet, so the config still holds the
-            // cookies it just loaded.
-            let cookies = config.cookies();
-            spawn(async move {
-                config_clone.save(&cookies).await.unwrap_or_else(|e| {
-                    error!("Failed to save config: {}", e);
-                });
-            });
-        }
-        config
+        // The pool schedules the initial save after taking ownership of
+        // the cookies. Never enqueue a pre-start clone of these settings.
+        config.validate()
     }
 
     /// Gets the API endpoint for the Claude service

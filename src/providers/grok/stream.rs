@@ -828,19 +828,15 @@ mod tests {
     fn optional_tools_braced_prose_streams_prefix_and_finishes_with_tail_once() {
         let mut asm = Assembler::new("fixture", &tool_config());
         assert_eq!(
-            asm.feed(Frame::Text("Use {x}".into())),
+            asm.feed(Frame::Text("Use {".into())),
             vec![Emission::Role, Emission::Text("Use ".to_string())]
         );
-        assert!(asm.feed(Frame::Text(" and more.".into())).is_empty());
-        asm.feed(done_frame());
-        let tail = asm.finish();
         assert_eq!(
-            tail,
-            vec![
-                Emission::Text("{x} and more.".to_string()),
-                Emission::Finish("stop")
-            ]
+            asm.feed(Frame::Text("x} and more.".into())),
+            vec![Emission::Text("{x} and more.".to_string())]
         );
+        asm.feed(done_frame());
+        assert_eq!(asm.finish(), vec![Emission::Finish("stop")]);
         assert_eq!(asm.text(), "Use {x} and more.");
     }
 

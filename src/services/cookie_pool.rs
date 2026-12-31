@@ -103,11 +103,13 @@ struct PoolState {
     last_used: HashMap<ClewdrCookie, Instant>,
     /// Gap enforced between two dispatches on the same account.
     min_interval: Duration,
+    // Queue a save, not a possibly obsolete copy of the account list.
+    owner: Weak<Mutex<PoolState>>,
 }
 
 impl PoolState {
     /// Builds the initial pool by taking ownership of the config's cookies
-    fn from_config() -> Self {
+    fn from_config(owner: Weak<Mutex<Self>>) -> Self {
         let loaded = take_global_cookies();
         // A cookie with a reset time is still cooling down; the rest are usable.
         let (usable, cooling): (Vec<_>, Vec<_>) = loaded
@@ -125,6 +127,7 @@ impl PoolState {
             sticky: StickyCookies::new(),
             last_used: HashMap::new(),
             min_interval: MIN_ACCOUNT_INTERVAL,
+            owner,
         }
     }
 
@@ -146,12 +149,15 @@ impl PoolState {
     /// Spawned rather than awaited because callers hold the pool lock, which
     /// must not be held across file I/O.
     fn save(&self) {
-        if cfg!(test) {
+        let Some(state) = self.owner.upgrade() else {
+            return;
+        };
+        if cfg!(test) || CLEWDR_CONFIG.load().no_fs {
             return;
         }
-        let cookies = self.snapshot();
+        let pool = CookiePool { state };
         tokio::spawn(async move {
-            if let Err(e) = CLEWDR_CONFIG.load().save(&cookies).await {
+            if let Err(e) = pool.persist().await {
                 error!("Failed to save config: {}", e);
             }
         });
@@ -439,13 +445,24 @@ impl CookiePool {
     /// Loads the pool from the configuration and starts its reset ticker
     #[must_use]
     pub fn start() -> Self {
-        let state = PoolState::from_config();
-        state.log();
         let pool = Self {
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new_cyclic(|owner| Mutex::new(PoolState::from_config(owner.clone()))),
         };
+        {
+            let state = pool.lock();
+            state.log();
+            state.save();
+        }
         pool.spawn_reset_ticker();
         pool
+    }
+
+    // Shared by explicit Claude edits, the startup save and background
+    // updates. Read both snapshots only after any settings edit publishes.
+    pub(crate) async fn persist(&self) -> Result<(), ClewdrError> {
+        let _guard = crate::config::SETTINGS_WRITE.lock().await;
+        let config = CLEWDR_CONFIG.load_full();
+        config.save(&self.snapshot()).await
     }
 
     /// Local pacing is not an upstream outage and must not hide a model.
@@ -608,8 +625,19 @@ mod sticky_tests {
                 sticky: StickyCookies::new(),
                 last_used: HashMap::new(),
                 min_interval: Duration::from_millis(100),
+                owner: Weak::new(),
             })),
         }
+    }
+
+    #[tokio::test]
+    async fn claude_save_waits_for_an_in_flight_route_change() {
+        let pool = single_account();
+        let guard = crate::config::SETTINGS_WRITE.lock().await;
+        let mut save = std::pin::pin!(pool.persist());
+        assert!(futures::poll!(&mut save).is_pending());
+        // Drop the future while blocked: do not touch global data or disk.
+        drop(guard);
     }
 
     fn two_accounts() -> CookiePool {
@@ -776,6 +804,7 @@ mod sticky_tests {
             sticky: StickyCookies::new(),
             last_used: HashMap::new(),
             min_interval: Duration::from_secs(2),
+            owner: Weak::new(),
         };
         assert_eq!(state.dispatch(Some(1)).unwrap(), cookie('a'));
         assert_eq!(state.dispatch(Some(1)).unwrap(), cookie('b'));
@@ -798,6 +827,7 @@ mod sticky_tests {
             sticky: StickyCookies::new(),
             last_used: HashMap::new(),
             min_interval: Duration::ZERO,
+            owner: Weak::new(),
         };
         let first = state.dispatch(Some(7)).unwrap();
         let deadline = Utc::now().timestamp() + 7200;

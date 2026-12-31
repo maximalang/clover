@@ -42,6 +42,8 @@ pub enum Command {
         cookie: String,
         label: Option<String>,
         replace_id: Option<String>,
+        /// Public proxy explicitly chosen for the first login on an empty leaf.
+        first_proxy: Option<String>,
         reply: std::sync::mpsc::Sender<Result<String, String>>,
     },
 }
@@ -213,10 +215,19 @@ async fn run_command(pool: &CookiePool, command: Command) -> (bool, String, Opti
             cookie,
             label,
             replace_id,
+            first_proxy,
             reply,
         } => {
             let leaf = Some(provider.clone());
-            let outcome = add_account(pool, &provider, &cookie, label, replace_id).await;
+            let outcome = add_account(
+                pool,
+                &provider,
+                &cookie,
+                label,
+                replace_id,
+                first_proxy.as_deref(),
+            )
+            .await;
             let _ = reply.send(outcome.clone());
             match outcome {
                 Ok(message) => (true, message, leaf),
@@ -230,7 +241,20 @@ async fn run_command(pool: &CookiePool, command: Command) -> (bool, String, Opti
 /// per-account custom routes cannot be overwritten by the leaf-wide switch.
 #[must_use]
 pub fn public_proxy(raw: &str) -> Option<String> {
-    let url = url::Url::parse(raw.trim()).ok()?;
+    let raw = raw.trim();
+    // URL normalization would silently discard empty userinfo, dot paths,
+    // some control characters and a dangling colon. Reject them first.
+    let (_, authority) = raw.split_once("://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if raw.len() > 320
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains(['@', '/', '\\', '?', '#', '%'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -254,53 +278,46 @@ async fn add_account(
     cookie: &str,
     label: Option<String>,
     replace_id: Option<String>,
+    first_proxy: Option<&str>,
 ) -> Result<String, String> {
     let provider = provider.trim().to_ascii_lowercase();
     let cookie = cookie.trim().to_string();
     if cookie.is_empty() {
         return Err("пустой cookie".to_string());
     }
+    let original = crate::config::CLEWDR_CONFIG.load_full();
+    let target = label.as_deref().or(replace_id.as_deref());
     if let Some(existing) = duplicate_of(pool, &provider, &cookie) {
+        if target.is_some_and(|id| id != existing) {
+            return Err("Этот вход уже у другого аккаунта".into());
+        }
         return Ok(format!("{existing} уже подключён"));
     }
-    let egress = {
-        let cfg = crate::config::CLEWDR_CONFIG.load();
-        let target = label.as_deref();
-        match provider.as_str() {
-            "chatgpt" => login_route(
-                target,
-                cfg.chatgpt_accounts
-                    .iter()
-                    .map(|a| (a.display_name(), a.egress.as_deref())),
-            )?,
-            "gemini" => login_route(
-                target,
-                cfg.gemini_accounts
-                    .iter()
-                    .map(|a| (a.display_name(), a.egress.as_deref())),
-            )?,
-            "grok" => login_route(
-                target,
-                cfg.grok_accounts
-                    .iter()
-                    .map(|a| (a.display_name(), a.egress.as_deref())),
-            )?,
-            _ => None,
+    if provider == "claude"
+        && let Some(id) = replace_id.as_deref()
+    {
+        let saved = pool.snapshot();
+        if !saved.cookies.iter().any(|c| c.cookie.redacted() == id)
+            && !saved.wasted.iter().any(|c| c.cookie.redacted() == id)
+        {
+            return Err("Аккаунт уже изменён".into());
         }
-    };
-    let label = label
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .or_else(|| fresh_label(&provider));
-    let shown = label.clone().unwrap_or_else(|| provider.clone());
-    let body = AddAccount {
-        provider: provider.clone(),
-        label,
-        cookie,
-        egress,
-        ..AddAccount::default()
-    };
-    let _ = super::api_post_account(State(pool.clone()), Json(body))
+    }
+    let mut body = login_request(&original, &provider, label.as_deref(), cookie)?;
+    if let Some(raw) = first_proxy {
+        let empty = match provider.as_str() {
+            "chatgpt" => original.chatgpt_accounts.is_empty(),
+            "gemini" => original.gemini_accounts.is_empty(),
+            "grok" => original.grok_accounts.is_empty(),
+            _ => false,
+        };
+        if target.is_some() || !empty {
+            return Err("Список изменился, проверьте прокси".into());
+        }
+        body.egress = Some(public_proxy(raw).ok_or("Проверьте прокси")?);
+    }
+    let shown = body.label.clone().unwrap_or_else(|| provider.clone());
+    let _ = super::accounts::post_account(pool, body, &original)
         .await
         .map_err(|error| error_text(&error))?;
     // A claude re-login has no label to replace by: the old identifier is the
@@ -314,8 +331,65 @@ async fn add_account(
             "old claude account was not removed after re-login: {}",
             error_text(&error)
         );
+        return Err("Вход сохранён, проверьте старую запись".into());
     }
     Ok(format!("{shown} добавлен"))
+}
+
+/// Build the command from one snapshot. Refreshing a session must not reset
+/// its route, browser profile, plan or Google user selection to defaults.
+fn login_request(
+    cfg: &crate::config::ClewdrConfig,
+    provider: &str,
+    target: Option<&str>,
+    cookie: String,
+) -> Result<AddAccount, String> {
+    let mut body = AddAccount {
+        provider: provider.into(),
+        cookie,
+        label: target
+            .map(str::to_owned)
+            .or_else(|| fresh_label(cfg, provider)),
+        ..AddAccount::default()
+    };
+    match provider {
+        "grok" => {
+            let rows = &cfg.grok_accounts;
+            body.egress = login_route(
+                target,
+                rows.iter().map(|a| (a.display_name(), a.egress.as_deref())),
+            )?;
+            if let Some(old) = rows.iter().find(|a| Some(a.display_name()) == target) {
+                body.profile.clone_from(&old.profile);
+                body.tier = Some(old.tier);
+            }
+        }
+        "gemini" => {
+            let rows = &cfg.gemini_accounts;
+            body.egress = login_route(
+                target,
+                rows.iter().map(|a| (a.display_name(), a.egress.as_deref())),
+            )?;
+            if let Some(old) = rows.iter().find(|a| Some(a.display_name()) == target) {
+                body.auth_user.clone_from(&old.auth_user);
+                body.advanced = old.advanced;
+            }
+        }
+        "chatgpt" => {
+            let rows = &cfg.chatgpt_accounts;
+            body.egress = login_route(
+                target,
+                rows.iter().map(|a| (a.display_name(), a.egress.as_deref())),
+            )?;
+            if let Some(old) = rows.iter().find(|a| Some(a.display_name()) == target) {
+                body.device_id.clone_from(&old.device_id);
+                // The live probe determines this session's subscription.
+            }
+        }
+        "claude" => {}
+        _ => return Err("Неизвестный провайдер".into()),
+    }
+    Ok(body)
 }
 
 /// Is this cookie already configured for that leaf? Returns the name to show.
@@ -359,7 +433,7 @@ fn duplicate_of(pool: &CookiePool, provider: &str, cookie: &str) -> Option<Strin
         "grok" => config
             .grok_accounts
             .iter()
-            .find(|account| account.cookie.trim() == cookie)
+            .find(|account| account.cookie.trim() == cookie || account.cookie_header() == cookie)
             .map(|account| account.display_name().to_string()),
         _ => None,
     }
@@ -390,11 +464,10 @@ fn login_route<'a>(
 
 /// Имя для аккаунта, добавленного входом из браузера: свой «gpt3» вместо
 /// второго «unnamed», чтобы новый вход не затирал прежний аккаунт.
-fn fresh_label(provider: &str) -> Option<String> {
+fn fresh_label(config: &crate::config::ClewdrConfig, provider: &str) -> Option<String> {
     use crate::providers::{
         chatgpt::config::ChatgptAccount, gemini::config::GeminiAccount, grok::config::GrokAccount,
     };
-    let config = crate::config::CLEWDR_CONFIG.load();
     let (prefix, taken): (&str, Vec<&str>) = match provider {
         "grok" => (
             "grok",
@@ -433,6 +506,11 @@ async fn check_accounts(pool: &CookiePool, provider: &str) -> (bool, String) {
     use crate::providers::shared::availability;
     let mut ok = 0usize;
     let mut bad = 0usize;
+    let protected = crate::config::CLEWDR_CONFIG.load().kill_switch_on(provider);
+    if protected && provider == "claude" && crate::config::CLEWDR_CONFIG.load().wreq_proxy.is_none()
+    {
+        return (false, "Сначала настройте прокси".into());
+    }
     match provider {
         "claude" => {
             let cookies: Vec<_> = pool.snapshot().cookies.into_iter().collect();
@@ -457,6 +535,10 @@ async fn check_accounts(pool: &CookiePool, provider: &str) -> (bool, String) {
         "gemini" => {
             let accounts = crate::config::CLEWDR_CONFIG.load().gemini_accounts.clone();
             for account in accounts {
+                if protected && account.egress.is_none() {
+                    bad += 1;
+                    continue;
+                }
                 let session = crate::providers::gemini::web::Session {
                     label: account.display_name().to_string(),
                     cookie: account.cookie.clone(),
@@ -478,6 +560,10 @@ async fn check_accounts(pool: &CookiePool, provider: &str) -> (bool, String) {
         "chatgpt" => {
             let accounts = crate::config::CLEWDR_CONFIG.load().chatgpt_accounts.clone();
             for account in accounts {
+                if protected && account.egress.is_none() {
+                    bad += 1;
+                    continue;
+                }
                 let verified = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     crate::providers::chatgpt::wire::Session::of(&account).probe(),
@@ -495,9 +581,17 @@ async fn check_accounts(pool: &CookiePool, provider: &str) -> (bool, String) {
         "grok" => {
             let accounts = crate::config::CLEWDR_CONFIG.load().grok_accounts.clone();
             for account in accounts {
-                crate::providers::grok::chat::refresh_identity(account.display_name().to_string())
-                    .await;
-                ok += 1;
+                let probe = crate::providers::grok::chat::refresh_identity(
+                    account.display_name().to_string(),
+                );
+                if tokio::time::timeout(std::time::Duration::from_secs(15), probe)
+                    .await
+                    .unwrap_or(false)
+                {
+                    ok += 1;
+                } else {
+                    bad += 1;
+                }
             }
         }
         other => return (false, format!("неизвестный провайдер {other}")),
@@ -507,11 +601,12 @@ async fn check_accounts(pool: &CookiePool, provider: &str) -> (bool, String) {
     } else {
         format!("проверено: {ok}, не отвечают: {bad}")
     };
-    (true, message)
+    (bad == 0 && ok > 0, message)
 }
 
 async fn update_proxy(pool: &CookiePool, name: &str, raw: Option<String>) -> bool {
-    let mut next = crate::config::CLEWDR_CONFIG.load_full().as_ref().clone();
+    let original = crate::config::CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
     let route = if let Some(raw) = raw {
         let Some(v) = public_proxy(&raw) else {
             return false;
@@ -550,7 +645,9 @@ async fn update_proxy(pool: &CookiePool, name: &str, raw: Option<String>) -> boo
     for field in fields {
         field.clone_from(&route);
     }
-    super::state::store_and_save(pool, next).await.is_ok()
+    super::state::store_and_save(pool, &original, next)
+        .await
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -575,6 +672,33 @@ mod tests {
     }
 
     #[test]
+    fn login_preserves_account_options_but_does_not_copy_them_to_a_new_row() {
+        let mut cfg = crate::config::ClewdrConfig::default();
+        cfg.chatgpt_accounts
+            .push(crate::providers::chatgpt::config::ChatgptAccount {
+                device_id: Some("fixture-device".into()),
+                ..Default::default()
+            });
+        cfg.gemini_accounts
+            .push(crate::providers::gemini::config::GeminiAccount {
+                auth_user: Some("2".into()),
+                advanced: true,
+                ..Default::default()
+            });
+        let request = |name, target| login_request(&cfg, name, target, String::new()).unwrap();
+        let existing = request("chatgpt", Some("unnamed"));
+        assert_eq!(existing.device_id.as_deref(), Some("fixture-device"));
+        let new = request("chatgpt", None);
+        assert!(new.device_id.is_none());
+        assert_eq!(new.label.as_deref(), Some("gpt1"));
+        let existing = request("gemini", Some("unnamed"));
+        assert_eq!(existing.auth_user.as_deref(), Some("2"));
+        assert!(existing.advanced);
+        let new = request("gemini", None);
+        assert!(!new.advanced && new.auth_user.is_none());
+    }
+
+    #[test]
     fn no_secret_query_or_path_may_enter_server_list() {
         assert_eq!(
             public_proxy("http://127.0.0.1:8080/").as_deref(),
@@ -582,6 +706,10 @@ mod tests {
         );
         for v in [
             "file:///c:/",
+            "http://@example.test:88",
+            "http://example.test:88/../",
+            "http://example.test:\n88",
+            "http://example.test:",
             "http://example.test/secret",
             "http://example.test?auth=a",
             "http://test@example.test:88",

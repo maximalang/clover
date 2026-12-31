@@ -56,6 +56,8 @@ struct Job {
     url: &'static str,
     /// Повторный вход в существующий аккаунт: имя, которое он сохраняет.
     label: Option<String>,
+    /// Explicit, public address for a new account on an empty leaf.
+    first_proxy: Option<String>,
     /// claude: идентификатор старого аккаунта, который заменит новый вход.
     replace_id: Option<String>,
     /// Номер задания: новый `begin`/`cancel` меняет его, и старый поток сдаётся.
@@ -114,12 +116,13 @@ pub fn take_report() -> Option<(Phase, String)> {
 }
 
 /// Начать вход нового аккаунта: окно браузера + ожидание сессионной cookie.
-pub fn begin(i: usize, url: &'static str, provider: &'static str) {
+pub fn begin(i: usize, url: &'static str, provider: &'static str, first_proxy: Option<String>) {
     start(Job {
         leaf: i,
         provider,
         url,
         label: None,
+        first_proxy,
         replace_id: None,
         serial: GEN.fetch_add(1, Ordering::SeqCst) + 1,
     });
@@ -139,6 +142,7 @@ pub fn relogin(
         provider,
         url,
         label,
+        first_proxy: None,
         replace_id,
         serial: GEN.fetch_add(1, Ordering::SeqCst) + 1,
     });
@@ -199,10 +203,13 @@ fn worker() {
 #[allow(clippy::too_many_lines)]
 fn run_job(job: &Job) -> bool {
     let start = Instant::now();
-    if let Err(message) = open_login_browser(job) {
-        finish(job.serial, Phase::Failed(job.leaf), &message);
-        return true;
-    }
+    let mut browser = match open_login_browser(job) {
+        Ok(browser) => browser,
+        Err(message) => {
+            finish(job.serial, Phase::Failed(job.leaf), &message);
+            return true;
+        }
+    };
     if let Ok(g) = JOB.lock()
         && g.as_ref().is_some_and(|cur| cur.serial == job.serial)
     {
@@ -210,8 +217,12 @@ fn run_job(job: &Job) -> bool {
     }
     let mut misses = 0u8;
     while current_job().is_some_and(|cur| cur.serial == job.serial) {
+        if !matches!(browser.try_wait(), Ok(None)) {
+            finish(job.serial, Phase::Failed(job.leaf), "Окно входа закрыто");
+            return true;
+        }
         if grab(job.leaf, job.provider, job).is_some() {
-            close_login_browser();
+            close_login_browser(&mut browser);
             return true;
         }
         if !cdp_up() {
@@ -228,14 +239,14 @@ fn run_job(job: &Job) -> bool {
             misses = 0;
         }
         if start.elapsed() > LIMIT {
-            close_login_browser();
+            close_login_browser(&mut browser);
             finish(job.serial, Phase::Failed(job.leaf), "время входа вышло");
             return true;
         }
         std::thread::sleep(POLL);
     }
     // The single worker owns this login window until the next job starts.
-    close_login_browser();
+    close_login_browser(&mut browser);
     true
 }
 
@@ -306,24 +317,23 @@ fn profile_dir() -> String {
 
 /// Открыть чистый вход: закрыть прежнее окно входа, поднять новое и снять с
 /// профиля cookie прошлой сессии, чтобы старый вход не был принят за новый.
-fn open_login_browser(job: &Job) -> Result<(), String> {
+fn open_login_browser(job: &Job) -> Result<std::process::Child, String> {
     let Some(exe) = browser_exe() else {
         return Err("не найден Edge или Chrome".to_string());
     };
-    if cdp_up() {
-        close_login_browser();
-        wait_port(false, Duration::from_secs(3));
-        if cdp_up() {
-            kill_port_owner();
-            wait_port(false, Duration::from_secs(3));
-        }
-        if cdp_up() {
-            return Err("прежнее окно входа не закрылось — закройте его вручную".to_string());
-        }
+    // A listener alone does not establish process or profile ownership.
+    if cdp_up() && !wait_port(false, Duration::from_secs(2)) {
+        return Err("Порт занят, закройте прежнее окно входа".into());
     }
     let profile = profile_dir();
     let _ = std::fs::create_dir_all(&profile);
-    std::process::Command::new(exe)
+    let mut launch = std::process::Command::new(exe);
+    if let Some(raw) = &job.first_proxy {
+        let address = clover::api::desktop::public_proxy(raw).ok_or("Проверьте прокси")?;
+        let browser = address.replacen("socks5h://", "socks5://", 1);
+        launch.arg(format!("--proxy-server={browser}"));
+    }
+    let mut browser = launch
         .arg(format!("--remote-debugging-port={CDP_PORT}"))
         .arg(format!("--user-data-dir={profile}"))
         .arg("--no-first-run")
@@ -331,7 +341,7 @@ fn open_login_browser(job: &Job) -> Result<(), String> {
         .arg("about:blank")
         .spawn()
         .map_err(|error| format!("не удалось открыть браузер: {error}"))?;
-    if !wait_port(true, Duration::from_secs(15)) {
+    if !wait_port(true, Duration::from_secs(15)) || !matches!(browser.try_wait(), Ok(None)) {
         return Err("окно браузера не открылось".to_string());
     }
     let domains = cookie_domains(job.leaf);
@@ -347,7 +357,7 @@ fn open_login_browser(job: &Job) -> Result<(), String> {
         );
         let _ = cdp_call(&path, &request);
     }
-    Ok(())
+    Ok(browser)
 }
 
 fn wait_port(up: bool, limit: Duration) -> bool {
@@ -360,30 +370,6 @@ fn wait_port(up: bool, limit: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(120));
-    }
-}
-
-/// Last resort when the login window ignores `Browser.close`: end the process
-/// that listens on the CDP port (it is our own isolated window).
-fn kill_port_owner() {
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("netstat")
-            .args(["-ano", "-p", "TCP"])
-            .output();
-        let Ok(output) = output else { return };
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let mut fields = line.split_whitespace();
-            let (Some(local), Some(pid)) = (fields.nth(1), fields.nth(2)) else {
-                continue;
-            };
-            if local.ends_with(&format!(":{CDP_PORT}")) && line.contains("LISTENING") {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/PID", pid, "/F"])
-                    .output();
-            }
-        }
     }
 }
 
@@ -525,8 +511,10 @@ fn browser_cookies() -> Option<Vec<(String, String, String)>> {
 }
 
 /// Закрыть окно входа после того, как cookie забрана (профиль остаётся чистым).
-fn close_login_browser() {
-    if let Some(path) = cdp_browser_ws() {
+fn close_login_browser(browser: &mut std::process::Child) {
+    if matches!(browser.try_wait(), Ok(None))
+        && let Some(path) = cdp_browser_ws()
+    {
         let _ = cdp_call(&path, r#"{"id":1,"method":"Browser.close"}"#);
     }
 }
@@ -559,6 +547,7 @@ fn grab(i: usize, provider: &str, job: &Job) -> Option<()> {
         cookie,
         label: job.label.clone(),
         replace_id: job.replace_id.clone(),
+        first_proxy: job.first_proxy.clone(),
         reply,
     }) {
         finish(job.serial, Phase::Failed(i), "движок не принял команду");

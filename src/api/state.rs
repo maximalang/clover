@@ -172,10 +172,19 @@ pub struct KillBody {
     pub on: bool,
 }
 
+// Do not lock across a site probe. Serialize only the compare/save/publish
+// region, so that a late login cannot restore a previous route or account.
 pub(super) async fn store_and_save(
     pool: &CookiePool,
+    original: &Arc<crate::config::ClewdrConfig>,
     next: crate::config::ClewdrConfig,
 ) -> Result<(), ApiError> {
+    let _guard = crate::config::SETTINGS_WRITE.lock().await;
+    if !Arc::ptr_eq(original, &CLEWDR_CONFIG.load()) {
+        return Err(ApiError::bad_request(
+            "Настройки изменились, повторите действие",
+        ));
+    }
     let next = next.validate();
     next.save(&pool.snapshot())
         .await
@@ -195,14 +204,13 @@ pub async fn api_leaf_enabled(
     Json(body): Json<EnabledBody>,
 ) -> Result<Json<Value>, ApiError> {
     let name = canonical(&provider)?;
-    let config = CLEWDR_CONFIG.load();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let original = CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
     next.disabled.retain(|item| item != &name);
     if !body.enabled {
         next.disabled.push(name.clone());
     }
-    store_and_save(&pool, next).await?;
+    store_and_save(&pool, &original, next).await?;
     Ok(Json(
         json!({ "ok": true, "provider": name, "enabled": body.enabled }),
     ))
@@ -219,14 +227,13 @@ pub async fn api_leaf_kill(
     Json(body): Json<KillBody>,
 ) -> Result<Json<Value>, ApiError> {
     let name = canonical(&provider)?;
-    let config = CLEWDR_CONFIG.load();
-    let mut next: crate::config::ClewdrConfig = (**config).clone();
-    drop(config);
+    let original = CLEWDR_CONFIG.load_full();
+    let mut next = original.as_ref().clone();
     next.kill_switch.retain(|item| item != &name);
     if body.on {
         next.kill_switch.push(name.clone());
     }
-    store_and_save(&pool, next).await?;
+    store_and_save(&pool, &original, next).await?;
     Ok(Json(
         json!({ "ok": true, "provider": name, "kill": body.on }),
     ))

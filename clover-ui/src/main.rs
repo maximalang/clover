@@ -661,14 +661,38 @@ fn load_state() -> Persist {
         .unwrap_or_default()
 }
 
-fn save_state(p: &Persist) {
-    let path = state_path();
+fn save_state(path: &std::path::Path, state: &Persist) -> std::io::Result<()> {
+    use std::{fs, io::Write as _};
+    let data = serde_json::to_vec_pretty(state)?;
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        fs::create_dir_all(dir)?;
     }
-    if let Ok(s) = serde_json::to_string_pretty(p) {
-        let _ = std::fs::write(path, s);
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let write = file.write_all(&data).and_then(|()| file.sync_all());
+    drop(file);
+    let result = write.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    result
+}
+
+// A server edit is an explicit save. It cannot depend on the next geometry
+// tick (or on having an outer_rect at all). Commit before changing selection.
+fn save_server(
+    path: &std::path::Path,
+    last: &mut Persist,
+    servers: &mut Vec<String>,
+    server: String,
+) -> std::io::Result<usize> {
+    let mut next = last.clone();
+    next.servers.clone_from(servers);
+    let index = remember_server(&mut next.servers, server);
+    save_state(path, &next)?;
+    servers.clone_from(&next.servers);
+    *last = next;
+    Ok(index)
 }
 
 // ── геометрия ───────────────────────────────────────────────────────
@@ -780,10 +804,8 @@ fn server_address(raw: &str) -> Result<String, &'static str> {
         return Err("Без логина и пароля");
     }
     let explicit = raw.contains("://");
-    let host = raw
-        .split_once("://")
-        .map_or(raw, |(_, h)| h)
-        .trim_end_matches('/');
+    let host = raw.split_once("://").map_or(raw, |(_, h)| h);
+    let host = host.strip_suffix('/').unwrap_or(host);
     if raw.len() > 320
         || raw.chars().any(|c| c.is_whitespace() || c.is_control())
         || host.is_empty()
@@ -851,7 +873,11 @@ impl Edit {
         }
     }
     fn display_server(&self) -> String {
-        if self.buf.contains(['@', '?', '#', '\n', '\r']) {
+        let input = self.buf.trim();
+        let authority = input.split_once("://").map_or(input, |(_, host)| host);
+        if input.contains(['@', '?', '#', '%', '\\', '\n', '\r'])
+            || authority.trim_end_matches('/').contains('/')
+        {
             return "••••".to_owned();
         }
         let count = self.buf.chars().count();
@@ -907,6 +933,7 @@ enum Act {
     LoginCancel,
     ServerSel(usize, usize),
     NetToggle(usize),
+    FirstLoginViaProxy(usize),
     KillSwitch(usize),
     Alpha,
     Gap,
@@ -1574,7 +1601,12 @@ impl Clover {
                     self.edit = Some(ed);
                     return;
                 };
-                let k = remember_server(&mut self.servers, server);
+                let Ok(k) = save_server(&state_path(), &mut self.last, &mut self.servers, server)
+                else {
+                    self.sites[ed.i].notice = warn("Ошибка записи");
+                    self.edit = Some(ed);
+                    return;
+                };
                 let site = &mut self.sites[ed.i];
                 if !site.vpn_on {
                     site.vpn_srv = k;
@@ -1654,17 +1686,13 @@ impl Clover {
             {
                 continue;
             }
-            let old = s.accs.get(s.acc).map(|a| a.name.clone());
-            s.accs = v["accounts"][key]
+            let rows = v["accounts"][key]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(account_row)
                 .collect();
-            s.acc = old
-                .and_then(|id| s.accs.iter().position(|a| a.name == id))
-                .or_else(|| s.accs.iter().position(|a| a.checked))
-                .unwrap_or_default();
+            update_accounts(s, rows, self.acc_open == Some(i));
         }
     }
 
@@ -1827,8 +1855,9 @@ impl Clover {
                 || self.last.api != p.api
                 || self.last.servers != p.servers;
             if changed {
-                save_state(&p);
-                self.last = p;
+                if save_state(&state_path(), &p).is_ok() {
+                    self.last = p;
+                }
                 self.saved_at = t;
             }
         }
@@ -2445,7 +2474,15 @@ fn draw_card(
                         );
                     }
                     if i != 0 && s.accs.is_empty() {
-                        text(5, "Сначала добавьте аккаунт", DIM2);
+                        btn(
+                            hits,
+                            mid,
+                            5,
+                            "Войти через прокси",
+                            GREEN,
+                            1,
+                            Act::FirstLoginViaProxy(i),
+                        );
                     } else {
                         btn(
                             hits,
@@ -3925,8 +3962,12 @@ impl Clover {
                             ) && i != 0
                             {
                                 self.sites[i].notice = warn("Проверьте прокси аккаунтов");
+                            } else if self.sites[i].kill && self.sites[i].route.is_none() {
+                                self.acc_open = None;
+                                self.sites[i].view = View::Net;
+                                self.sites[i].notice = warn("Выбери прокси");
                             } else {
-                                login::begin(i, login_url(i), provider_name(i));
+                                login::begin(i, login_url(i), provider_name(i), None);
                                 self.sites[i].notice = None;
                             }
                         }
@@ -3979,6 +4020,20 @@ impl Clover {
                         }
                     }
 
+                    Act::FirstLoginViaProxy(i) => {
+                        if let Some(site) = self.sites.get_mut(i)
+                            && i != 0
+                            && site.accs.is_empty()
+                            && site.route.is_none()
+                            && !login::phase().busy()
+                            && let Some(proxy) = self.servers.get(site.vpn_srv)
+                        {
+                            self.acc_open = Some(i);
+                            self.cfg_open = false;
+                            site.notice = None;
+                            login::begin(i, login_url(i), provider_name(i), Some(proxy.clone()));
+                        }
+                    }
                     Act::NetToggle(i) => {
                         if i < self.sites.len() {
                             let site = &self.sites[i];
@@ -4340,6 +4395,26 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+fn update_accounts(site: &mut Site, rows: Vec<Acc>, panel_open: bool) {
+    // The engine can deliver the new list before or after the login notice.
+    // Find the actual new row, not the last item (the list can be sorted).
+    let added = if panel_open && rows.len() == site.accs.len() + 1 {
+        rows.iter()
+            .position(|a| !site.accs.iter().any(|old| old.name == a.name))
+    } else {
+        None
+    };
+    site.acc = added
+        .or_else(|| {
+            let old = site.accs.get(site.acc)?;
+            rows.iter().position(|a| a.name == old.name)
+        })
+        .or_else(|| rows.iter().position(|a| a.checked))
+        .unwrap_or_default();
+    site.acc_page = site.acc / ACC_PAGE;
+    site.accs = rows;
+}
+
 fn account_row(row: &serde_json::Value) -> Option<Acc> {
     let status = row["status"].as_str()?;
     let checked = matches!(status, "free" | "advanced" | "valid" | "configured");
@@ -4573,6 +4648,45 @@ fn run_gl(vb: egui::ViewportBuilder) -> eframe::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn server_save_is_immediate_and_failed_writes_do_not_change_the_book() {
+        let dir = std::env::temp_dir().join(format!("clover-book-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("window.json");
+        let mut last: Persist = serde_json::from_str(r#"{"x":42}"#).unwrap();
+        let mut servers = Vec::new();
+        for (addr, index) in [
+            ("example.org:8080", 0),
+            ("socks5://[::1]:9050", 1),
+            ("http://EXAMPLE.org:8080/", 0),
+        ] {
+            let server = server_address(addr).unwrap();
+            assert_eq!(
+                save_server(&path, &mut last, &mut servers, server).unwrap(),
+                index
+            );
+            let read: Persist = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(read.servers, servers);
+            assert_eq!(read.x, Some(42.0));
+        }
+        let before = std::fs::read(&path).unwrap();
+        let denied = path.join("cannot-be-a-directory");
+        assert!(
+            save_server(
+                &denied,
+                &mut last,
+                &mut servers,
+                server_address("host:42").unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(servers.len(), 2);
+        assert_eq!(last.servers, servers);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn server_book_paste_round_trip_and_rejection() {
         let mut book = Vec::new();
         let mut input = Edit {
@@ -4620,6 +4734,9 @@ mod tests {
         }
         input.input(&egui::Event::Paste("http://name:password@host:80".into()));
         assert!(!input.display_server().contains("password"));
+        input.input(&egui::Event::Paste("https://host:90/private-part".into()));
+        assert!(!input.display_server().contains("private-part"));
+        assert!(server_address("example.org:8080///").is_err());
         input.input(&egui::Event::Paste("socks5://[::1]:9050".into()));
         assert!(server_address(&input.buf).unwrap().ends_with(":9050"));
     }
@@ -4657,6 +4774,12 @@ mod tests {
             );
             assert!(hits.iter().any(|(_, a)| *a == Act::ServerSel(1, 2)));
             assert!(hits.iter().any(|(_, a)| *a == Act::ServerSel(1, 1)));
+            assert!(hits.iter().any(|(_, a)| *a == Act::FirstLoginViaProxy(1)));
+            hits.clear();
+            s.kill = true;
+            draw_card(p, &xf, 2, &data::PETALS[2], &s, cw, &net, None, &mut hits);
+            assert!(hits.iter().any(|(_, a)| *a == Act::FirstLoginViaProxy(2)));
+            assert!(!hits.iter().any(|(_, a)| matches!(a, Act::NetToggle(_))));
             hits.clear();
             let edit = Edit {
                 i: 1,
@@ -4676,20 +4799,18 @@ mod tests {
             );
             assert!(hits.iter().any(|(_, a)| *a == Act::EditOk));
             assert!(hits.iter().any(|(_, a)| *a == Act::EditCancel));
-            assert!(
-                !hits
-                    .iter()
-                    .any(|(_, a)| matches!(a, Act::NetToggle(_) | Act::KillSwitch(_)))
-            );
+            assert!(!hits.iter().any(|(_, a)| matches!(
+                a,
+                Act::NetToggle(_) | Act::FirstLoginViaProxy(_) | Act::KillSwitch(_)
+            )));
             hits.clear();
             s.route = Some("mixed".into());
             s.vpn_on = true;
             draw_card(p, &xf, 1, &data::PETALS[1], &s, cw, &net, None, &mut hits);
-            assert!(
-                !hits
-                    .iter()
-                    .any(|(_, a)| matches!(a, Act::NetToggle(_) | Act::ServerSel(..)))
-            );
+            assert!(!hits.iter().any(|(_, a)| matches!(
+                a,
+                Act::NetToggle(_) | Act::FirstLoginViaProxy(_) | Act::ServerSel(..)
+            )));
         })
         .textures_delta
         .clear();
@@ -5036,6 +5157,26 @@ password = "nested-fixture"
             previous = current;
         }
         inside
+    }
+
+    #[test]
+    fn account_panel_shows_the_new_row_and_keeps_it_on_refresh() {
+        let rows: Vec<_> = (0..=ACC_PAGE)
+            .map(|n| Acc {
+                name: n.to_string(),
+                status: "настроен",
+                checked: true,
+                email: None,
+                subscription: None,
+            })
+            .collect();
+        let mut site = test_site(rows[..ACC_PAGE].to_vec());
+        update_accounts(&mut site, rows.clone(), true);
+        assert_eq!((site.acc, site.acc_page), (ACC_PAGE, 1));
+        update_accounts(&mut site, rows.clone(), true);
+        assert_eq!((site.acc, site.acc_page), (ACC_PAGE, 1));
+        update_accounts(&mut site, rows[..ACC_PAGE].to_vec(), true);
+        assert_eq!((site.acc, site.acc_page), (0, 0));
     }
 
     #[test]

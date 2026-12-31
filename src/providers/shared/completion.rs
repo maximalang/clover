@@ -160,21 +160,36 @@ fn starts_control(rest: &str) -> bool {
     false
 }
 
-/// First byte that could start tool syntax, the site's `<escape>` wrapper, a
-/// JSON call (`{`), or a code fence around a call.
-///
-/// Everything before it is append-only prose that no accepted tool spelling can
-/// claim. Once a candidate starts, the rest waits for the terminal parse and is
-/// delivered in the final delta, so split tags/JSON are parsed whole and never
-/// leak as content.
+// No supported JSON call can begin with a non-string key. Hold a split
+// key, or an escape wrapper that the terminal parser may remove first.
+fn possible_object(after_brace: &str) -> bool {
+    let next = after_brace.trim_start();
+    next.is_empty() || next.starts_with(['"', '<'])
+}
+
+// A language label by itself is not enough to decide: a fenced call can
+// still follow it. Release ordinary Markdown as soon as the body is clear.
+fn possible_fenced_call(after_ticks: &str) -> bool {
+    let body = after_ticks
+        .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "_+.-".contains(c))
+        .trim_start();
+    body.is_empty()
+        || (body.starts_with('<') && starts_control(body))
+        || body.strip_prefix('{').is_some_and(possible_object)
+}
+
+/// First possible control byte. Only the still-ambiguous suffix is held;
+/// ordinary code, templates and non-JSON braces resume on disambiguation.
 pub(crate) fn stream_hazard(body: &str) -> usize {
     let bytes = body.as_bytes();
     let mut index = 0;
     while index < body.len() {
         match bytes[index] {
-            b'{' => return index,
+            b'{' if possible_object(&body[index + 1..]) => return index,
             b'`' => {
-                if bytes[index..].starts_with(b"```")
+                if body[index..]
+                    .strip_prefix("```")
+                    .is_some_and(possible_fenced_call)
                     || (body.len() - index <= 2 && bytes[index..].iter().all(|byte| *byte == b'`'))
                 {
                     return index;
@@ -203,6 +218,9 @@ pub(crate) fn remaining_after(emitted: &str, full: &str) -> String {
     if let Some(rest) = full.strip_prefix(emitted) {
         return rest.to_owned();
     }
+    // The full tool parser trims the start of the entire answer, including
+    // indentation sent before a call. Compare in the same coordinate system.
+    let emitted = emitted.trim_start();
     let mut common = 0;
     for (left, right) in emitted.bytes().zip(full.bytes()) {
         if left != right {
@@ -323,14 +341,10 @@ impl Turn {
         if let Some(reason) = text.reason {
             // A cutoff is not a request to execute a tool, even if its partial
             // output looks like one. Keep ordinary text/refusal text visible.
-            if !text.body.is_empty()
-                && (reason == "content_filter" || self.tools.disabled() || self.tools.is_empty())
+            if !text.body.is_empty() && (reason == "content_filter" || !self.tools.forces_a_call())
             {
-                let content = if reason == "content_filter"
-                    && !self.tools.disabled()
-                    && !self.tools.is_empty()
-                {
-                    // A filtered turn is never allowed to execute a call. Keep
+                let content = if !self.tools.disabled() && !self.tools.is_empty() {
+                    // A truncated turn is never allowed to execute a call. Keep
                     // only prose that was safe to stream before control syntax.
                     let safe = &text.body[..stream_hazard(&text.body)];
                     if sifted {
@@ -672,6 +686,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_quality_ordinary_code_arrives_while_the_source_is_open() {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+        let parts = async_stream::stream! {
+            while let Some(part) = rx.next().await {
+                yield Piece::Append(part);
+            }
+            yield Piece::End;
+        };
+        let response = optional_turn(Some(json!("auto")), true)
+            .reply(parts, |_| {})
+            .await;
+        let mut body = response.into_body().into_data_stream();
+        let _role = body.next().await.unwrap().unwrap();
+        let code = "```rust\nfn main() { println!(\"Привет 🍀\"); }\n";
+        tx.unbounded_send(code.into()).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+            .await
+            .expect("code must not stall until End")
+            .unwrap()
+            .unwrap();
+        let mut raw = String::from_utf8(first.to_vec()).unwrap();
+        assert_eq!(sse_content(&raw), code);
+        tx.unbounded_send("```\nГотово".into()).unwrap();
+        drop(tx);
+        while let Some(frame) = body.next().await {
+            raw.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+        }
+        assert_eq!(sse_content(&raw), format!("{code}```\nГотово"));
+        assert_eq!(raw.matches("[DONE]").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_quality_indented_prose_is_not_replayed_before_a_call() {
+        let prefix = "\n  Проверяю… ";
+        let parts = futures::stream::iter([
+            Piece::Append(prefix.into()),
+            Piece::Append("```xml\n<tool_".into()),
+            Piece::Append(
+                "calls><tool_call><tool_name>lookup</tool_name></tool_call></tool_calls>\n```"
+                    .into(),
+            ),
+            Piece::End,
+        ]);
+        let response = optional_turn(None, true).reply(parts, |_| {}).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(sse_content(raw), prefix);
+        assert_eq!(raw.matches("\"finish_reason\":\"tool_calls\"").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_quality_fenced_json_is_only_a_structured_call() {
+        for block in [
+            "```\n{\"name\":\"lookup\",\"arguments\":{}}\n```",
+            "```json\n{\"tool_calls\":[{\"name\":\"lookup\",\"arguments\":{}}]}\n```",
+        ] {
+            let prefix = "  Ответ 🍀: ";
+            let parts = futures::stream::iter(
+                prefix
+                    .chars()
+                    .chain(block.chars())
+                    .map(|c| Piece::Append(c.to_string()))
+                    .chain([Piece::End]),
+            );
+            let response = optional_turn(None, true).reply(parts, |_| {}).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(sse_content(raw), prefix);
+            assert_eq!(raw.matches("\"finish_reason\":\"tool_calls\"").count(), 1);
+            assert_eq!(raw.matches("\"name\":\"lookup\"").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_quality_escape_wrapper_is_not_user_content() {
+        let parts = futures::stream::iter([
+            Piece::Append("  Пример: <esc".into()),
+            Piece::Append("ape>{x}</escape>\n".into()),
+            Piece::End,
+        ]);
+        let response = optional_turn(None, true).reply(parts, |_| {}).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(
+            sse_content(std::str::from_utf8(&bytes).unwrap()),
+            "  Пример: {x}\n"
+        );
+    }
+
+    #[test]
+    fn chat_quality_every_prefix_of_a_fenced_call_stays_hidden() {
+        for block in [
+            "```json\n{ \"name\":\"lookup\",\"arguments\":{}}\n```",
+            "```xml\n<tool_calls><tool_call><tool_name>lookup</tool_name></tool_call></tool_calls>\n```",
+            "```\n<function_call><name>lookup</name><arguments>{}</arguments></function_call>\n```",
+        ] {
+            for i in 1..=block.len() {
+                assert_eq!(stream_hazard(&block[..i]), 0, "prefix length {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_quality_length_keeps_safe_prose_without_executing_a_partial_call() {
+        let mut text = Text::default();
+        assert!(
+            text.push(
+                Piece::Append("Полезный ответ <tool_calls>".into()),
+                Disclosure::Hidden
+            )
+            .is_ok()
+        );
+        assert!(
+            text.push(Piece::Stopped("length"), Disclosure::Hidden)
+                .is_ok()
+        );
+        let (msg, reason, _) = optional_turn(None, false).finish(text, false).unwrap();
+        assert_eq!(reason, "length");
+        assert_eq!(msg["content"], "Полезный ответ ");
+        assert!(msg.get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
     async fn optional_tool_prose_is_delivered_incrementally_without_duplication() {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
         let parts = async_stream::stream! {
@@ -873,7 +1015,7 @@ mod tests {
         let mut body = response.into_body().into_data_stream();
         let role = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
         assert!(role.contains("\"role\":\"assistant\""));
-        tx.unbounded_send("Use {x}".into()).unwrap();
+        tx.unbounded_send("Use {".into()).unwrap();
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
             .await
             .expect("the prefix before a brace is ordinary prose")
@@ -885,9 +1027,16 @@ mod tests {
             "Use ",
             "a brace must hold the JSON-risk tail"
         );
-        tx.unbounded_send(" and more.".into()).unwrap();
+        tx.unbounded_send("x} and more.".into()).unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let next = std::str::from_utf8(&next).unwrap();
+        assert_eq!(sse_content(next), "{x} and more.");
         drop(tx);
-        let mut raw = first;
+        let mut raw = first + next;
         while let Some(frame) = body.next().await {
             raw.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
         }

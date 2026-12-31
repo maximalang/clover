@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::{Json, extract::State};
 use axum_auth::AuthBearer;
 use clewdr_types::ConfigApi;
@@ -38,17 +36,15 @@ pub async fn api_post_config(
     AuthBearer(t): AuthBearer,
     Json(c): Json<ConfigApi>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !CLEWDR_CONFIG.load().admin_auth(&t) {
+    let original = CLEWDR_CONFIG.load_full();
+    if !original.admin_auth(&t) {
         return Err(ApiError::unauthorized());
     }
-    let c: ClewdrConfig = ClewdrConfig::from(c).validate();
-    CLEWDR_CONFIG.store(Arc::new(c.clone()));
-    if let Err(e) = CLEWDR_CONFIG.load().save(&pool.snapshot()).await {
-        return Err(ApiError::internal(format!("Failed to save config: {e}")));
-    }
+    super::state::store_and_save(&pool, &original, ClewdrConfig::from(c)).await?;
+    let c = CLEWDR_CONFIG.load_full();
 
     Ok(Json(json!({
         "message": "Config updated successfully",
-        "config": ConfigApi::from(&c)
+        "config": ConfigApi::from(c.as_ref())
     })))
 }
